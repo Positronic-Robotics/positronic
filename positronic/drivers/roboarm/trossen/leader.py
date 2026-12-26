@@ -137,6 +137,8 @@ class TrossenLeader:
         self._asked = joints
 
     def __enter__(self) -> 'TrossenLeader':
+        # A new connection starts free, with no target of an earlier one
+        self._asked, self._applied, self._travel_ends, self._failed_at = None, None, -math.inf, None
         with contextlib.ExitStack() as exits:
             driver = exits.enter_context(self._opened())
             limit = driver.get_joint_limits()[_GRIPPER_JOINT]

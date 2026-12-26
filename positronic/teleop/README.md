@@ -211,6 +211,12 @@ leaders take the controls from `--pedal`, or with no pedal, from the keys of the
 of its input count. So a pedal press does nothing in a headset trial, and a headset press does nothing in a leader
 trial. The contact buzz acts only in a headset trial.
 
+The service opens the leaders for the first leader session, also for a warm-up session. A headset session never waits
+for them. The service drives each leader to rest by its motors, then sets it idle and closes it, when a headset session
+starts, when no leader session comes for 5 minutes, and when the service stops. A leader that is not at rest keeps the
+leaders open, so that it does not fall, until the next of these. Keep the hands off the leaders while they travel to
+rest. A service with leaders and no headset opens them when it starts, and drives them to rest when it stops.
+
 ### Record operator terms
 
 If an agreement covers every operator using this service, set `POSITRONIC_INTERVENTION_LICENSE` in the

@@ -7,7 +7,6 @@ import subprocess
 import sys
 import webbrowser
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
@@ -517,24 +516,17 @@ def serve(
         Phase.READY_WAIT: NoticeText('Teleoperation trial', ready_text),
     }
     phase_notice = None if notice is None else _PhaseNotice(notice, texts, service.state)
-    with ExitStack() as arms:
-        for leader in (leaders or {}).values():
-            arms.enter_context(leader)
-        with (
-            service,
-            Window(window_app(service, keys=controls.window_keys), window_port) as window,
-            pimm.World() as world,
-        ):
-            if pedal is not None:
-                world.connect(pedal.controls, bridge.controls)
-            if webxr is not None:
-                world.connect(webxr.controller_positions, bridge.controller_positions)
-                world.connect(webxr.buttons, bridge.buttons)
-                world.connect(webxr.page_input, bridge.page_input)
-                world.connect(bridge.view, webxr.frame)
-                world.connect(bridge.page_state, webxr.page_state)
-                world.connect(bridge.buzz, webxr.buzz)
-            logger.info('The teleop service serves on %s. Its window is %s', service.served_address, window.url)
-            if open_window:
-                webbrowser.open(window.url)
-            world.run([bridge, phase_notice], [webxr, pedal])
+    with service, Window(window_app(service, keys=controls.window_keys), window_port) as window, pimm.World() as world:
+        if pedal is not None:
+            world.connect(pedal.controls, bridge.controls)
+        if webxr is not None:
+            world.connect(webxr.controller_positions, bridge.controller_positions)
+            world.connect(webxr.buttons, bridge.buttons)
+            world.connect(webxr.page_input, bridge.page_input)
+            world.connect(bridge.view, webxr.frame)
+            world.connect(bridge.page_state, webxr.page_state)
+            world.connect(bridge.buzz, webxr.buzz)
+        logger.info('The teleop service serves on %s. Its window is %s', service.served_address, window.url)
+        if open_window:
+            webbrowser.open(window.url)
+        world.run([bridge, phase_notice], [webxr, pedal])

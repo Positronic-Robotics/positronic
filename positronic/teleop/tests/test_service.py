@@ -95,7 +95,7 @@ from positronic.teleop import command, protocol, scripted_headset
 from positronic.teleop import service as service_module
 from positronic.teleop.clutch import CONTROLLER_AXES, OperatorPosition, Tracker
 from positronic.teleop.controls import Control, ControlSample
-from positronic.teleop.leader import LeaderReading
+from positronic.teleop.leader import LINK_THREAD_NAME, LeaderReading, LinkState, RestOutcome
 from positronic.teleop.protocol import VIEW_SIZE, TeleopInput, session_query
 from positronic.teleop.service import (
     HEADSET_LAYOUT,
@@ -1583,6 +1583,13 @@ class _Leader:
         # Each travel that the service asked for, and None for each free. A leader that arrives is at once at the end.
         self.travels: list[np.ndarray | None] = []
         self.arrives = True
+        # The opens, the closes and the travels to rest of the leader, and the failure of an open
+        self.opens, self.closes, self.rests = 0, 0, 0
+        self.open_fails: Exception | None = None
+
+    def rest(self) -> RestOutcome:
+        self.rests += 1
+        return RestOutcome.AT_REST
 
     def travel_to(self, joints: np.ndarray | None) -> None:
         self.travels.append(joints)
@@ -1594,10 +1601,13 @@ class _Leader:
         return LeaderReading(np.array(self.joints, dtype=float), self.grip, taken_ns)
 
     def __enter__(self) -> '_Leader':
+        if self.open_fails is not None:
+            raise self.open_fails
+        self.opens += 1
         return self
 
     def __exit__(self, *exc: object) -> None:
-        pass
+        self.closes += 1
 
 
 @pytest.fixture
@@ -2345,11 +2355,82 @@ def test_a_left_press_in_a_leader_trial_does_not_engage_the_left_arm_in_the_next
         run.close()
 
 
+def test_a_headset_session_never_opens_the_leaders_and_a_leader_session_opens_them_until_the_next_headset_session(
+    both_service: TeleopService, leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    for leader in leaders.values():
+        leader.open_fails = ConnectionError('the leader does not answer')
+    with _Headset(both_service) as headset:
+        run = _readied_run(both_service, headset, runtime, socket_path, leader_obs=OBS)
+        # A trial that answered one frame stays for a client that reconnects
+        _drive(run, 0.1)
+        run.close()
+    _until_cleared(both_service)
+    assert [leader.opens for leader in leaders.values()] == [0, 0]
+
+    with pytest.raises(RuntimeError, match='the leader does not answer'):
+        _client(socket_path, session_query(arms='BIMANUAL', teleop_input='LEADERS')).new_session()
+    assert both_service.phase is Phase.IDLE
+    for leader in leaders.values():
+        leader.open_fails = None
+    with _Pedal(both_service) as pedal:
+        run = _readied_run(both_service, pedal, runtime, socket_path, arms='BIMANUAL', teleop_input='LEADERS')
+        assert [leader.opens for leader in leaders.values()] == [1, 1]
+        # A trial that answered one frame stays for a client that reconnects
+        _drive(run, 0.1, obs=LEADER_OBS)
+        run.close()
+    _until_cleared(both_service)
+    assert both_service.leader_link is not None and both_service.leader_link.state is LinkState.HELD
+
+    with _Headset(both_service) as headset:
+        run = _readied_run(both_service, headset, runtime, socket_path, leader_obs=OBS)
+        _until_true(lambda: [(leader.rests, leader.closes) for leader in leaders.values()] == [(1, 1), (1, 1)])
+        assert both_service.leader_link.state is LinkState.CLOSED
+        run.close()
+
+
+def test_a_service_with_leaders_and_no_headset_opens_them_at_its_start_and_closes_them_at_rest_when_it_stops(
+    socket_path: Path, leaders: dict[str | None, _Leader], runtime: Executor
+):
+    with TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders) as served:
+        assert [leader.opens for leader in leaders.values()] == [1, 1]
+        with _pedal(served) as pedal:
+            run = _readied_run(served, pedal, runtime, socket_path, arms='BIMANUAL')
+            run.close()
+        assert [leader.closes for leader in leaders.values()] == [0, 0]
+    assert [(leader.opens, leader.rests, leader.closes) for leader in leaders.values()] == [(1, 1, 1), (1, 1, 1)]
+
+
+def _link_threads() -> int:
+    return sum(thread.name == LINK_THREAD_NAME for thread in threading.enumerate())
+
+
+def test_a_service_with_leaders_and_no_headset_does_not_start_when_a_leader_does_not_open(
+    socket_path: Path, leaders: dict[str | None, _Leader]
+):
+    leaders[keys.RIGHT_ARM].open_fails = ConnectionError('the leader does not answer')
+    before = _link_threads()
+    with pytest.raises(ConnectionError, match='the leader does not answer'):
+        TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders).__enter__()
+    assert leaders[keys.LEFT_ARM].closes == leaders[keys.LEFT_ARM].opens
+    assert _link_threads() == before
+
+
 def test_leader_control_names_need_leader_arms_and_a_confirm(socket_path: Path, leaders: dict[str | None, _Leader]):
     with pytest.raises(ValueError, match='leader_control_names needs leader arms'):
         TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leader_control_names=LEADER_PEDALS)
     with pytest.raises(ValueError, match='leader_control_names must name confirm'):
         TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, leader_control_names={})
+
+
+def test_a_service_runs_no_leader_thread_before_it_starts_or_when_it_refuses_its_settings(
+    socket_path: Path, leaders: dict[str | None, _Leader]
+):
+    before = _link_threads()
+    TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders)
+    with pytest.raises(ValueError, match='meet_rad'):
+        TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, meet_rad=0.0)
+    assert _link_threads() == before
 
 
 def test_a_service_with_both_inputs_takes_the_contact_buzz_for_the_headset(

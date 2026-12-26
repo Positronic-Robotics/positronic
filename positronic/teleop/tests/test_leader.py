@@ -1,10 +1,23 @@
+import logging
 import math
+import threading
 import time
+from collections.abc import Callable
 
 import numpy as np
 import pytest
 
-from positronic.teleop.leader import KeyClutch, LeaderFollow, LeaderReading, RestCheck, RestOutcome, travel_to_rest
+from positronic.teleop import leader as leader_module
+from positronic.teleop.leader import (
+    KeyClutch,
+    LeaderFollow,
+    LeaderLink,
+    LeaderReading,
+    LinkState,
+    RestCheck,
+    RestOutcome,
+    travel_to_rest,
+)
 
 FOLLOWER = np.array([0.0, 0.5, -0.5, 0.0, 0.2, 0.0])
 
@@ -196,3 +209,304 @@ def test_a_rest_check_that_is_not_finite_and_positive_is_refused(value: float):
 def test_a_rest_check_whose_travel_count_is_not_a_positive_integer_is_refused(value: float):
     with pytest.raises(ValueError):
         RestCheck(max_travels=value)  # pyright: ignore[reportArgumentType]
+
+
+class _Arm:
+    """A leader arm that counts its opens and its closes, and that comes to rest when ``at_rest``."""
+
+    joint_count = 6
+
+    def __init__(self):
+        self.opens, self.closes, self.rests = 0, 0, 0
+        self.at_rest = True
+        self.open_fails: Exception | None = None
+        self.rest_fails: Exception | None = None
+        self.travels: list[np.ndarray | None] = []
+        # The opens wait for this event
+        self.may_open = threading.Event()
+        self.may_open.set()
+
+    def reading(self) -> None:
+        return None
+
+    def travel_to(self, joints: np.ndarray | None) -> None:
+        self.travels.append(joints)
+
+    def rest(self) -> RestOutcome:
+        self.rests += 1
+        if self.rest_fails is not None:
+            raise self.rest_fails
+        return RestOutcome.AT_REST if self.at_rest else RestOutcome.NOT_AT_REST
+
+    def __enter__(self) -> '_Arm':
+        assert self.may_open.wait(10), 'the test never let the leader open'
+        if self.open_fails is not None:
+            raise self.open_fails
+        self.opens += 1
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.closes += 1
+
+
+def _until(condition: Callable[[], bool], seconds: float = 10.0) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, 'the condition never held'
+        time.sleep(0.005)
+
+
+def test_a_link_opens_once_and_a_release_closes_it_with_each_leader_at_rest():
+    arms: dict[str | None, _Arm] = {'left': _Arm(), 'right': _Arm()}
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    assert link.state is LinkState.CLOSED
+    link.open()
+    link.open()
+    assert link.state is LinkState.HELD
+    assert [arm.opens for arm in arms.values()] == [1, 1]
+    link.release()
+    _until(lambda: link.state is LinkState.CLOSED)
+    assert [(arm.rests, arm.closes) for arm in arms.values()] == [(1, 1), (1, 1)]
+
+
+def test_a_leader_that_is_not_at_rest_keeps_the_link_held_until_the_close():
+    arms: dict[str | None, _Arm] = {'left': _Arm(), 'right': _Arm()}
+    arms['right'].at_rest = False
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    link.open()
+    link.release()
+    _until(lambda: arms['right'].rests == 1 and link.state is LinkState.HELD)
+    assert [arm.closes for arm in arms.values()] == [0, 0]
+    link.close()
+    assert link.state is LinkState.CLOSED
+    assert [arm.closes for arm in arms.values()] == [1, 1]
+
+
+def test_a_leader_that_does_not_open_closes_the_others_and_the_next_open_tries_again():
+    arms: dict[str | None, _Arm] = {'left': _Arm(), 'right': _Arm()}
+    arms['right'].open_fails = ConnectionError('no answer')
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    with pytest.raises(ConnectionError, match='no answer'):
+        link.open()
+    assert link.state is LinkState.CLOSED
+    assert (arms['left'].opens, arms['left'].closes) == (1, 1)
+    arms['right'].open_fails = None
+    link.open()
+    assert link.state is LinkState.HELD
+
+
+def test_a_later_release_comes_after_the_hold_time_unless_a_session_opens_the_link_first():
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    link = LeaderLink(arms, hold_sec=0.3)
+    link.start()
+    link.open()
+    link.release_later()
+    time.sleep(0.1)
+    link.open()
+    time.sleep(0.4)
+    assert link.state is LinkState.HELD, 'an open cancels the later release before it'
+    link.release_later()
+    _until(lambda: link.state is LinkState.CLOSED)
+    assert arms['left'].closes == 1
+
+
+def test_a_link_that_opens_in_the_background_holds_the_leaders_for_the_next_open():
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    link.start_opening()
+    _until(lambda: link.state is LinkState.HELD)
+    link.open()
+    assert arms['left'].opens == 1
+
+
+def test_a_leader_whose_rest_fails_keeps_the_link_held_and_the_close_still_closes_each_leader():
+    arms: dict[str | None, _Arm] = {'left': _Arm(), 'right': _Arm()}
+    arms['left'].rest_fails = ConnectionError('no answer')
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    link.open()
+    link.release()
+    _until(lambda: arms['left'].rests == 1 and link.state is LinkState.HELD)
+    link.close()
+    assert link.state is LinkState.CLOSED
+    assert [(arm.rests, arm.closes) for arm in arms.values()] == [(2, 1), (2, 1)]
+
+
+def test_a_link_with_no_hold_time_stays_held_after_a_later_release():
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    link = LeaderLink(arms, hold_sec=None)
+    link.start()
+    link.open()
+    link.release_later()
+    time.sleep(0.1)
+    assert link.state is LinkState.HELD
+    link.close()
+    assert arms['left'].closes == 1
+
+
+def test_a_leader_that_is_not_at_rest_after_a_release_is_free_before_the_link_is_held_again():
+    arms: dict[str | None, _Arm] = {'left': _Arm(), 'right': _Arm()}
+    arms['right'].at_rest = False
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    link.open()
+    link.release()
+    _until(lambda: arms['right'].rests == 1 and link.state is LinkState.HELD)
+    assert [arm.travels for arm in arms.values()] == [[None], [None]]
+    link.close()
+
+
+def test_a_release_while_the_leaders_open_releases_them_once_they_are_held():
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    arms['left'].may_open.clear()
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    link.start_opening()
+    _until(lambda: link.state is LinkState.OPENING)
+    link.release()
+    assert link.state is LinkState.OPENING, 'a release does not wait for the open'
+    arms['left'].may_open.set()
+    _until(lambda: link.state is LinkState.CLOSED)
+    assert (arms['left'].opens, arms['left'].rests, arms['left'].closes) == (1, 1, 1)
+
+
+def test_a_later_release_while_the_leaders_open_releases_them_after_the_hold_time():
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    arms['left'].may_open.clear()
+    link = LeaderLink(arms, hold_sec=0.2)
+    link.start()
+    link.start_opening()
+    _until(lambda: link.state is LinkState.OPENING)
+    link.release_later()
+    time.sleep(0.4)
+    arms['left'].may_open.set()
+    _until(lambda: link.state is LinkState.CLOSED)
+    assert arms['left'].closes == 1
+
+
+def test_a_close_while_the_leaders_open_in_the_background_closes_them_once_they_are_held():
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    arms['left'].may_open.clear()
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    link.start_opening()
+    closer = threading.Thread(target=link.close)
+    closer.start()
+    _until(lambda: link.state is LinkState.OPENING)
+    arms['left'].may_open.set()
+    closer.join(10)
+    assert not closer.is_alive()
+    assert link.state is LinkState.CLOSED
+    assert (arms['left'].opens, arms['left'].rests, arms['left'].closes) == (1, 1, 1)
+
+
+def test_an_open_while_the_leaders_open_in_the_background_waits_and_opens_them_once():
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    arms['left'].may_open.clear()
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    link.start_opening()
+    opener = threading.Thread(target=link.open)
+    opener.start()
+    _until(lambda: link.state is LinkState.OPENING)
+    assert opener.is_alive(), 'an open waits for the leaders'
+    arms['left'].may_open.set()
+    opener.join(10)
+    assert link.state is LinkState.HELD
+    assert arms['left'].opens == 1
+    link.close()
+
+
+def test_a_link_after_its_close_refuses_an_open_and_takes_the_other_commands_as_no_change():
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    link.open()
+    link.close()
+    with pytest.raises(RuntimeError, match='does not run'):
+        link.open()
+    link.start_opening()
+    link.release_later()
+    link.release()
+    link.close()
+    assert link.state is LinkState.CLOSED
+    assert (arms['left'].opens, arms['left'].closes) == (1, 1)
+
+
+def test_a_link_before_its_start_refuses_an_open_and_closes_at_once():
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    link = LeaderLink(arms, hold_sec=60.0)
+    with pytest.raises(RuntimeError, match='does not run'):
+        link.open()
+    link.release()
+    link.close()
+    assert link.state is LinkState.CLOSED
+    assert arms['left'].opens == 0
+
+
+def test_a_free_that_fails_keeps_the_link_held_and_in_the_log(caplog: pytest.LogCaptureFixture):
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    arms['left'].at_rest = False
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    link.open()
+
+    def no_answer(joints: np.ndarray | None) -> None:
+        raise ConnectionError('no answer')
+
+    arms['left'].travel_to = no_answer
+    link.release()
+    _until(lambda: 'did not release' in caplog.text)
+    assert link.state is LinkState.HELD
+    link.open()
+    assert arms['left'].opens == 1
+    link.close()
+    assert arms['left'].closes == 1
+
+
+def test_a_free_that_fails_for_one_leader_still_frees_the_others():
+    arms: dict[str | None, _Arm] = {'left': _Arm(), 'right': _Arm()}
+    arms['right'].at_rest = False
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    link.open()
+
+    def no_answer(joints: np.ndarray | None) -> None:
+        raise ConnectionError('no answer')
+
+    arms['left'].travel_to = no_answer
+    link.release()
+    _until(lambda: arms['right'].travels == [None])
+    _until(lambda: link.state is LinkState.HELD)
+    link.close()
+
+
+def test_a_slow_log_handler_does_not_hold_up_a_caller_that_does_not_wait():
+    arms: dict[str | None, _Arm] = {'left': _Arm()}
+    link = LeaderLink(arms, hold_sec=60.0)
+    link.start()
+    may_log = threading.Event()
+
+    class SlowHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            may_log.wait(10)
+
+    handler = SlowHandler()
+    leader_module.logger.addHandler(handler)
+    leader_module.logger.setLevel(logging.INFO)
+    try:
+        link.start_opening()
+        started = time.monotonic()
+        link.release_later()
+        link.release()
+        assert time.monotonic() - started < 1.0
+    finally:
+        may_log.set()
+        leader_module.logger.removeHandler(handler)
+        leader_module.logger.setLevel(logging.NOTSET)
+    _until(lambda: link.state is LinkState.CLOSED)
+    link.close()

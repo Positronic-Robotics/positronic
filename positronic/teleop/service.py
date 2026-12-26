@@ -71,7 +71,7 @@ from positronic.utils import check_finite_nonnegative, check_finite_positive
 from .clutch import CONTROLLER_AXES, HandFilter, OperatorPosition, Tracker
 from .contact import ContactChange, ContactSense
 from .controls import Control, ControlSample, hand_back_tap_sec
-from .leader import KeyClutch, LeaderArm, LeaderFollow
+from .leader import KeyClutch, LeaderArm, LeaderFollow, LeaderLink
 from .protocol import (
     EE_POSE,
     EE_WRENCH,
@@ -542,6 +542,10 @@ class TeleopService:
     from a pedal or the keys of the window (`take_controls`). A session that names no input uses the headset. In a
     trial, only the samples of its input count. The contact buzz acts only in a headset trial.
 
+    With both inputs, the leaders open for a leader session (`LeaderLink`). They close at rest when a headset session
+    starts, when no leader session comes for ``leader_hold_sec``, and when the service stops. With leaders and no
+    headset, they open when the service starts, and close at rest when it stops.
+
     Each arm command carries ``control_mode``. With None, the arm runs its native law.
 
     ``tool_rotation`` is the tool rotation of a session that does not set it (`SessionParams`). With it on, only the
@@ -599,6 +603,7 @@ class TeleopService:
         key_delay_sec: float = 10.0,
         control_names: Mapping[Control, str] = HEADSET_CONTROL_NAMES,
         leader_control_names: Mapping[Control, str] | None = None,
+        leader_hold_sec: float = 300.0,
         control_mode: ControlModeType | None = None,
         tool_rotation: bool = False,
         frontend: Frontend = Frontend.HEADSET,
@@ -817,6 +822,7 @@ class TeleopService:
         self._wire: WebsocketWire | None = None
         self._server: ModelServer | None = None
         self._thread: threading.Thread | None = None
+        self.leader_link = LeaderLink(self.leaders, leader_hold_sec if both else None) if self.leaders else None
 
     @staticmethod
     def _prepare_private_directory(directory: Path) -> None:
@@ -838,7 +844,7 @@ class TeleopService:
         assert self._wire is not None, 'The teleop service has not started'
         return self._wire.served_address
 
-    def __enter__(self) -> 'TeleopService':
+    def _start(self) -> 'TeleopService':
         if isinstance(self._binds, ServedUnixSocket):
             self._prepare_private_directory(self._binds.uds.parent)
         server = ModelServer(lambda: TeleopModel(self), auth_token=self._auth_token)
@@ -866,15 +872,32 @@ class TeleopService:
             self._travel_watch.start()
         return self
 
+    def __enter__(self) -> 'TeleopService':
+        try:
+            if self.leader_link is not None:
+                self.leader_link.start()
+                # With no headset, the leaders stay open from the start to the stop of the service
+                if len(self._inputs) == 1:
+                    self.leader_link.open()
+            return self._start()
+        except BaseException:
+            if self.leader_link is not None:
+                self.leader_link.close()
+            raise
+
     def __exit__(self, *exc: object) -> None:
         assert self._server is not None and self._thread is not None
         with self._changed:
             self._stopping = True
             self._changed.notify_all()
-        self._server.shutdown()
-        self._thread.join(timeout=10)
-        if self._travel_watch is not None:
-            self._travel_watch.join(timeout=10)
+        try:
+            self._server.shutdown()
+            self._thread.join(timeout=10)
+            if self._travel_watch is not None:
+                self._travel_watch.join(timeout=10)
+        finally:
+            if self.leader_link is not None:
+                self.leader_link.close()
 
     def _watch_travels(self) -> None:
         """Free each leader that travels while no frame request came within the silence limit, until the service
@@ -2725,6 +2748,13 @@ class TeleopModel(Model):
             self._open = True
             failed.callback(self._release)
             warm_up = self.session_purpose == wire.WARM_UP_PURPOSE
+            if (link := self._service.leader_link) is not None:
+                if not leaders:
+                    link.release()
+                elif warm_up:
+                    link.start_opening()
+                else:
+                    link.open()
             if not warm_up:
                 self._service.ask_for_stereo(settings.stereo_camera)
                 self._service.wait_for_stereo(settings, self.preparation_cancelled)
@@ -2752,4 +2782,6 @@ class TeleopModel(Model):
 
     def _release(self) -> None:
         self._service.ask_for_stereo(None)
+        if self._service.leader_link is not None:
+            self._service.leader_link.release_later()
         self._open = False
