@@ -502,6 +502,17 @@ class ArmGuard:
         self._tally.yielded(eased, rows[most].side)
         return eased
 
+    def rest_goal(
+        self, sent: np.ndarray, read: np.ndarray, goal: np.ndarray, opening: 'sk.Opening | float | None' = None
+    ) -> np.ndarray:
+        """``goal`` cut to joints where ``step`` lets the arm rest, for an arm that reads its joints at ``read`` with
+        the joints ``sent`` last. A step along a side is also cut at the joints read, so an arm that sags never reaches
+        a goal that is clear only at the joints sent."""
+        offset = read - sent
+        if not self._slides or not self.sides_past(goal + offset):
+            return goal
+        return self.clip(read, goal + offset, opening=opening) - offset
+
     def _capped(
         self,
         sent: np.ndarray,

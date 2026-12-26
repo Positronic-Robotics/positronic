@@ -910,20 +910,16 @@ class _Arm(DriverRun[command.CommandType]):
         return self._obstacle_check.clear_step(sent, self._read_joints(), step, rate, bounds.least, bounds.most, False)
 
     def _servo_goal(self, sent: np.ndarray, joints: np.ndarray, grip: float, *, new_command: bool) -> np.ndarray:
-        """The joint goal ``joints`` of the servo from the joints ``sent``, cut as ``_guarded`` cuts it. Where the arm
-        slides along the sides of its box, the goal is also clear at the offset of the joints read from the joints sent:
-        the guard cuts each step there, so an arm that sags would never reach another goal."""
+        """The joint goal ``joints`` of the servo from the joints ``sent``, cut as ``_guarded`` cuts it and to joints
+        where the guard lets the arm rest."""
         goal = self._guarded(sent, joints, grip, new_command=new_command)
-        if self._guard is None or not self._guard.slide_along_sides:
+        if self._guard is None:
             return goal
         obs = self.recent_observations()
-        read = obs[_JOINT_POS]
-        offset = read - sent
-        if not self._guard.sides_past(goal + offset):
-            return goal
         opening = self._gripper(obs, grip).to_commanded(self.clock.now())
-        clear = self._guard.clip(read, goal + offset, opening=opening) - offset
-        return self._guarded(sent, clear, grip, new_command=False)  # the report keeps the goal in force
+        rest = self._guard.rest_goal(sent, obs[_JOINT_POS], goal, opening)
+        # The second cut puts the goal in force in the report
+        return goal if rest is goal else self._guarded(sent, rest, grip, new_command=False)
 
     def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
         """One tick of the servo toward the arm-base pose ``goal``. The guard cuts the joint goal of the servo, and the

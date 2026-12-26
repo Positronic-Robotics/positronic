@@ -68,6 +68,7 @@ class Faults:
 
     lag: float = 0.3  # the part of the gap to the command that the servo closes in each tick
     sag_rad: float = 0.0  # joint 2 sits this far from its command, to the side that lowers the grip point
+    joint_sag_rad: tuple[float, ...] = (0.0,) * 6  # each joint sits and reads this far from its command
     encoder_offset_rad: tuple[float, ...] = (0.0,) * 6  # each joint sits this far from where it reads
     noise_rad: float = 0.0  # the standard deviation of the noise on each joint reading
     grip_offset: float = 0.0  # the open width reads this far from where the gripper is, also past 0 and 1
@@ -117,7 +118,7 @@ class FaultyChain(yam._FakeYam):
             self.motor_chain.running = False
         if not stopped and self._rng.random() >= faults.drop_rate:
             goal = joint_pos.copy()
-            goal[:6] -= np.asarray(faults.encoder_offset_rad)
+            goal[:6] += np.asarray(faults.joint_sag_rad) - np.asarray(faults.encoder_offset_rad)
             if faults.sag_rad:
                 goal[SAG_JOINT] += faults.sag_rad * self._lowering_sign(goal[:6])
             moved = self.arm + faults.lag * (goal - self.arm)

@@ -718,19 +718,6 @@ def test_with_the_slide_no_random_case_sends_the_arm_past_a_side(seed: int, judg
     assert not passes, passes[0]
 
 
-class SaggingChain(harness.FaultyChain):
-    """A chain whose joints rest ``sag`` from its command, in rad."""
-
-    def __init__(self, *args: Any, sag: np.ndarray):
-        super().__init__(*args)
-        self._sag = np.append(sag, 0.0)
-
-    def command_joint_pos(self, joint_pos: np.ndarray) -> None:
-        super().command_joint_pos(joint_pos)
-        self.arm += self._faults.lag * self._sag
-        self.where[-1] = self.arm.copy()
-
-
 OVER_DESK = np.radians([2.0, 126.0, 76.0, -46.0, 76.0, 8.0])  # the pads are 34 mm over the desk
 OVER_DESK_HAND = harness.RIGHT_MOUNT * YamKinematics().fk(OVER_DESK)
 DESK_SAG = np.radians([0.0, 1.3, -0.8, 1.1, -1.3, -0.3])  # lowers the pads by 11 mm
@@ -761,9 +748,8 @@ def test_a_servo_that_slides_a_sagging_arm_along_the_desk_keeps_the_hand_over_th
         *(harness.Step(3.5 + i / 25, harness.Kind.POSE, _under_the_desk(y)) for i, y in enumerate(along)),
     )
     trace = harness.run_case(
-        harness.Case(0, steps, harness.Faults(lag=lag), duration_s=5.0),
+        harness.Case(0, steps, harness.Faults(lag=lag, joint_sag_rad=tuple(sag * DESK_SAG)), duration_s=5.0),
         servo_on=True,
-        make_chain=functools.partial(SaggingChain, sag=sag * DESK_SAG),
         **SLIDING_SERVO,
     )
     at, joints = _streamed_joints(trace)
@@ -782,11 +768,10 @@ def test_a_servo_that_slides_a_sagging_arm_along_the_desk_keeps_the_hand_over_th
 def test_the_state_reports_the_joint_goal_where_the_servo_rests_a_sagging_arm_at_the_desk():
     with pimm.World() as world:
         run = harness._Run(
-            harness.Case(0, (), harness.Faults(), duration_s=0.0),
+            harness.Case(0, (), harness.Faults(joint_sag_rad=tuple(DESK_SAG)), duration_s=0.0),
             world,
             SLIDING_SERVO,
             servo_on=True,
-            make_chain=functools.partial(SaggingChain, sag=DESK_SAG),
         )
         run.ready()
         run.commands.push(command.JointPosition(OVER_DESK))
