@@ -139,6 +139,7 @@ The release also adds the start pose `trossen_staged`, and a takeover from a mod
 
 ### Simulation
 - The RoboLab launcher as a command, and the `e2e.py` script of each simulator, end their env server when they get SIGTERM. Before, the server stayed alive. A program that serves an env server outside a `World` must handle SIGTERM itself, for example with `sigterm_calls(sys.exit)` of `positronic_model_server.termination` around its main function
+- The RoboLab env server leaves out the contact sensors between two objects that no check of the task reads, so a step does less work. The gripper sensors stay. A task whose checks do not name the objects that they read keeps every sensor
 
 ### Runtime
 - A `pimm.World` unlinks the shared-memory buffer of each of its pipes when it exits. Before, each buffer that a background process made stayed in `/dev/shm`, also after a normal close. Where a SIGKILL ends the main process, Python's resource tracker unlinks the buffers once the background processes end, and the manager process of the pipes ends too. The files of an earlier version stay until a reboot or a manual delete; their names start with `psm_`
