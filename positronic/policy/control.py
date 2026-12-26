@@ -41,7 +41,7 @@ CONTROL_EVENT = f'{CONTROL}.event'
 CONTROL_HELP = f'{CONTROL}.help'
 # The JSON of the ``HelpResult`` that ends the request at this step.
 CONTROL_HELP_ANSWER = f'{CONTROL}.help_answer'
-# The runtime metadata f'{CONTROL_END}.{source}' holds the ``PolicyEnd`` of the source that ended the run.
+# The static value f'{CONTROL_END}.{source}' holds the ``PolicyEnd`` of the source that ended the run.
 CONTROL_END = f'{CONTROL}.end'
 # The observation key that holds the JSON of the ``Help`` that waits. It is absent while no request waits.
 CONTROL_WAITING_HELP = f'{CONTROL}.waiting_help'

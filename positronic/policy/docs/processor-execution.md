@@ -287,7 +287,8 @@ Separate startup requirements, episode facts and telemetry:
 | Information | Consumer | Consequence for the design |
 | --- | --- | --- |
 | Needs and pose frames learned during preparation | [Harness](../harness.py) and [selector](../selector.py) before control starts | Expose a run's requirements at startup, even without recording. |
-| Effective server parameters, session identity and source outcome | Episode readers, including the [DAgger dataset](../../dagger/reader.py) | Preserve the facts needed to interpret an episode, including on early termination. |
+| Effective server parameters and session identity | Episode readers | Preserve the facts needed to interpret an episode, including on early termination. |
+| Source outcome | [DAgger dataset](../../dagger/reader.py) | Publish the source and its end with `telemetry.set_static` when the selector returns, not while a driver waits for handback. |
 | Skipped samples and schedule statistics | Episode records and profiling | Publish the latest totals with `telemetry.set_static` before cleanup. |
 | Usage and transcript | Episode and server records | Decide which values need a final summary and which are better recorded as events. |
 
@@ -295,8 +296,9 @@ Separate startup requirements, episode facts and telemetry:
 > changing its computation.
 
 Separate the responsibilities of `meta()` before replacing it. A remote run can learn its inputs only when
-its session opens. Whether that calls for a startup handshake is open. [Episode logging](../DESIGN.md#recording-and-logging)
-can drop samples, so it cannot carry a fact that changes control or determines whether data qualifies for training.
+its session opens. Whether that calls for a startup handshake is open. [Episode series](../DESIGN.md#recording-and-logging)
+can drop samples, so they cannot carry facts that determine whether data qualifies for training. Static values
+bypass that queue. Neither channel supplies control inputs.
 
 For server reporting, distinguish what belongs in a reply from what belongs in a diagnostic stream. The
 [LLM server](../../vendors/llm/server.py) returns cumulative usage with each reply and writes a separate session
