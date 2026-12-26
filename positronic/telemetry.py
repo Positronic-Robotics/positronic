@@ -430,6 +430,31 @@ P = ParamSpec('P')
 R = TypeVar('R')
 
 
+@overload
+def trace(
+    func: Callable[P, R], /, *, name: str | None = None, level: Level = Level.CALL, **attrs: Any
+) -> Callable[P, R]: ...
+
+
+@overload
+def trace(
+    *, name: str | None = None, level: Level = Level.CALL, **attrs: Any
+) -> Callable[[Callable[P, R]], Callable[P, R]]: ...
+
+
+def trace(
+    func: Callable[P, R] | None = None, /, *, name: str | None = None, level: Level = Level.CALL, **attrs: Any
+) -> Callable[P, R] | Callable[[Callable[P, R]], Callable[P, R]]:
+    """Time a call, or each send and throw after a generator function's initial yield.
+
+    Use ``@trace`` or ``@trace(level=Level.STEP)``. Instance methods take their name from the concrete
+    component. A regular function returning a generator is a factory: only the function call is timed.
+    Bind telemetry before creating the generator.
+    """
+    decorate = traced(name, level, **attrs)
+    return decorate if func is None else decorate(func)
+
+
 def _traced_generator(
     run: Generator[Any, Any, Any], name: str, level: Level, attrs: dict[str, Any]
 ) -> Generator[Any, Any, Any]:
@@ -466,31 +491,6 @@ def _trace_name(func: Callable[..., Any]) -> str | None:
     if inspect.isfunction(func) or inspect.isbuiltin(func):
         return func.__name__
     return component_name(func)
-
-
-@overload
-def trace(
-    func: Callable[P, R], /, *, name: str | None = None, level: Level = Level.CALL, **attrs: Any
-) -> Callable[P, R]: ...
-
-
-@overload
-def trace(
-    *, name: str | None = None, level: Level = Level.CALL, **attrs: Any
-) -> Callable[[Callable[P, R]], Callable[P, R]]: ...
-
-
-def trace(
-    func: Callable[P, R] | None = None, /, *, name: str | None = None, level: Level = Level.CALL, **attrs: Any
-) -> Callable[P, R] | Callable[[Callable[P, R]], Callable[P, R]]:
-    """Time a call, or each send and throw after a generator function's initial yield.
-
-    Use ``@trace`` or ``@trace(level=Level.STEP)``. Instance methods take their name from the concrete
-    component. A regular function returning a generator is a factory: only the function call is timed.
-    Bind telemetry before creating the generator.
-    """
-    decorate = traced(name, level, **attrs)
-    return decorate if func is None else decorate(func)
 
 
 def traced(name: str | None, level: Level = Level.CALL, /, **attrs: Any) -> Callable[[Callable[P, R]], Callable[P, R]]:
