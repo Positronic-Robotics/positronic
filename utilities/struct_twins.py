@@ -79,7 +79,7 @@ def files_at(rev: str, paths: list[PurePosixPath], cwd: Path) -> dict[PurePosixP
 
 class Base(NamedTuple):
     name: str  # as written: `Right.Base`
-    module: str | None  # `a.b` where the file binds the first part of the name with `from a.b import`
+    imported_from: str | None  # `a.b` where the file binds the first part of the name with `from a.b import`
 
 
 @dataclass(frozen=True)
@@ -424,7 +424,7 @@ class Tree:
         modules = {'.'.join(p[i:j]) for p in dotted for i in range(len(p)) for j in range(i + 1, len(p) + 1)}
 
         def without(raw: RawClass) -> RawClass:
-            bases = tuple(b for b in raw.bases if b.module is None or b.module in modules)
+            bases = tuple(b for b in raw.bases if b.imported_from is None or b.imported_from in modules)
             return raw if len(bases) == len(raw.bases) else replace(raw, bases=bases)
 
         return {path: [without(raw) for raw in found] for path, found in files.items()}
