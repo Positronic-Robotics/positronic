@@ -28,6 +28,7 @@ from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 from positronic.drivers.gripper import aperture
+from positronic.drivers.gripper.force_cap import checked_gripper_force_cap
 from positronic.drivers.utils import (
     CommandReceipt,
     DriverRun,
@@ -40,7 +41,7 @@ from positronic.drivers.utils import (
     grip_setpoint,
     log_failure,
 )
-from positronic.utils import check_finite_nonnegative, check_finite_positive
+from positronic.utils import check_finite_positive
 
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
@@ -1661,7 +1662,7 @@ class Robot(ParkingArm):
         """
         super().__init__(park_after_idle_s)
         # The cap that the control thread of the chain reads. The driver loop writes it from ``gripper_force_cap_n``.
-        self._gripper_force_cap_n = self._checked_gripper_force_cap(gripper_force_cap_n)
+        self._gripper_force_cap_n = checked_gripper_force_cap(gripper_force_cap_n)
         # The setter writes the friction on an open chain, past the length and sign checks of i2rt. So the conversion
         # it does, those checks and a check that each value is finite run here first.
         friction = compensation.coulomb_friction
@@ -1741,17 +1742,10 @@ class Robot(ParkingArm):
         """The arm-base mount pose in the world frame."""
         return self._base_pose
 
-    @staticmethod
-    def _checked_gripper_force_cap(cap_n: float | None) -> float | None:
-        """``cap_n`` as the cap that the chain runs: None for no cap. Raises ValueError where it is no finite force."""
-        if cap_n is not None:
-            check_finite_nonnegative(cap_n, 'gripper_force_cap_n')
-        return float(cap_n) if cap_n else None
-
     def _take_gripper_force_cap(self) -> float | None:
         """Read ``gripper_force_cap_n``, put its cap in force for the chain, and return the cap."""
         # One reference write: the control thread of the chain reads the old cap or the new one
-        self._gripper_force_cap_n = self._checked_gripper_force_cap(self.gripper_force_cap_n.value)
+        self._gripper_force_cap_n = checked_gripper_force_cap(self.gripper_force_cap_n.value)
         return self._gripper_force_cap_n
 
     @staticmethod
