@@ -122,16 +122,16 @@ ATTR_SIGNAL_AGE_MS_PREFIX = 'step.signal_age_ms.'
 ATTR_STEP_FRAME_WAIT_MS_PREFIX = 'step.frame_wait_ms.'
 ATTR_STEP_FRAME_DRIVER_MS_PREFIX = 'step.frame_driver_ms.'
 
-# One episode's waypoint account, totalled over its command channels. ``DROPPED`` counts a waypoint that
-# came due and went out on no round.
-ATTR_WAYPOINTS_SCHEDULED = 'episode.waypoints.scheduled'
-ATTR_WAYPOINTS_EMITTED = 'episode.waypoints.emitted'
-ATTR_WAYPOINTS_DROPPED = 'episode.waypoints.dropped'
-ATTR_WAYPOINTS_LATE_SUM_MS = 'episode.waypoints.late_sum_ms'
-ATTR_WAYPOINTS_LATE_MAX_MS = 'episode.waypoints.late_max_ms'
+# Legacy episode spans store the schedule under this prefix instead of the recorded policy field names.
+ATTR_WAYPOINTS_PREFIX = 'episode.waypoints.'
+ATTR_WAYPOINTS_SCHEDULED = f'{ATTR_WAYPOINTS_PREFIX}scheduled'
+ATTR_WAYPOINTS_EMITTED = f'{ATTR_WAYPOINTS_PREFIX}emitted'
+ATTR_WAYPOINTS_DROPPED = f'{ATTR_WAYPOINTS_PREFIX}dropped'
+ATTR_WAYPOINTS_LATE_SUM_MS = f'{ATTR_WAYPOINTS_PREFIX}late_sum_ms'
+ATTR_WAYPOINTS_LATE_MAX_MS = f'{ATTR_WAYPOINTS_PREFIX}late_max_ms'
 # The total and the longest time in milliseconds that the arm holds its last target between two chunks.
-ATTR_WAYPOINTS_HOLD_SUM_MS = 'episode.waypoints.hold_sum_ms'
-ATTR_WAYPOINTS_HOLD_MAX_MS = 'episode.waypoints.hold_max_ms'
+ATTR_WAYPOINTS_HOLD_SUM_MS = f'{ATTR_WAYPOINTS_PREFIX}hold_sum_ms'
+ATTR_WAYPOINTS_HOLD_MAX_MS = f'{ATTR_WAYPOINTS_PREFIX}hold_max_ms'
 
 # One command that a driver takes: from the tick that reads it to the moment the driver makes it the device's target.
 SPAN_DRIVER_COMMAND = 'driver.command'

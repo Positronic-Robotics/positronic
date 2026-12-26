@@ -1,4 +1,4 @@
-"""The values that the runs of one episode record with ``telemetry.record``, queued for the episode recording."""
+"""Static values and timestamped series reported during one episode."""
 
 import logging
 import time
@@ -36,20 +36,23 @@ class _Entry(NamedTuple):
 
 
 class EpisodeLog:
-    """A bounded queue of the values that the runs of one episode record, with the counts of the values it lost.
+    """Keep the latest static values and, when given a ``stamp``, queue series for the episode writer.
 
-    ``put`` returns at once on any thread, and stamps the value with ``stamp`` under the lock that orders the queue, so
-    each series leaves in time order. A full queue drops the new value, and a value that the log or the writer refuses
-    is rejected. After ``close``, ``put`` loses each value and logs the first loss. ``clock_ns`` bounds a ``drain``.
+    ``append`` stamps values under the lock that orders the queue, so each series leaves in time order.
+    A full queue drops the new value. The log counts values it or the writer rejects. ``clock_ns`` bounds
+    a ``drain``. Without a stamp, ``append`` ignores series without inspecting or counting them.
+    ``set_static`` retains values by reference, outside the queue. Read ``statics`` after ``close`` or
+    when no writers are active.
     """
 
     def __init__(
         self,
-        stamp: Callable[[], Time],
+        stamp: Callable[[], Time] | None = None,
         *,
         max_bytes: int = MAX_QUEUED_BYTES,
         clock_ns: Callable[[], int] = time.perf_counter_ns,
     ) -> None:
+        self.statics: dict[str, Any] = {}
         self._stamp = stamp
         self._max_bytes = max_bytes
         self._clock_ns = clock_ns
@@ -79,21 +82,33 @@ class EpisodeLog:
         return self._final(self._rejected)
 
     def _final(self, counts: Counter[str]) -> dict[str, int]:
-        # After close no put changes a count, so the copy takes no lock.
+        # After close no append changes a count, so the copy takes no lock.
         if not self._closed:
             raise RuntimeError('The policy log counts its losses until it closes')
         return dict(counts)
+
+    def set_static(self, name: str, value: Any) -> None:
+        """Replace the value of ``name`` until the episode closes."""
+        with self._lock:  # one lookup and replacement ordered against close
+            if not self._closed:
+                # Keep the old value alive until the lock is released; its destructor may itself record.
+                _previous = self.statics.get(name)
+                self.statics[name] = value
+                return
+        self._report_loss(name)
 
     @staticmethod
     def _owned(value: Any) -> Any:
         """``value``, with an array copied in the native byte order, which the recording stores."""
         return value.astype(value.dtype.newbyteorder('=')) if isinstance(value, np.ndarray) else value
 
-    def put(self, name: str, value: Any) -> None:
+    def append(self, name: str, value: Any) -> None:
         """Queue ``value`` as the next value of the series ``name``, or of ``<name>.<key>`` for each mapping key.
 
         A mapping of more than ``MAX_KEYS`` keys is rejected as one value of ``name``.
         """
+        if self._stamp is None:
+            return
         if isinstance(value, Mapping) and len(value) <= MAX_KEYS:
             leaves = {f'{name}.{key}': leaf for key, leaf in value.items()}
         else:
@@ -145,6 +160,7 @@ class EpisodeLog:
 
     def _append(self, kept: list[tuple[str, Any, int]]) -> bool:
         """Queue each ``(series, value, size)`` of ``kept`` with one stamp, or free their bytes after ``close``."""
+        assert self._stamp is not None, 'only a timestamped log queues series'
         with self._lock:  # one clock read, then at most MAX_KEYS appends
             if self._closed:
                 self._bytes -= sum(size for _, _, size in kept)
@@ -174,7 +190,7 @@ class EpisodeLog:
                 self._report_reject(entry.series, str(refusal))
 
     def close(self) -> None:
-        """Lose each value that ``put`` gets from now on. The queued values stay for ``drain``."""
+        """Stop accepting series and static values. The queued values stay for ``drain``."""
         with self._lock:  # one flag
             self._closed = True
 

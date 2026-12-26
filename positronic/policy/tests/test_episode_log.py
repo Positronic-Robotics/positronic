@@ -26,10 +26,33 @@ def _drained(log: EpisodeLog, budget_ns: int | None = None) -> list[tuple[str, A
     return written
 
 
+def test_without_a_stamp_only_static_values_are_kept():
+    log = EpisodeLog()
+    log.append('plan', 1)
+    log.append('invalid', object())
+    log.set_static('plan', [1])
+    latest = [2]
+    log.set_static('plan', latest)
+    log.close()
+    log.set_static('plan', [3])
+    assert log.statics['plan'] is latest
+    assert _drained(log) == []
+    assert log.dropped == log.rejected == {}
+
+
+def test_a_full_queue_does_not_drop_static_values():
+    log = EpisodeLog(Stamps(), max_bytes=0)
+    log.append('calls', 1)
+    log.set_static('calls', 2)
+    log.close()
+    assert log.dropped == {'calls': 1}
+    assert log.statics == {'calls': 2}
+
+
 def test_a_record_into_a_full_queue_returns_while_a_drain_writes_and_counts_a_drop():
     log = EpisodeLog(Stamps(), max_bytes=2 * ENTRY_BYTES + 100)
-    log.put('first', b'a' * 60)
-    log.put('second', b'b' * 40)
+    log.append('first', b'a' * 60)
+    log.append('second', b'b' * 40)
     writing, release = threading.Event(), threading.Event()
 
     def slow_write(series, value, time):
@@ -40,7 +63,7 @@ def test_a_record_into_a_full_queue_returns_while_a_drain_writes_and_counts_a_dr
     drain.start()
     try:
         assert writing.wait(timeout=10)
-        record = threading.Thread(target=log.put, args=('third', b'c' * 70))
+        record = threading.Thread(target=log.append, args=('third', b'c' * 70))
         record.start()
         record.join(timeout=10)
         assert not record.is_alive()
@@ -57,7 +80,7 @@ def test_a_drain_stops_at_its_budget_and_the_next_drain_goes_on_in_order():
     now = [0]
     log = EpisodeLog(Stamps(), clock_ns=lambda: now[0])
     for value in range(10):
-        log.put('count', value)
+        log.append('count', value)
     written = []
 
     def write(series, value, time):
@@ -75,7 +98,7 @@ def test_a_drain_stops_at_its_budget_and_the_next_drain_goes_on_in_order():
 def test_a_mapping_makes_one_series_for_each_key_with_one_stamp_and_an_array_is_copied():
     log = EpisodeLog(Stamps())
     chunk = np.zeros(3)
-    log.put('call', {'id': 7, 'answer': b'\x01\x02', 'chunk': chunk})
+    log.append('call', {'id': 7, 'answer': b'\x01\x02', 'chunk': chunk})
     chunk[0] = 5.0
     written = _drained(log)
     assert [series for series, _, _ in written] == ['call.id', 'call.answer', 'call.chunk']
@@ -86,7 +109,7 @@ def test_a_mapping_makes_one_series_for_each_key_with_one_stamp_and_an_array_is_
 @pytest.mark.parametrize('dtype', ['>f8', '<f8', '>i4', '<u2'])
 def test_an_array_is_queued_in_the_native_byte_order_with_its_values(dtype):
     log = EpisodeLog(Stamps())
-    log.put('vector', np.array([1, 2, 3], dtype=dtype))
+    log.append('vector', np.array([1, 2, 3], dtype=dtype))
     [(_, value, _)] = _drained(log)
     assert value.dtype.isnative and value.dtype == np.dtype(dtype).newbyteorder('=')
     np.testing.assert_array_equal(value, [1, 2, 3])
@@ -127,8 +150,8 @@ _NO_WIDE_FLOAT = pytest.mark.skipif(np.dtype(np.longdouble).itemsize <= 8, reaso
 def test_a_value_that_the_log_keeps_no_type_of_is_rejected_and_the_other_keys_stay(value, caplog):
     log = EpisodeLog(Stamps())
     with caplog.at_level(logging.ERROR):
-        log.put('call', {'id': 1, 'bad': value})
-        log.put('call', {'id': 2, 'bad': value})
+        log.append('call', {'id': 1, 'bad': value})
+        log.append('call', {'id': 2, 'bad': value})
     log.close()
     assert log.rejected == {'call.bad': 2}
     assert [(series, value) for series, value, _ in _drained(log)] == [('call.id', 1), ('call.id', 2)]
@@ -138,15 +161,15 @@ def test_a_value_that_the_log_keeps_no_type_of_is_rejected_and_the_other_keys_st
 def test_each_value_counts_its_entry_so_empty_values_fill_the_queue_too():
     log = EpisodeLog(Stamps(), max_bytes=2 * ENTRY_BYTES)
     for value in (b'', '', np.zeros(0)):
-        log.put('empty', value)
+        log.append('empty', value)
     log.close()
     assert len(log) == 2 and log.dropped == {'empty': 1}
 
 
 def test_a_mapping_of_more_than_the_most_keys_is_rejected_as_one_value_of_its_name():
     log = EpisodeLog(Stamps())
-    log.put('wide', {str(key): key for key in range(MAX_KEYS + 1)})
-    log.put('wide', {str(key): key for key in range(MAX_KEYS)})
+    log.append('wide', {str(key): key for key in range(MAX_KEYS + 1)})
+    log.append('wide', {str(key): key for key in range(MAX_KEYS)})
     log.close()
     assert log.rejected == {'wide': 1}
     assert len(log) == MAX_KEYS
@@ -154,9 +177,9 @@ def test_a_mapping_of_more_than_the_most_keys_is_rejected_as_one_value_of_its_na
 
 def test_a_value_that_the_writer_refuses_is_rejected_and_the_drain_goes_on():
     log = EpisodeLog(Stamps())
-    log.put('chunk', np.zeros(3))
-    log.put('chunk', np.zeros(4))
-    log.put('id', 1)
+    log.append('chunk', np.zeros(3))
+    log.append('chunk', np.zeros(4))
+    log.append('id', 1)
     written = []
 
     def write(series, value, time):
@@ -172,11 +195,11 @@ def test_a_value_that_the_writer_refuses_is_rejected_and_the_drain_goes_on():
 
 def test_a_record_after_close_is_lost_with_one_log_line_and_queued_values_still_drain(caplog):
     log = EpisodeLog(Stamps())
-    log.put('id', 1)
+    log.append('id', 1)
     log.close()
     with caplog.at_level(logging.WARNING):
-        log.put('id', 2)
-        log.put('id', 3)
+        log.append('id', 2)
+        log.append('id', 3)
     assert [value for _, value, _ in _drained(log)] == [1]
     assert len(caplog.records) == 1
     assert log.dropped == {} and log.rejected == {}
@@ -199,11 +222,11 @@ class CountedCopies(np.ndarray):
 def test_only_a_value_that_the_queue_has_room_for_is_copied(monkeypatch):
     monkeypatch.setattr(CountedCopies, 'copies', 0)
     log = EpisodeLog(Stamps(), max_bytes=2 * ENTRY_BYTES + 100 * 8)
-    log.put('large', np.zeros(1000).view(CountedCopies))
-    log.put('call', {'first': np.zeros(100).view(CountedCopies), 'second': np.zeros(100).view(CountedCopies)})
+    log.append('large', np.zeros(1000).view(CountedCopies))
+    log.append('call', {'first': np.zeros(100).view(CountedCopies), 'second': np.zeros(100).view(CountedCopies)})
     assert CountedCopies.copies == 1
     log.close()
-    log.put('late', np.zeros(10).view(CountedCopies))
+    log.append('late', np.zeros(10).view(CountedCopies))
     assert CountedCopies.copies == 1
     assert log.dropped == {'large': 1, 'call.second': 1}
     assert [series for series, _, _ in _drained(log)] == ['call.first']
@@ -211,8 +234,8 @@ def test_only_a_value_that_the_queue_has_room_for_is_copied(monkeypatch):
 
 def test_the_loss_counts_are_read_once_the_log_is_closed():
     log = EpisodeLog(Stamps(), max_bytes=ENTRY_BYTES)
-    log.put('id', 1)
-    log.put('id', 2)
+    log.append('id', 1)
+    log.append('id', 2)
     with pytest.raises(RuntimeError, match='until it closes'):
         _ = log.dropped
     log.close()
@@ -224,7 +247,7 @@ def test_values_from_many_threads_leave_in_the_order_of_their_stamps():
 
     def record(thread: int) -> None:
         for count in range(200):
-            log.put('value', thread * 1000 + count)
+            log.append('value', thread * 1000 + count)
 
     threads = [threading.Thread(target=record, args=(thread,)) for thread in range(4)]
     for thread in threads:

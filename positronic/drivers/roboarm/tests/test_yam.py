@@ -139,6 +139,7 @@ STATION_ARM_META = {
     roboarm_keys.CLIP_SELF_COLLISION: False,
     roboarm_keys.SLIDE_ALONG_SIDES: False,
     roboarm_keys.ARM_GAP: None,
+    roboarm_keys.SLIDE_ALONG_OWN_LINKS: False,
 }
 I2RT_ARM_META = {
     roboarm_keys.ATTACHMENTS: [],
@@ -151,6 +152,7 @@ I2RT_ARM_META = {
     roboarm_keys.CLIP_SELF_COLLISION: False,
     roboarm_keys.SLIDE_ALONG_SIDES: False,
     roboarm_keys.ARM_GAP: None,
+    roboarm_keys.SLIDE_ALONG_OWN_LINKS: False,
 }
 
 
@@ -7860,6 +7862,7 @@ def test_the_arm_meta_of_the_sim_chain_carries_no_friction(rig, monkeypatch):
         roboarm_keys.CLIP_SELF_COLLISION: False,
         roboarm_keys.SLIDE_ALONG_SIDES: False,
         roboarm_keys.ARM_GAP: None,
+        roboarm_keys.SLIDE_ALONG_OWN_LINKS: False,
     }
 
 
