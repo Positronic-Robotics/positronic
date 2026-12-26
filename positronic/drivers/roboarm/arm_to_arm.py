@@ -17,6 +17,7 @@ import numpy as np
 
 import pimm
 from pimm.logging import LogEvery
+from positronic.drivers.roboarm.motion import StepRange
 
 if TYPE_CHECKING:
     import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
@@ -64,6 +65,10 @@ class ArmPose:
     read: PartCapsules  # at the joints read
     held_s: float  # how long the other arm holds this arm
     parked: bool = False  # the arm parked and let go, so this pose stands until a newer one comes
+
+
+class HeldByOtherArm(TimeoutError):
+    """A blocking move that the other arm held until its deadline."""
 
 
 @dataclass(frozen=True)
@@ -199,6 +204,32 @@ class ArmToArmGuard:
         """Whether the other arm held the last step, or this arm makes way for it."""
         return self.holding or self._mode is not _Mode.FOLLOW
 
+    def waits_to_meet(self, since: float) -> bool:
+        """Whether a blocking move that waits from ``since`` has no pose of the other arm to move by. Raise
+        ``TimeoutError`` after ``SharedSpace.meet_timeout_s``."""
+        if not self.silent:
+            return False
+        if self._clock.now() - since > self.shared.meet_timeout_s:
+            raise TimeoutError(
+                f'the arm does not move: it heard nothing from the other arm for {self.shared.meet_timeout_s:g}s'
+            )
+        return True
+
+    def move_deadline_s(self, free_s: float) -> float:
+        """How long a blocking move may take beside the other arm, where it may take ``free_s`` alone."""
+        return free_s + self.shared.blocked_timeout_s
+
+    def holds_move(self, elapsed_s: float, deadline_s: float) -> bool:
+        """Whether the other arm holds up a blocking move that runs for ``elapsed_s``. After ``deadline_s``, raise
+        ``HeldByOtherArm`` where the other arm is in the way, and ``TimeoutError`` where it is silent."""
+        if not self.other_arm_in_the_way:
+            return False
+        if elapsed_s > deadline_s:
+            if self.silent:
+                raise TimeoutError(f'the other arm is silent, and the move did not end in {elapsed_s:g}s')
+            raise HeldByOtherArm(f'the other arm is in the way, and the move did not end in {elapsed_s:g}s')
+        return True
+
     def start_command(self) -> None:
         """A new command is in force: it counts once in ``held_commands`` where the other arm holds it."""
         self._counted = False
@@ -213,20 +244,28 @@ class ArmToArmGuard:
             self._path.pop()
         return self._path[-1]
 
+    def stay(self) -> None:
+        """Make way no more: the arm follows its command again from its next step."""
+        if self._mode is not _Mode.FOLLOW:
+            self._enter(_Mode.FOLLOW, self._clock.now(), self._turned_at)
+
     def step(
         self,
         sent: np.ndarray,
         read: np.ndarray,
         joints: np.ndarray,
+        within: StepRange,
         checked: Callable[[np.ndarray], np.ndarray],
         *,
         shutting_down: bool,
     ) -> np.ndarray:
         """The joints to send in place of ``joints``, from the joints ``sent`` last and the joints ``read``. The other
-        arm gets the pose of the arm there. ``checked`` gives joints that the other checks of the arm let through: a
-        cut step goes through them again. An arm that is ``shutting_down`` parks also past an arm that is silent."""
+        arm gets the pose of the arm there. A step that the other arm turns stays inside ``within``, the
+        ``turned_step_range`` of the step to ``joints``. ``checked`` gives joints that the other checks of the arm let
+        through: a cut step goes through them again. An arm that is ``shutting_down`` parks also past an arm that is
+        silent."""
         silent = self.silent
-        admitted = sent if silent and not shutting_down else self._admitted(sent, read, joints, checked)
+        admitted = sent if silent and not shutting_down else self._admitted(sent, read, joints, within, checked)
         now = self._clock.now()
         wanted = np.max(np.abs(joints - sent))
         self.holding = bool(wanted > self._STEP_RAD and np.max(np.abs(admitted - sent)) < wanted / 2)
@@ -239,7 +278,12 @@ class ArmToArmGuard:
         return admitted
 
     def _admitted(
-        self, sent: np.ndarray, read: np.ndarray, joints: np.ndarray, checked: Callable[[np.ndarray], np.ndarray]
+        self,
+        sent: np.ndarray,
+        read: np.ndarray,
+        joints: np.ndarray,
+        within: StepRange,
+        checked: Callable[[np.ndarray], np.ndarray],
     ) -> np.ndarray:
         if self._pose is None:
             return joints
@@ -250,7 +294,7 @@ class ArmToArmGuard:
                 return joints
             # A slide turns joints that the step did not turn; no joint goes farther than the farthest one of the step
             most, farthest = np.max(np.abs(step)), np.max(np.abs(clear))
-            joints = checked(sent + clear * min(1.0, most / max(farthest, 1e-12)))
+            joints = checked(sent + np.clip(clear * min(1.0, most / max(farthest, 1e-12)), *within))
         return sent
 
     def _report_hold(self, silent: bool) -> None:

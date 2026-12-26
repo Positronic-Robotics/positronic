@@ -1,6 +1,6 @@
 import logging
 import struct
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -345,8 +345,6 @@ class ArmGuard:
         self._pads: set[str] = set()  # the bodies of the finger pads
         self._slides = False  # whether a step at a side goes on along it, as `sk.Box.side_rule` says
         self._bounds_meta: dict[str, Any] | None = None
-        # The capsule sets of other bodies last given, and the same as `shared_kinematics` bodies
-        self._others: tuple[list[np.ndarray], list[list[sk.WorldCapsule]]] = ([], [])
 
     def _choose_guard(self) -> None:
         self._guard = self._guard_with_allowance if self._pads_press else self._guard_without_allowance
@@ -421,43 +419,25 @@ class ArmGuard:
         if self._tally is not None:
             self._tally.record_depth(self._guard.distances(q, **self._opening_kwargs(opening)))
 
-    def _bodies(self, others: Sequence[np.ndarray]) -> list[list['sk.WorldCapsule']]:
-        """``others`` as the other bodies of ``shared_kinematics``; the last ones are kept, as they seldom change."""
-        held, bodies = self._others
-        if len(held) != len(others) or any(a is not b for a, b in zip(held, others, strict=True)):
-            import shared_kinematics as sk  # noqa: PLC0415
-
-            bodies = [[sk.WorldCapsule(row[:3], row[3:6], row[6]) for row in other] for other in others]
-            self._others = (list(others), bodies)
-        return bodies
-
-    def clip(
-        self,
-        q_from: np.ndarray,
-        q_to: np.ndarray,
-        others: Sequence[np.ndarray] = (),
-        opening: 'sk.Opening | float | None' = None,
-    ) -> np.ndarray:
+    def clip(self, q_from: np.ndarray, q_to: np.ndarray, opening: 'sk.Opening | float | None' = None) -> np.ndarray:
         """The joints on the straight move from ``q_from`` toward ``q_to`` where the first check stops it.
 
-        ``others`` are capsule sets of other bodies, as ``yam.arm_to_arm`` gives them. ``opening`` is the gripper
-        opening over the move, 0 closed to 1 open; None is every opening.
+        ``opening`` is the gripper opening over the move, 0 closed to 1 open; None is every opening.
         """
-        clip = self._guard.clip(q_from, q_to, self._bodies(others), **self._opening_kwargs(opening))
+        clip = self._guard.clip(q_from, q_to, **self._opening_kwargs(opening))
         return np.asarray(clip.q, dtype=np.float64)
 
     def commit(
         self,
         q_from: np.ndarray,
         q_to: np.ndarray,
-        others: Sequence[np.ndarray] = (),
         *,
         new_command: bool = True,
         opening: 'sk.Opening | float | None' = None,
     ) -> np.ndarray:
         """``clip`` for the target of a move that the arm takes: the report keeps the target, and counts its command
         once at each side that cuts it. ``new_command`` is False for a later target of the same command."""
-        clip = self._guard.clip(q_from, q_to, self._bodies(others), **self._opening_kwargs(opening))
+        clip = self._guard.clip(q_from, q_to, **self._opening_kwargs(opening))
         if self._tally is None:
             return np.asarray(clip.q, dtype=np.float64)
         return self._tally.commit(q_to, clip, new_command=new_command)

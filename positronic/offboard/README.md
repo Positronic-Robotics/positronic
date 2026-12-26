@@ -360,7 +360,7 @@ any running inference finishes. Reconnecting creates a new session ID.
 
 #### Call records
 
-`RemotePolicy` and `RoboarenaPolicy` record each call with `runtime.record`, as series under `call.`. The episode
+`RemotePolicy` and `RoboarenaPolicy` record each call with `telemetry.record`, as series under `call.`. The episode
 keeps them as `policy.log.call.*` ([policy design](../policy/DESIGN.md#recording-and-logging)):
 
 | Series | Holds |

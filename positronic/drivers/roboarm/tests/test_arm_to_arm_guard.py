@@ -12,7 +12,14 @@ import pytest
 import pimm
 from pimm.tests.testing import MockClock
 from positronic import geom
-from positronic.drivers.roboarm.arm_to_arm import ArmPose, ArmToArmGuard, GapChecks, PartCapsules, SharedSpace
+from positronic.drivers.roboarm.arm_to_arm import (
+    ArmPose,
+    ArmToArmGuard,
+    GapChecks,
+    HeldByOtherArm,
+    PartCapsules,
+    SharedSpace,
+)
 from positronic.drivers.roboarm.guard import Attachment
 
 sk = pytest.importorskip('shared_kinematics')
@@ -25,6 +32,7 @@ STEP_RAD = 0.01  # how far a joint of a test arm turns in one tick
 ROUNDING_M = 2e-4
 CAMERA = Attachment('camera', 'wrist', 'link5', (0.02, 0.0, 0.075), (0.05, 0.0, 0.075), 0.03)
 MOUNTS = (geom.Transform3D(np.array([0.0, 0.3, 0.0])), geom.Transform3D(np.array([0.0, -0.3, 0.0])))
+ANY_STEP = np.full(6, -np.inf), np.full(6, np.inf)
 HOME = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 # The left arm stands here in the way of a right arm that turns to ``INTO_MIDDLE[1]``
 IN_THE_WAY = np.array([-0.7, 1.2, 1.0, 0.0, 0.0, 0.0])
@@ -61,13 +69,14 @@ class _Arm:
         self.shutting_down = False
         self.sag = np.zeros(6)
         self.checked: Callable[[np.ndarray], np.ndarray] = lambda joints: joints
+        self.within = ANY_STEP
 
     def tick(self) -> None:
         away = self.guard.way_out(self.sent)
         move = (self.target if away is None else away) - self.sent
         joints = self.checked(self.sent + move * min(1.0, self.step_rad / max(np.max(np.abs(move)), 1e-12)))
         self.sent = self.guard.step(
-            self.sent, self.sent + self.sag, joints, self.checked, shutting_down=self.shutting_down
+            self.sent, self.sent + self.sag, joints, self.within, self.checked, shutting_down=self.shutting_down
         )
         self.came.append(self.sent)
 
@@ -314,6 +323,37 @@ def test_an_arm_holds_still_while_no_new_message_comes_and_goes_on_with_the_next
     np.testing.assert_allclose(right.sent, right.target)
 
 
+def test_a_blocking_move_waits_for_the_first_pose_of_the_other_arm_until_the_timeout():
+    arms = _Pair()
+    guard, since = arms.arms[0].guard, arms.clock.now()
+    assert guard.waits_to_meet(since)
+    arms.clock.advance(guard.shared.meet_timeout_s + TICK_S)
+    with pytest.raises(TimeoutError, match='heard nothing'):
+        guard.waits_to_meet(since)
+    arms.run(TICK_S)
+    assert not guard.waits_to_meet(since)
+
+
+def test_a_held_move_ends_after_its_deadline_by_what_holds_it():
+    """An arm in the way ends the move as held; an arm that is silent ends it with a plain timeout."""
+    arms = _Pair(IN_THE_WAY)
+    right = arms.arms[1]
+    deadline = right.guard.move_deadline_s(2.0)
+    assert deadline == 2.0 + right.guard.shared.blocked_timeout_s
+    assert not right.guard.holds_move(deadline + 1.0, deadline)
+    right.target = INTO_MIDDLE[1]
+    arms.run(3.0)
+    assert right.guard.holds_move(deadline, deadline)
+    with pytest.raises(HeldByOtherArm):
+        right.guard.holds_move(deadline + 1.0, deadline)
+    arms.ports[0].cut = True
+    arms.run(2 * right.guard.shared.silent_s)
+    assert right.guard.holds_move(deadline, deadline)
+    with pytest.raises(TimeoutError, match='silent') as silent:
+        right.guard.holds_move(deadline + 1.0, deadline)
+    assert not isinstance(silent.value, HeldByOtherArm)
+
+
 def test_an_arm_that_moves_sends_the_joints_that_it_reads():
     """The joints read are where the arm is; the step of the tick is still to come."""
     arms = _Pair()
@@ -413,6 +453,17 @@ def test_where_each_arm_holds_the_other_the_right_arm_goes_back_waits_and_the_le
     assert left.guard.way_out(left.sent) is None
 
 
+def test_an_arm_that_is_told_to_stay_makes_way_no_more():
+    arms = _into_each_other()
+    right = arms.arms[1]
+    arms.run(0.1)
+    assert right.guard.way_out(right.sent) is not None
+    right.guard.stay()
+    right.target = stopped = right.sent
+    arms.run(1.0)
+    np.testing.assert_array_equal(right.sent, stopped)
+
+
 def test_an_arm_that_went_back_waits_while_the_other_arm_moves_on_slowly():
     """A part of the left arm moves about 0.1 mm in a tick, so two poses in a row are almost the same."""
     arms = _into_each_other()
@@ -471,6 +522,23 @@ def test_a_way_back_that_another_check_blocks_ends_and_the_arm_waits():
     assert longest * TICK_S < 1.0
 
 
+def test_a_step_that_the_other_arm_turns_stays_inside_its_range():
+    """Without a range, the slide along the left arm turns joints 4 to 6 of the right arm too."""
+    turns = []
+    for still in (False, True):
+        arms = _Pair(IN_THE_WAY)
+        right = arms.arms[1]
+        right.target = INTO_MIDDLE[1]
+        if still:
+            most = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+            right.within = -most, most
+        arms.run(3.0)
+        assert arms.nearest().gap_m >= GAP_M - ROUNDING_M
+        turns.append(np.max(np.abs(np.array(right.came)[:, 3:])))
+    assert turns[0] > 1e-3
+    assert turns[1] == 0.0
+
+
 def test_a_cut_step_that_the_other_checks_do_not_let_through_holds_the_arm():
     """The slide along the other arm goes through the other checks too: here they let through only the whole step."""
     arms = _Pair(IN_THE_WAY)
@@ -486,7 +554,9 @@ def test_a_cut_step_that_the_other_checks_do_not_let_through_holds_the_arm():
         cuts.append(joints)
         return whole
 
-    np.testing.assert_array_equal(right.guard.step(stopped, stopped, whole, refuse, shutting_down=False), stopped)
+    np.testing.assert_array_equal(
+        right.guard.step(stopped, stopped, whole, ANY_STEP, refuse, shutting_down=False), stopped
+    )
     assert cuts
 
 
@@ -514,6 +584,6 @@ def test_a_step_takes_a_small_part_of_a_control_tick():
     took = []
     for _ in range(200):
         started = time.process_time()
-        right.guard.step(right.sent, right.sent, right.sent + STEP_RAD, lambda joints: joints, shutting_down=False)
+        right.guard.step(right.sent, right.sent, right.sent + STEP_RAD, ANY_STEP, right.checked, shutting_down=False)
         took.append(time.process_time() - started)
     assert np.median(took) < TICK_S / 4
