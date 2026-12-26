@@ -4,6 +4,7 @@ from collections.abc import Generator, Iterator
 from enum import Enum, auto
 from typing import Any, Literal, get_args
 
+import cv2
 import numpy as np
 
 import pimm
@@ -555,6 +556,11 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
     def _depth_mode(self):
         return getattr(sl.DEPTH_MODE, self._depth_mode_name.upper())
 
+    @staticmethod
+    def _rgb(bgra: np.ndarray) -> np.ndarray:
+        # A numpy index of the channels gives one plane per colour, and the next copy of it is about ten times slower.
+        return cv2.cvtColor(bgra, cv2.COLOR_BGRA2RGB)
+
     def _emit_stereo(self, camera: 'sl.Camera', capture_ns: int) -> None:
         pair = sl.Mat()
         result = camera.retrieve_image(pair, sl.VIEW.SIDE_BY_SIDE)
@@ -576,7 +582,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
                 self._stereo_failures,
             )
             self._stereo_failures = 0
-        self._stereo_adapter = NumpySMAdapter.lazy_init(pair.get_data()[:, :, [2, 1, 0]], self._stereo_adapter)
+        self._stereo_adapter = NumpySMAdapter.lazy_init(self._rgb(pair.get_data()), self._stereo_adapter)
         self.stereo.emit(self._stereo_adapter, time=self._frame_time(camera, capture_ns))
 
     def _frame_with_right_view(
@@ -588,8 +594,8 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         if (result := camera.retrieve_image(right, sl.VIEW.RIGHT, sl.MEM.CPU, size)) != sl.ERROR_CODE.SUCCESS:
             logger.error('Camera %s gave no right view of a frame: %s. It sends no frame.', self._serial_number, result)
             return None
-        rgb = right.get_data()[:, :, [2, 1, 0]]
-        self._camera_frame = CameraFrame.lazy_init_outputs(left, {keys.RIGHT_VIEW: rgb}, self._camera_frame)
+        outputs = {keys.RIGHT_VIEW: self._rgb(right.get_data())}
+        self._camera_frame = CameraFrame.lazy_init_outputs(left, outputs, self._camera_frame)
         return self._camera_frame
 
     def _grab_frame(self, clock: pimm.Clock) -> GrabOutcome:
@@ -635,8 +641,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
             message = f'Camera {self._serial_number} sent near-black images for {self.NEAR_BLACK_FAULT_SEC:g} s'
             self._hold(DeviceFault(message, FaultKind.CAMERA))
             return GrabOutcome.NEAR_BLACK
-        # The images are in BGRA format, convert to RGB
-        np_image = bgra[:, :, [2, 1, 0]]
+        np_image = self._rgb(bgra)
 
         # Emit main frame (either single view or side-by-side)
         # Note: For side-by-side, we emit the full (H, W*2, 3) image
@@ -655,6 +660,8 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         return GrabOutcome.NO_IMAGE if frame is None else GrabOutcome.SENT
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Sleep]:
+        # 0 runs each OpenCV call on the calling thread, so the camera process starts no pool of OpenCV threads.
+        cv2.setNumThreads(0)
         fps_counter = pimm.utils.RateCounter('Camera')
 
         if self._mono and (
@@ -687,8 +694,13 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         while not should_stop.value:
             # Grab first, so a ready call asked while the camera opened finds the frame that open gave.
             if self._error is None:
-                self._grab_frame(clock)
+                outcome = self._grab_frame(clock)
                 fps_counter.tick()
+                if outcome is GrabOutcome.SENT:
+                    # A grab waits for its image, so the sleep below only takes time from the frame after it. With a
+                    # second grab here, two frames share one sleep.
+                    self._grab_frame(clock)
+                    fps_counter.tick()
             for call in self.ready.incoming():
                 yield from self._make_ready(call, clock, should_stop)
             for call in self.recover.incoming():
