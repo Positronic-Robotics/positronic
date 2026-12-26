@@ -1,10 +1,10 @@
 # /// script
-# requires-python = "==3.10.*"
+# requires-python = "==3.11.*"  # MuJoCo 4 needs 3.11
 # dependencies = [
 #     "msgpack",
 #     "websockets",
 #     "robosuite==1.4.1",
-#     "mujoco==3.2.3",  # pin to openpi's LIBERO eval engine version, so our physics matches the policy's training/eval
+#     "mujoco==4.0.1",
 #     "numpy<2",
 #     # LIBERO is not listed here: it declares ``install_requires=[]`` and ships ``libero`` as a PEP 420 namespace
 #     # package, so no wheel carries it — the launcher puts a source checkout on ``PYTHONPATH``. These are the
@@ -20,11 +20,17 @@
 #     "matplotlib",
 #     "pyyaml",
 # ]
+#
+# [tool.uv.exclude-newer-package]  # MuJoCo 4.0.1 is newer than `exclude-newer` of positronic's `pyproject.toml`
+# mujoco = "2026-11-12T00:00:00Z"
+# mujoco-core = "2026-11-12T00:00:00Z"
+# mujoco-studio = "2026-11-12T00:00:00Z"
+# mujoco-studio-wasm = "2026-11-12T00:00:00Z"
 # ///
 """LIBERO behind the env-server protocol: a standalone server for LIBERO tasks in its own interpreter.
 
-positronic is pinned ``>=3.11`` and LIBERO needs ``<=3.10``, so this never shares positronic's venv:
-``uv run env.py`` reads the inline metadata above to build a 3.10 environment with LIBERO, and positronic
+LIBERO needs ``robosuite`` 1.4 and ``torch`` older than 2.6, so this never shares positronic's venv:
+``uv run env.py`` reads the inline metadata above to build an environment with LIBERO, and positronic
 launches it as a subprocess that ``EnvConnection`` connects to over the socket. It imports only ``libero`` +
 robosuite + the positronic-free ``server``/``protocol`` modules (placed on ``PYTHONPATH`` by the launcher),
 never ``positronic`` itself.
@@ -56,6 +62,8 @@ import mujoco
 import mujoco_ik  # pyright: ignore[reportMissingImports] -- a flat module on the env server's PYTHONPATH
 import numpy as np
 import protocol  # pyright: ignore[reportMissingImports] -- a flat module on the env server's PYTHONPATH
+import robosuite_compat
+import scene
 from robosuite.utils.transform_utils import mat2quat, quat2axisangle
 from server import EnvProtocol, EnvServer
 
@@ -76,6 +84,8 @@ from libero.libero import benchmark, get_libero_path  # noqa: E402  # pyright: i
 from libero.libero.envs import OffScreenRenderEnv  # noqa: E402  # pyright: ignore[reportMissingImports]
 
 logger = logging.getLogger(__name__)
+
+robosuite_compat.patch_robosuite()
 
 # An IK solve stops within these errors, so a Cartesian delta of a joint mode that is smaller moves no joint.
 _IK_POSITION_TOLERANCE = 1e-4  # m
@@ -98,8 +108,8 @@ class LiberoEnv(EnvProtocol):
         # rebuilds when the token's spec differs, so one server can serve any task without a restart.
         self._key = None
         self._control_mode = None
-        self._env = None
-        self._init_states = None
+        self._env: Any = None
+        self._init_states: Any = None
         self._meta = None
         self._control_dt = None
         # Cached at build: model-structure indices, invariant across resets of the same task XML.
@@ -170,6 +180,7 @@ class LiberoEnv(EnvProtocol):
             camera_heights=camera_resolution,
             camera_widths=camera_resolution,
         )
+        self._env.env.set_xml_processor(scene.keep_texture_brightness)
         self._meta = {'suite': suite_name, 'task_id': task_id, 'task': task.language}
         self._control_dt = 1.0 / self._env.env.control_freq
         robot = self._env.env.robots[0]
@@ -199,6 +210,8 @@ class LiberoEnv(EnvProtocol):
             self._env.seed(seed)
             self._env.reset()
             raw = self._env.set_init_state(self._init_states[seed % len(self._init_states)])
+            if scene.raise_sunk_objects(self._model, self._sim.data._data):
+                raw = self._env.set_init_state(self._sim.get_state().flatten())
             # ``set_init_state`` only places objects kinematically (``sim.forward``, no dynamics), so they start
             # mid-fall. Step a held arm with the gripper open so they settle before the first observation, the
             # zero-pose-delta/open-gripper action openpi waits out as ``LIBERO_DUMMY_ACTION``.
@@ -206,7 +219,7 @@ class LiberoEnv(EnvProtocol):
                 raw, _reward, _done, _info = self._env.step(np.zeros(len(self._controller.input_max)).tolist() + [-1.0])
         obs = self._observe(raw)
         self._grip = obs[protocol.OBS_GRIP]
-        # ``robot_meta`` is empty: the 3.10 server can't import positronic to emit the Panda model, so the eval
+        # ``robot_meta`` is empty: this server can't import positronic to emit the Panda model, so the eval
         # supplies it via ``static_meta`` (``bundled_panda_model``). ``meta`` carries the scene/task identity.
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: obs}],

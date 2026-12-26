@@ -1,6 +1,6 @@
 """The LIBERO env-server e2e, as a pytest.
 
-It drives the real env-server subprocess, which needs LIBERO's 3.10 interpreter and offscreen rendering: a demo
+It drives the real env-server subprocess, which needs LIBERO's interpreter and offscreen rendering: a demo
 replay from a tiny committed ``.npz`` fixture, and the task list the benchmark itself answers. That is too heavy
 for the normal suite, so this path is kept out of the default ``testpaths``: the dedicated
 ``.github/workflows/libero-e2e.yaml`` lane runs it by explicit path (Linux software rendering,
@@ -31,7 +31,7 @@ _FIXTURE = os.path.join(os.path.dirname(__file__), 'libero_spatial_task0.npz')
 @pytest.mark.skipif(
     not os.path.exists(_FIXTURE), reason='e2e fixture missing — generate it on a LIBERO box with make_fixture.py'
 )
-@pytest.mark.timeout(900)  # the env server bootstraps its 3.10 deps on first run, which can take minutes
+@pytest.mark.timeout(900)  # the env server bootstraps its deps on first run, which can take minutes
 @pytest.mark.parametrize('command_mode', ['cartesian', 'cartesian_delta'])
 def test_demo_replay_reaches_success(command_mode):
     rate = run_replay(_FIXTURE, suite='libero_spatial', task_id=0, command_mode=command_mode)

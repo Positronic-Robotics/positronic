@@ -1,7 +1,7 @@
 """End-to-end check that the LIBERO env server works: replay recorded demo episodes over the socket.
 
 ``validate.py`` checks the command transform's *algebra* in-process. This drives the **real boundary**:
-positronic launches the env-server subprocess (its own 3.10 interpreter) and replays LIBERO demo episodes through
+positronic launches the env-server subprocess (its own interpreter) and replays LIBERO demo episodes through
 the actual socket as ``CartesianPosition`` waypoints, asserting the task reaches ``done``.
 
 It is a genuine (non-circular) oracle because each waypoint is anchored on the eef pose read **from the
@@ -15,7 +15,7 @@ exercises that path too.
 
 The episodes come from a tiny committed ``.npz`` fixture — a few demos' action sequences + initial states, a few
 KB, not the multi-GB benchmark; ``make_fixture.py`` extracts it once from a demo HDF5 on a LIBERO box. Run on a
-LIBERO box (the env server bootstraps its 3.10 deps via ``uv run --no-project``)::
+LIBERO box (the env server bootstraps its deps via ``uv run --no-project``)::
 
     uv run --locked python -m positronic.simulator.libero.e2e \
         --fixture positronic/simulator/libero/tests/libero_spatial_task0.npz

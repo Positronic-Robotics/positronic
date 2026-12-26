@@ -1,10 +1,10 @@
 # /// script
-# requires-python = "==3.10.*"
+# requires-python = "==3.11.*"  # MuJoCo 4 needs 3.11
 # dependencies = [
 #     "msgpack",
 #     "websockets",
 #     "robosuite==1.4.1",
-#     "mujoco==3.2.3",  # pin to openpi's LIBERO eval engine version, so our physics matches the policy's training/eval
+#     "mujoco==4.0.1",
 #     "numpy<2",
 #     # LIBERO is not listed here: it ships ``libero`` as a namespace package with no installable wheel, so the
 #     # caller puts a source checkout on ``PYTHONPATH`` (see ``launcher._ensure_libero_src``). These are the
@@ -20,8 +20,14 @@
 #     "matplotlib",
 #     "pyyaml",
 # ]
+#
+# [tool.uv.exclude-newer-package]  # MuJoCo 4.0.1 is newer than `exclude-newer` of positronic's `pyproject.toml`
+# mujoco = "2026-11-12T00:00:00Z"
+# mujoco-core = "2026-11-12T00:00:00Z"
+# mujoco-studio = "2026-11-12T00:00:00Z"
+# mujoco-studio-wasm = "2026-11-12T00:00:00Z"
 # ///
-"""On-box validation for ``LiberoEnv``'s command transform — runs inside LIBERO's own 3.10 interpreter.
+"""On-box validation for ``LiberoEnv``'s command transform — runs inside LIBERO's own interpreter.
 
 positronic is pinned ``>=3.11`` and cannot import LIBERO/robosuite/mujoco, so the FK/IK/normalization in
 ``env.py`` cannot be unit-tested in positronic's suite. This script builds the real env and checks the transform
@@ -66,7 +72,7 @@ _FK_ATOL = 2e-4  # a fresh FK recompute vs the live stepped eef site agree only 
 # ``bundled_panda_model``'s ``EE_LINK`` restated against link7, because this script runs in LIBERO's venv
 # and cannot import positronic: the same transform as ``frame_transform(panda_urdf, 'link7', EE_LINK)``.
 # ``LiberoAdapter`` passes ``PANDA_HAND_FRAME``, which claims LIBERO's eef site is exactly this pose.
-# rules-allow: hardcoded-keys — this script runs in LIBERO's 3.10 venv, where positronic is not importable, so
+# rules-allow: hardcoded-keys — this script runs in LIBERO's venv, where positronic is not importable, so
 # there is no shared constant to reach for; naming the body is the point of the check
 _LINK7_BODY = 'robot0_link7'
 _LINK7_TO_EEF_POS = (0.0, 0.0, 0.1654)
