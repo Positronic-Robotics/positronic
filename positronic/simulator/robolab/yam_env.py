@@ -24,6 +24,8 @@ import yam_spec
 from env import RobolabEnv
 from yam_robolab import apply_look, convert, register_envs
 
+from robolab.core.utils.isaaclab_compat import as_torch  # pyright: ignore[reportMissingImports]
+
 
 class YamEnv(RobolabEnv):
     """The two-arm YAM robot of ``yam_spec`` at ``STATION`` in a RoboLab task, with the 14-value joint position action.
@@ -83,7 +85,7 @@ class YamEnv(RobolabEnv):
 
     def _arm_observations(self, proprio: dict[str, Any]) -> list[dict[str, Any]]:
         # The proprio group holds no joint velocities, so they come from the articulation.
-        joint_vel = self._robot.data.joint_vel[:, self._joint_ids].cpu().numpy()
+        joint_vel = as_torch(self._robot.data.joint_vel)[:, self._joint_ids].cpu().numpy()
         joint_vel = joint_vel.reshape(self._num_envs, len(yam_spec.SIDES), -1)
         observations: list[dict[str, Any]] = [{} for _ in range(self._num_envs)]
         for arm, side in enumerate(yam_spec.SIDES):

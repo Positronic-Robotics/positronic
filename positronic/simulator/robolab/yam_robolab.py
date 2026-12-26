@@ -4,7 +4,9 @@ Import it only after the Isaac app starts. It runs in RoboLab's interpreter and 
 """
 
 import copy
+import dataclasses
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 # Isaac Lab, its USD libraries and robolab resolve from RoboLab's own uv project at run time, so the checker cannot see
@@ -31,7 +33,11 @@ from robolab.core.observations.observation_utils import (  # pyright: ignore[rep
     generate_image_obs_from_cameras,
     generate_obs_cfg,
 )
-from robolab.core.utils.isaaclab_compat import as_torch, quat_isaaclab_to_wxyz  # pyright: ignore[reportMissingImports]
+from robolab.core.utils.isaaclab_compat import (  # pyright: ignore[reportMissingImports]
+    ISAACLAB_USES_XYZW,
+    as_torch,
+    quat_isaaclab_to_wxyz,
+)
 from robolab.variations.backgrounds import HomeOfficeBackgroundCfg  # pyright: ignore[reportMissingImports]
 from robolab.variations.camera import EgocentricMirroredWideAngleHighCameraCfg  # pyright: ignore[reportMissingImports]
 from robolab.variations.lighting import SphereLightCfg  # pyright: ignore[reportMissingImports]
@@ -145,6 +151,75 @@ def _bind_finger_friction(stage: Any, fingers: spec.Fingers) -> None:
     stage.GetRootLayer().Save()
 
 
+def _importer_args() -> dict[str, Any]:
+    """The converter settings that Isaac Lab 2.2 and Isaac Lab 3 name in different ways, for one result: convex hull
+    colliders, mimic joints kept, and one flat USD."""
+    if ISAACLAB_USES_XYZW:  # Isaac Lab 3: the importer always keeps the mimic joints
+        return {'collision_type': 'Convex Hull', 'run_asset_transformer': False, 'run_multi_physics_conversion': False}
+    # Isaac Lab 2.2 passes the mimic flag to the importer's ``set_parse_mimic``, so True keeps the mimic joints.
+    return {'collider_type': 'convex_hull', 'convert_mimic_joints_to_normal_joints': True}
+
+
+def _flatten_links(stage: Any) -> None:
+    """Put the links side by side under the robot's own prim, with the articulation root on that prim.
+
+    The importer of Isaac Sim 5 writes this layout. The one of Isaac Sim 6 nests each link in its parent link, under a
+    ``Geometry`` scope that is the articulation root. Isaac Lab applies the rigid body properties (gravity off among
+    them) and the contact sensors to the outermost rigid body of a branch only, so in a nested robot every link but the
+    base plate goes without them. The joints hold their frames relative to their bodies, so the move leaves them as
+    they are.
+    """
+    root = stage.GetDefaultPrim()
+    top = root.GetPath()
+    links = [prim for prim in Usd.PrimRange(root) if prim.HasAPI(UsdPhysics.RigidBodyAPI)]
+    if all(prim.GetParent() == root for prim in links):
+        return
+    cache = UsdGeom.XformCache()
+    poses = {prim.GetName(): cache.ComputeRelativeTransform(prim, root)[0] for prim in links}
+    moves = {prim.GetPath(): top.AppendChild(prim.GetName()) for prim in links}
+    if len(poses) != len(links):
+        raise RuntimeError(f'two links of the robot USD share a name: {sorted(str(path) for path in moves)}')
+    scopes = {path.GetPrefixes()[len(top.GetPrefixes())] for path in moves} - set(moves)
+
+    layer = stage.GetRootLayer()
+    deepest_first = sorted(moves, key=lambda path: path.pathElementCount, reverse=True)
+    for old in deepest_first:
+        if not Sdf.CopySpec(layer, old, layer, moves[old]):
+            raise RuntimeError(f'the link {old} of the robot USD did not move to {moves[old]}')
+        parent = layer.GetPrimAtPath(old.GetParentPath())
+        del parent.nameChildren[old.name]
+
+    # The emptied scope goes: its Newton schema would keep it an articulation root.
+    for scope in scopes:
+        if layer.GetPrimAtPath(scope).nameChildren:
+            raise RuntimeError(f'{scope} of the robot USD holds more than links')
+        del layer.GetPrimAtPath(top).nameChildren[scope.name]
+    UsdPhysics.ArticulationRootAPI.Apply(root)
+
+    def moved(target: Any) -> Any:
+        link = next((old for old in deepest_first if target.HasPrefix(old)), None)
+        return target if link is None else target.ReplacePrefix(link, moves[link])
+
+    for prim in stage.TraverseAll():
+        for relationship in prim.GetRelationships():
+            targets = relationship.GetTargets()
+            if targets != [moved(target) for target in targets]:
+                relationship.SetTargets([moved(target) for target in targets])
+    for name, pose in poses.items():
+        xform = UsdGeom.Xformable(stage.GetPrimAtPath(top.AppendChild(name)))
+        xform.ClearXformOpOrder()
+        rotation = pose.ExtractRotationQuat()
+        for op, value in (
+            (xform.AddTranslateOp, pose.ExtractTranslation()),
+            (xform.AddOrientOp, rotation),
+            (xform.AddScaleOp, Gf.Vec3d(1.0, 1.0, 1.0)),
+        ):
+            attr_name = f'xformOp:{op.__name__[3:-2].lower()}'
+            xform.GetPrim().RemoveProperty(attr_name)
+            op(UsdGeom.XformOp.PrecisionDouble).Set(value)
+    layer.Save()
+
+
 def convert(out_dir: Path, station: spec.Station) -> tuple[Path, Path]:
     """The robot USD and the stand USD of ``station``, written into ``out_dir``.
 
@@ -163,17 +238,16 @@ def convert(out_dir: Path, station: spec.Station) -> tuple[Path, Path]:
             usd_file_name='yam_bimanual.usd',
             fix_base=True,
             merge_fixed_joints=False,
-            # Isaac Lab 2.2 passes this flag to the importer's ``set_parse_mimic``, so True keeps the mimic joints.
-            convert_mimic_joints_to_normal_joints=True,
-            collider_type='convex_hull',
             self_collision=False,
             make_instanceable=False,
             force_usd_conversion=True,
             joint_drive=UrdfConverterCfg.JointDriveCfg(
                 gains=UrdfConverterCfg.JointDriveCfg.PDGainsCfg(stiffness=100.0, damping=1.0)
             ),
+            **_importer_args(),
         )
     )
+    _flatten_links(Usd.Stage.Open(converter.usd_path))
     _make_mimic_rigid(Usd.Stage.Open(converter.usd_path))
     if station.look is not None:
         _paint_robot(Usd.Stage.Open(converter.usd_path), station.look, station.wrist_case)
@@ -236,7 +310,9 @@ def _robot_cfg(robot_usd: Path, stand_usd: Path, station: spec.Station) -> type:
                     enabled_self_collisions=False,
                     solver_position_iteration_count=64,
                     solver_velocity_iteration_count=4,
-                    fix_root_link=True,
+                    # The importer of Isaac Sim 6 fixes the base plate to the robot's own prim, a joint that Isaac Lab 3
+                    # does not take for one to the world. It would fail to add a second one.
+                    fix_root_link=None if ISAACLAB_USES_XYZW else True,
                 ),
             ),
             init_state=ArticulationCfg.InitialStateCfg(
@@ -286,7 +362,10 @@ def _robot_cfg(robot_usd: Path, stand_usd: Path, station: spec.Station) -> type:
     for name, camera in _cameras(station).items():
         setattr(YamCfg, name, camera)
     YamCfg = configclass(YamCfg)
-    YamCfg.table_fixture = TableFixtureCfg(usd_path=str(stand_usd), frame='robot')  # pyright: ignore[reportAttributeAccessIssue]
+    # Isaac Lab 3 sets each field of every dataclass that a config instance carries, and ``TableFixtureCfg`` is frozen.
+    # RoboLab only reads the label, so it goes on as a plain namespace of the same fields.
+    stand = TableFixtureCfg(usd_path=str(stand_usd), frame='robot')
+    YamCfg.table_fixture = SimpleNamespace(**dataclasses.asdict(stand))  # pyright: ignore[reportAttributeAccessIssue]
     YamCfg.ee_recorder_bodies = dict(spec.EE_RECORDER_BODIES)  # pyright: ignore[reportAttributeAccessIssue]
     return YamCfg
 
