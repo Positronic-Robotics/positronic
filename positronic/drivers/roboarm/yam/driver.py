@@ -909,6 +909,18 @@ class _Arm(DriverRun[command.CommandType]):
         rate = self._obstacles.approach_rate_per_s * elapsed
         return self._obstacle_check.clear_step(sent, self._read_joints(), step, rate, bounds.least, bounds.most, False)
 
+    def _servo_goal(self, sent: np.ndarray, joints: np.ndarray, grip: float, *, new_command: bool) -> np.ndarray:
+        """The joint goal ``joints`` of the servo from the joints ``sent``, cut as ``_guarded`` cuts it and to joints
+        where the guard lets the arm rest."""
+        goal = self._guarded(sent, joints, grip, new_command=new_command)
+        if self._guard is None:
+            return goal
+        obs = self.recent_observations()
+        opening = self._gripper(obs, grip).to_commanded(self.clock.now())
+        rest = self._guard.rest_goal(sent, obs[_JOINT_POS], goal, opening)
+        # The second cut puts the goal in force in the report
+        return goal if rest is goal else self._guarded(sent, rest, grip, new_command=False)
+
     def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
         """One tick of the servo toward the arm-base pose ``goal``. The guard cuts the joint goal of the servo, and the
         obstacle check cuts the joints sent within the acceleration cap; the servo plans on from the joints sent."""
@@ -920,7 +932,7 @@ class _Arm(DriverRun[command.CommandType]):
             servo.aim(goal, now)
 
         def guard(start: np.ndarray, joints: np.ndarray) -> np.ndarray:
-            return self._guarded(start, joints, grip, new_command=receipt is not None)
+            return self._servo_goal(start, joints, grip, new_command=receipt is not None)
 
         out = servo.step(now, guard)
         speeds = np.zeros(len(YAM_JOINT_NAMES)) if out.stalled else self._stream_speeds
