@@ -271,6 +271,19 @@ def test_a_camera_mount_of_named_arms_must_name_one_of_them():
         llm_bimanual(model='test', camera_mounts=[{**WRIST_MOUNT, 'camera': keys.WRIST_LEFT_IMAGE}])
 
 
+def test_rig_notes_are_added_to_the_prompt_and_change_nothing_else_in_it(model):
+    requests, replies = model
+    replies.extend([finish(), finish()])
+    notes = 'Keep the hands apart.'
+    for policy in (llm_bimanual(model='test'), llm_bimanual(model='test', rig_notes=notes)):
+        with execution(policy) as (run, runtime, clock):
+            complete(run, runtime, clock, bimanual_observation())
+    bare, noted = (messages[0].parts[0].content for messages, _ in requests)
+    assert notes not in bare
+    assert noted.replace(f'{notes} ', '') == bare
+    assert policy.meta()['rig_notes'] == notes
+
+
 def without_cache_points(messages):
     """The indices of the messages that end with a cache point, and the request as the stored history holds it."""
     marked, stored = [], []
