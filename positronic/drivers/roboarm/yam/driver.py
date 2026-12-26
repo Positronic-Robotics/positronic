@@ -16,7 +16,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable, Generator, Iterator, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast, runtime_checkable
 
@@ -442,6 +442,18 @@ class _SettleReading(NamedTuple):
     on_goal: bool
 
 
+# The least and the most turn of each joint in a step with no bounds
+_ANY_STEP = np.full(len(YAM_JOINT_NAMES), -np.inf), np.full(len(YAM_JOINT_NAMES), np.inf)
+
+
+def _slide_range(asked: np.ndarray, bounds: 'sk.StepBounds | None') -> tuple[np.ndarray, np.ndarray]:
+    """The least and the most turn of each joint in a step that slides in place of ``asked``: inside ``bounds``, or
+    between rest and ``asked``."""
+    if bounds is None:
+        return _ANY_STEP
+    return np.minimum(np.minimum(bounds.least, asked), 0.0), np.maximum(np.maximum(bounds.most, asked), 0.0)
+
+
 class _Arm(DriverRun[command.CommandType]):
     """Control and report one YAM arm and its gripper for a driver run."""
 
@@ -698,11 +710,14 @@ class _Arm(DriverRun[command.CommandType]):
         if self._arm_to_arm is None:
             return joints
 
+        asked = joints
+
         def checked(cut: np.ndarray) -> np.ndarray:
-            """``cut`` as the other checks of the arm let it through."""
+            """``cut`` as the other checks of the arm let it through. A joint that the other arm turns stays inside
+            ``bounds``, or between rest and the step to ``asked``."""
             if sent is None:
                 return cut
-            cut = sent + self._kept_clear(sent, cut - sent)
+            cut = sent + self._kept_clear(sent, cut - sent, _slide_range(asked - sent, bounds))
             return cut if self._guard is None else self._boxed(obs, sent, cut, open_width, bounds)
 
         start = read if sent is None else sent
@@ -806,15 +821,19 @@ class _Arm(DriverRun[command.CommandType]):
             raise RuntimeError('the arm keeps clear of the obstacles at the joints it reads; read them first')
         return self._reading[_JOINT_POS]
 
-    def _kept_clear(self, sent: np.ndarray, step: np.ndarray) -> np.ndarray:
+    def _kept_clear(
+        self, sent: np.ndarray, step: np.ndarray, within: tuple[np.ndarray, np.ndarray] = _ANY_STEP
+    ) -> np.ndarray:
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
         moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap. It turns no joint farther than
-        ``step`` turns its farthest one, and it leaves the joint range only as far as ``step`` does."""
+        ``step`` turns its farthest one, and it leaves the joint range only as far as ``step`` does. Each joint of it
+        turns between the least and the most of ``within``."""
+        step = np.clip(step, *within)
         if self._obstacle_check is None:
             return step
         lower, upper = self._joint_range
-        low = np.minimum(lower, sent + np.minimum(step, 0.0)) - sent
-        high = np.maximum(upper, sent + np.maximum(step, 0.0)) - sent
+        low = np.maximum(np.minimum(lower, sent + np.minimum(step, 0.0)) - sent, within[0])
+        high = np.minimum(np.maximum(upper, sent + np.maximum(step, 0.0)) - sent, within[1])
         rate = self._obstacles.approach_rate_per_s * self._since_sent()
         return self._obstacle_check.clear_step(sent, self._read_joints(), step, rate, low, high, True)
 
@@ -991,8 +1010,11 @@ class _Arm(DriverRun[command.CommandType]):
         return not self._blocked(q)
 
     def hold_where_it_stopped(self) -> tuple[np.ndarray, float]:
-        """Hold the measured position, publish it, and return it as the target."""
+        """Hold the measured position, publish it, and return it as the target. An arm that made way for the other arm
+        stops there too."""
         obs = self.observations()
+        if self._arm_to_arm is not None:
+            self._arm_to_arm.stay()
         self._send(obs[_JOINT_POS], obs[_GRIPPER_POS][0])
         self.publish(obs)
         return np.asarray(obs[_JOINT_POS], dtype=np.float64), self.read_grip(obs)
@@ -1248,6 +1270,15 @@ class _Arm(DriverRun[command.CommandType]):
             self.publish(obs, RobotStatus.BUSY)
             yield self.limiter.wait()
 
+    def _rest_beside_other_arm(self) -> Generator[pimm.Command, None, np.ndarray | None]:
+        """End a blocking move that the other arm held: make way no more, and wait until the chain is still at the
+        joints sent. Return them, or None on a stop."""
+        cast(ArmToArmGuard, self._arm_to_arm).stay()
+        sent = cast(Setpoint, self._setpoint).q
+        tuning = replace(self.move_tuning, min_ramp_s=1 / _CONTROL_HZ)  # there is no way to travel
+        rest = yield from self._come_to_rest(sent, sent, _OPEN_GRIP, tuning, interrupt_on_stop=True, receipt=None)
+        return None if rest is None else sent
+
     def _settle_onto(
         self,
         goal: np.ndarray,
@@ -1457,22 +1488,27 @@ class _Arm(DriverRun[command.CommandType]):
             # The stream comes to rest first: the guard checks the move from the joints the ramp starts at
             yield from self._brake_to_rest(_OPEN_GRIP, receipt)
             target = self._guarded(q, asked, _OPEN_GRIP)
-            reference = yield from self._settle_onto(
-                target, _OPEN_GRIP, self.move_tuning, interrupt_on_stop=True, within_joint_limits=True, receipt=receipt
-            )
+            ended = MoveStatus.ARRIVED if np.array_equal(target, asked) else MoveStatus.BOUNDED
+            try:
+                reference = yield from self._settle_onto(
+                    target,
+                    _OPEN_GRIP,
+                    self.move_tuning,
+                    interrupt_on_stop=True,
+                    within_joint_limits=True,
+                    receipt=receipt,
+                )
+            except HeldByOtherArm as exc:
+                logger.warning(f'The blocking move ends where the arm is: {exc}')
+                reference, ended = (yield from self._rest_beside_other_arm()), MoveStatus.BOUNDED
+                self.moves.errored = False
             if reference is not None:
                 self.publish(self.observations())
-                call.set_result(MoveStatus.ARRIVED if np.array_equal(target, asked) else MoveStatus.BOUNDED)
+                call.set_result(ended)
                 return reference, _OPEN_GRIP
         except ChainFault as exc:
             call.set_exception(_chain_fault(exc))
             raise
-        except HeldByOtherArm as exc:
-            logger.warning(f'The blocking move ends where the arm is: {exc}')
-            self.moves.errored = False
-            self.publish(self.observations())
-            call.set_result(MoveStatus.BOUNDED)
-            return cast(Setpoint, self._setpoint).q, _OPEN_GRIP
         except Exception as exc:
             if target is None and self._setpoint is not None:
                 # The arm never saw the command: a stream at speed brakes within the cap, as before a move

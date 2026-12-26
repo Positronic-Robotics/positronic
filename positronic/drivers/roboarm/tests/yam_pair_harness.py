@@ -27,6 +27,7 @@ from pimm.tests.testing import MockClock
 from positronic.drivers.faults import DeviceFault
 from positronic.drivers.roboarm.arm_to_arm import ArmPose, SharedSpace
 from positronic.drivers.roboarm.guard import BOUNDS_AT_REST_S
+from positronic.drivers.roboarm.motion import Motion
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import (
     ArmGap,
@@ -37,6 +38,7 @@ from positronic.drivers.roboarm.tests.menagerie_judge import (
     judge,
     judge_gap,
 )
+from positronic.drivers.roboarm.yam.driver import DEFAULT_MOTION
 from positronic.drivers.roboarm.yam.guard import yam_box
 from positronic.drivers.utils import MoveAbandoned, MoveStatus
 
@@ -70,6 +72,7 @@ class PairTrace:
     case: PairCase
     traces: tuple[harness.Trace, harness.Trace]
     poses: tuple[list[ArmPose], list[ArmPose]]  # each pose that each arm sent
+    answered_at: tuple[list[float], list[float]]  # when each blocking move of each arm had its answer
 
 
 # Each arm reaches across the middle more often than in the cases of one arm
@@ -141,6 +144,7 @@ class _Pair:
         self.wake = [0.0, 0.0]
         self.calling: list[pimm.calls.Answer[MoveStatus] | None] = [None, None]
         self.answers: list[list[MoveStatus | Exception]] = [[], []]
+        self.answered_at: tuple[list[float], list[float]] = ([], [])
 
     def _live(self) -> list[int]:
         return [k for k in range(2) if not self.runs[k].ended and not self.links[k].stopped]
@@ -160,6 +164,7 @@ class _Pair:
             self.answers[k].append(calling.result())
         except Exception as exc:
             self.answers[k].append(exc)
+        self.answered_at[k].append(self.clock.now())
         self.calling[k] = None
 
     def _serve(self, k: int, pending: list[harness.Step], elapsed: float) -> None:
@@ -228,21 +233,28 @@ def _box() -> Any:
 
 @harness.collect_after
 def run_pair(
-    case: PairCase, guard: bool, clear_boxes: bool = False, shared: bool | None = None, servo_on: bool = False
+    case: PairCase,
+    guard: bool,
+    clear_boxes: bool = False,
+    shared: bool | None = None,
+    servo_on: bool = False,
+    motion: Motion = DEFAULT_MOTION,
+    blocked_timeout_s: float = SharedSpace.blocked_timeout_s,
 ) -> PairTrace:
     """Run both arms of ``case`` on one mock clock, with the box and the arm-to-arm guard when ``guard``, then stop
     the drivers, which park the arms. With ``clear_boxes``, a ``set_bounds`` call with no box goes to each arm at rest
     before the case. ``shared`` runs the arm-to-arm guard with no box, or the box with no arm-to-arm guard.
-    ``servo_on`` runs each stream of world poses on the servo."""
+    ``servo_on`` runs each stream of world poses on the servo. ``motion`` limits the joints of each arm, and
+    ``blocked_timeout_s`` is the ``SharedSpace`` setting of that name."""
     clock = MockClock()
     with pimm.World() as world:
         runs = []
         for arm, (mount, arm_case) in enumerate(zip(MOUNTS, case.arms, strict=True)):
-            kwargs: dict[str, Any] = {'base_pose': mount}
+            kwargs: dict[str, Any] = {'base_pose': mount, 'motion': motion}
             if guard:
                 kwargs['box'] = _box()
             if guard if shared is None else shared:
-                kwargs['shared_space'] = SharedSpace(goes_back=arm == 1)
+                kwargs['shared_space'] = SharedSpace(goes_back=arm == 1, blocked_timeout_s=blocked_timeout_s)
             runs.append(harness._Run(arm_case, world, kwargs, clock=clock, servo_on=servo_on))
         links = [_Link(clock, case.link, np.random.default_rng(case.seed + 10 + k)) for k in range(2)]
         for k, link in enumerate(links):
@@ -262,7 +274,12 @@ def run_pair(
         )
         for c, r, answers in zip(case.arms, runs, pair.answers, strict=True)
     )
-    return PairTrace(case, (left, right), ([pose for _, pose in links[0].sent], [pose for _, pose in links[1].sent]))
+    return PairTrace(
+        case,
+        (left, right),
+        ([pose for _, pose in links[0].sent], [pose for _, pose in links[1].sent]),
+        pair.answered_at,
+    )
 
 
 def _sampled(trace: harness.Trace, times: np.ndarray, values: np.ndarray) -> np.ndarray:

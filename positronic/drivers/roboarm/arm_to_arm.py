@@ -243,6 +243,11 @@ class ArmToArmGuard:
             self._path.pop()
         return self._path[-1]
 
+    def stay(self) -> None:
+        """Make way no more: the arm follows its command again from its next step."""
+        if self._mode is not _Mode.FOLLOW:
+            self._enter(_Mode.FOLLOW, self._clock.now(), self._turned_at)
+
     def step(
         self,
         sent: np.ndarray,

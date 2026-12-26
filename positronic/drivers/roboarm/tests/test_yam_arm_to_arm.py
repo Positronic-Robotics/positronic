@@ -20,8 +20,10 @@ from positronic.drivers.roboarm.arm_to_arm import GapChecks
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests import yam_pair_harness as pair_harness
 from positronic.drivers.roboarm.tests.menagerie_judge import MenagerieYam, MenagerieYamPair, PairVerdict, Source
+from positronic.drivers.roboarm.yam.driver import DEFAULT_MOTION
 from positronic.drivers.roboarm.yam.guard import yam_parts
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
+from positronic.drivers.roboarm.yam.settle import MOVE_SETTLE
 from positronic.drivers.utils import MoveAbandoned, MoveStatus
 
 pytest.importorskip('shared_kinematics')
@@ -175,6 +177,52 @@ def test_two_blocking_moves_into_the_same_space_each_get_an_answer_and_stay_apar
     answers = [answer for arm in trace.traces for answer in arm.answers]
     assert len(answers) == 2
     assert MoveStatus.BOUNDED in answers and set(answers) <= {MoveStatus.ARRIVED, MoveStatus.BOUNDED}
+
+
+@pytest.mark.parametrize('pushes_at_s', [5.8, 6.2])
+def test_a_blocking_move_that_ends_on_the_way_back_answers_once_the_arm_stays(
+    pushes_at_s: float, judge_model: MenagerieYamPair
+):
+    """The left arm stands in the way of the right arm, and pushes on just before the timeout of the right arm."""
+
+    def reach(sign: float, turn_rad: float) -> command.JointPosition:
+        return command.JointPosition(np.array([sign * turn_rad, 1.2, 1.0, 0.0, 0.0, 0.0]))
+
+    duration_s = 9.0
+    left = (
+        harness.Step(0.0, harness.Kind.JOINTS, reach(-1.0, 0.9)),
+        harness.Step(pushes_at_s, harness.Kind.JOINTS, reach(-1.0, 1.5)),
+    )
+    right = (harness.Step(0.5, harness.Kind.BLOCKING, reach(1.0, TURN_RAD)),)
+    arms = tuple(harness.Case(0, steps, harness.Faults(), duration_s=duration_s) for steps in (left, right))
+    case = pair_harness.PairCase(0, (arms[0], arms[1]), CLEAN_LINK, duration_s=duration_s)
+    trace = pair_harness.run_pair(case, guard=True, blocked_timeout_s=0.0)
+    _assert_apart(pair_harness.judge_pair(trace, judge_model))
+    arm, (answered_at,) = trace.traces[1], trace.answered_at[1]
+    assert arm.answers == [MoveStatus.BOUNDED]
+    before = (arm.times > arm.start_s) & (arm.times < answered_at)
+    assert np.min(np.diff(arm.sent[before, 0])) < -1e-3  # the arm was on its way back
+    after = (arm.times >= answered_at) & (arm.times < arm.start_s + duration_s)
+    assert np.count_nonzero(after) > 50
+    assert np.max(np.ptp(arm.sent[after, :6], axis=0)) == 0.0
+    assert np.max(np.ptp(arm.where[after, :6], axis=0)) < MOVE_SETTLE.still_position_rad
+
+
+def test_a_step_that_the_other_arm_turns_keeps_the_motion_limits_of_each_joint():
+    """The wrist is slower than the other joints, and a slide along the other arm turns it."""
+    speed, accel = np.array([np.pi] * 3 + [0.3] * 3), 12.0
+    motion = dataclasses.replace(DEFAULT_MOTION, speed=speed, accel=np.full(6, accel))
+    trace = pair_harness.run_pair(_into_the_middle(), guard=True, clear_boxes=True, motion=motion)
+    for arm in trace.traces:
+        in_case = (arm.times > arm.start_s) & (arm.times < arm.start_s + 4.0)
+        dt = np.diff(arm.times[in_case])[:, None]
+        speeds = np.diff(arm.sent[in_case, :6], axis=0) / dt
+        assert np.max(np.abs(speeds[:, 3:])) > 0.01  # the other arm turned the wrist
+        assert np.all(np.abs(speeds) <= speed + 1e-9)
+        # A joint may stop at once, but it gains speed only within the acceleration limit
+        same_way = np.sign(speeds[1:]) == np.sign(speeds[:-1])
+        gained = np.abs(speeds[1:]) - np.where(same_way, np.abs(speeds[:-1]), 0.0)
+        assert np.all(gained <= accel * dt[1:] + 1e-9)
 
 
 def test_a_blocking_move_beside_a_silent_arm_answers_a_device_fault_and_does_not_move():

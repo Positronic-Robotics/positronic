@@ -451,6 +451,17 @@ def test_where_each_arm_holds_the_other_the_right_arm_goes_back_waits_and_the_le
     assert left.guard.way_out(left.sent) is None
 
 
+def test_an_arm_that_is_told_to_stay_makes_way_no_more():
+    arms = _into_each_other()
+    right = arms.arms[1]
+    arms.run(0.1)
+    assert right.guard.way_out(right.sent) is not None
+    right.guard.stay()
+    right.target = stopped = right.sent
+    arms.run(1.0)
+    np.testing.assert_array_equal(right.sent, stopped)
+
+
 def test_an_arm_that_went_back_waits_while_the_other_arm_moves_on_slowly():
     """A part of the left arm moves about 0.1 mm in a tick, so two poses in a row are almost the same."""
     arms = _into_each_other()
