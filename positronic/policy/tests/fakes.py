@@ -21,7 +21,7 @@ def start_policy(
         try:
             obs = yield
             while True:
-                obs = OverlayMapping(obs, add=runtime.start_tick(runtime.observed_ns))
+                obs = OverlayMapping(obs, add=runtime.start_tick())
                 try:
                     step = run.send(obs)
                 except StopIteration as end:

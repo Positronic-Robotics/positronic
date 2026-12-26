@@ -203,6 +203,14 @@ When no keys come in the silence limit, for example from a closed page, the clut
 new press of Space turns the clutch on again. Wait for the window to offer the countdown before restarting.
 A press to release the clutch cannot start a new countdown after handback.
 
+### The headset and leader arms in one service
+
+Run `positronic teleop` with the headset, `--leaders` and `--input_per_session=True`. Each session then picks its input
+with the session parameter `teleop_input`: `HEADSET` or `LEADERS`. A session that names none uses the headset. The
+leaders take the controls from `--pedal`, or with no pedal, from the keys of the window. In a trial, only the samples
+of its input count. So a pedal press does nothing in a headset trial, and a headset press does nothing in a leader
+trial. The contact buzz acts only in a headset trial.
+
 ### Record operator terms
 
 If an agreement covers every operator using this service, set `POSITRONIC_INTERVENTION_LICENSE` in the

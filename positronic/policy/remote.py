@@ -39,6 +39,7 @@ from positronic.utils.lazy import OverlayMapping
 from .base import Obs, Policy, PolicyRun, Processor, Runtime, Step
 from .codecs import PolicyCommandError
 from .codecs.action import JointPositionAction
+from .compatibility import value_only_stack
 from .executor import ExecutionRuntime, _episode_executor, report_server_time
 from .needs import Needs, joined_needs_entry, stated_needs
 from .sequential import Sequential
@@ -384,7 +385,7 @@ class RemotePolicy(Policy):
 
             recorded_usage = None
             infer = _RecordedInference(runtime, session, compress_images, self._jpeg_quality)
-            run = execution.start(stack, infer)
+            run = execution.start(value_only_stack(stack), infer)
             obs = yield
             while True:
                 try:

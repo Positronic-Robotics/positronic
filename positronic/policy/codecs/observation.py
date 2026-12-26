@@ -1,5 +1,5 @@
 import operator
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import partial
 from typing import Any, Self
 
@@ -12,7 +12,7 @@ from positronic import keys
 from positronic.dataset import Signal, transforms
 from positronic.dataset.episode import Episode
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Get, Identity
-from positronic.policy.base import Obs
+from positronic.policy.base import Obs, Sample
 
 from .base import Codec
 from .metadata import LEROBOT_FEATURES, lerobot_vector
@@ -29,6 +29,34 @@ def bimanual_joints_state(data: Obs) -> np.ndarray:
         state.append(np.asarray(data[keys.arm_signal(keys.JOINTS, arm)]).reshape(-1))
         state.append(np.asarray(data[keys.arm_channel(keys.GRIP, arm)], dtype=np.float32).reshape(-1))
     return np.concatenate(state).astype(np.float32)
+
+
+class _SampleValues(Mapping[str, Any]):
+    def __init__(self, obs: Obs):
+        self._obs = obs
+
+    def __getitem__(self, name: str) -> Any:
+        field = self._obs[name]
+        return field.value if isinstance(field, Sample) else field
+
+    def __contains__(self, name: object) -> bool:
+        return name in self._obs
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._obs)
+
+    def __len__(self) -> int:
+        return len(self._obs)
+
+
+class UnpackSamples(Codec):
+    """Expose top-level sample values. Plain fields and commands pass through unchanged."""
+
+    def encode(self, data: Obs) -> Obs:
+        return _SampleValues(data)
+
+    def decode(self, data: Any) -> Any:
+        return data
 
 
 class SelectObservationFields(Codec):
