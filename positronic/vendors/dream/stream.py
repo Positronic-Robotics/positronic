@@ -46,7 +46,7 @@ class DreamStream(Policy):
     def meta(self) -> dict:
         return {policy_keys.ACTION_FPS: dream.FPS, **observations_entry(CAMERAS)}
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, infer: Callable[[Obs], list[dict] | None]) -> PolicyRun:
         paths = [[name] for name in CAMERAS]
         encode = TransformImages(*dream.UPLOAD_SIZE, mode=ResizeMode.BOUND, paths=paths) | EncodeVideo(

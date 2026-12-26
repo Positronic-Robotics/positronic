@@ -1085,11 +1085,9 @@ def logged_execution(monkeypatch):
     """An episode runtime with a log, whose ``submit`` the test sets."""
     with pimm.World(virtual_time=True) as world:
         log = EpisodeLog(lambda: Time(world=world.clock.now_ns()))
-        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE, log=log)
-        try:
+        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
+        with telemetry.records_to(log.put), closing(runtime):
             yield runtime, cast(VirtualClock, world.clock), log
-        finally:
-            runtime.close()
 
 
 def _plan_series(log: EpisodeLog) -> dict[str, list]:

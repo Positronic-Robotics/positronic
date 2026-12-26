@@ -1342,16 +1342,17 @@ def _run_logged_calls(policy: RemotePolicy, obs: Obs, times_ns: tuple[int, ...] 
     each logged series."""
     log = EpisodeLog(lambda: Time(world=0))
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE, log=log)
-    run = start_policy(runtime, policy)
-    try:
-        for now[0] in times_ns:
-            run.send(obs)
-            assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
-            run.send(obs)
-    finally:
-        runtime.close()
-        run.close()
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    with telemetry.records_to(log.put):
+        run = start_policy(runtime, policy)
+        try:
+            for now[0] in times_ns:
+                run.send(obs)
+                assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+                run.send(obs)
+        finally:
+            runtime.close()
+            run.close()
     return _logged_series(log)
 
 
@@ -1393,7 +1394,10 @@ def test_a_synchronous_call_logs_live_episode_times_without_advancing_the_decisi
 
     session.infer.side_effect = infer
     log = EpisodeLog(lambda: Time(world=now))
-    with closing(Executor(lambda: now, simulated=True, charge=InferenceCharge.NONE, log=log)) as executor:
+    with (
+        telemetry.records_to(log.put),
+        closing(Executor(lambda: now, simulated=True, charge=InferenceCharge.NONE)) as executor,
+    ):
         with closing(ExecutionRuntime(executor)) as runtime, closing(policy.run(runtime)) as run:
             next(run)
             step = run.send(executor.start_tick())
@@ -1406,16 +1410,17 @@ def test_a_synchronous_call_logs_live_episode_times_without_advancing_the_decisi
 def test_a_remote_call_that_fails_records_its_error_and_no_answer(served):
     address, _, _ = served()
     log = EpisodeLog(lambda: Time(world=0))
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE, log=log)
-    run = start_policy(runtime, RemotePolicy('websocket', address))
-    try:
-        run.send({'fail': True})
-        runtime.wait(timeout_sec=5)
-        with pytest.raises(RuntimeError, match='model failed'):
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    with telemetry.records_to(log.put):
+        run = start_policy(runtime, RemotePolicy('websocket', address))
+        try:
             run.send({'fail': True})
-    finally:
-        runtime.close()
-        run.close()
+            runtime.wait(timeout_sec=5)
+            with pytest.raises(RuntimeError, match='model failed'):
+                run.send({'fail': True})
+        finally:
+            runtime.close()
+            run.close()
     series = _logged_series(log)
     assert _call(series, CallLog.ID) == [0] and _call(series, CallLog.SENT_NS) == [0]
     assert 'model failed' in _call(series, CallLog.ERROR)[0]

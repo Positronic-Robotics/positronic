@@ -17,6 +17,7 @@ from websockets.sync.server import ServerConnection, serve
 
 from pimm.time import Time
 from positronic import keys as rig
+from positronic import telemetry
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.eval import InferenceCharge
@@ -555,8 +556,8 @@ def logged_episode(websocket, drive) -> dict[str, list]:
     Returns the values of each series that the episode logged.
     """
     log = EpisodeLog(lambda: Time(world=0))
-    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE, log=log)
-    with patch('positronic_wire.roboarena.connect', return_value=websocket):
+    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
+    with telemetry.records_to(log.put), patch('positronic_wire.roboarena.connect', return_value=websocket):
         run = start_policy(runtime, roboarena_policy.RoboarenaPolicy(ADDRESS))
         try:
             drive(runtime, run)
@@ -630,10 +631,7 @@ class TestTheCallLog:
         def record(*_):
             held['record'].append(connection_lock.locked())
 
-        with (
-            patch.object(client, 'infer_reply', side_effect=round_trip),
-            patch.object(runtime, 'record', side_effect=record),
-        ):
+        with patch.object(client, 'infer_reply', side_effect=round_trip), telemetry.records_to(record):
             endpoint_over(client, ANNOUNCED, runtime, connection_lock)(encoded())
 
         assert held == {'round_trip': [True], 'record': [False]}

@@ -223,7 +223,7 @@ class SwitchHold(Policy):
     def meta(self) -> dict[str, Any]:
         return self._policy.meta()
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime) -> PolicyRun:
         hold = _Hold(self._channels, self._step_limits)
         unpack = UnpackSamples()

@@ -516,7 +516,7 @@ class Harness(pimm.ControlSystem):
     ``policy_keys.PRIVILEGED_FAULTS``, the time it held an error under ``policy_keys.PRIVILEGED_FAULT_NS`` and its
     recorded samples under ``policy_keys.PRIVILEGED_SAMPLES``. Harness appends commands after emission and waits for
     writer finalization before answering the rollout. A rollout without a writer records nothing. Each pass of the
-    episode loop moves the values that the policy records with ``runtime.record`` into the recording for at most
+    episode loop moves the values that the policy records with ``telemetry.record`` into the recording for at most
     ``LOG_DRAIN_BUDGET_NS``, and the episode end moves the rest. A ``done`` payload that names an item outside
     ``eval_keys.NAMESPACE`` fails the episode.
 
@@ -1111,6 +1111,11 @@ class Harness(pimm.ControlSystem):
             f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}': log.rejected,
         }
 
+    @staticmethod
+    def _log_scope(log: EpisodeLog | None) -> AbstractContextManager[None]:
+        """Bind only while running policy code, never across a yield to the scheduler."""
+        return telemetry.records_to(log.put if log is not None else None)
+
     def _rollout(
         self,
         should_stop: pimm.SignalReceiver,
@@ -1131,7 +1136,10 @@ class Harness(pimm.ControlSystem):
         while not should_stop.value and payload is None:
             sampled_ns = self._now_ns()
             if completed or resume_at_ns is None or sampled_ns >= resume_at_ns:
-                stepped = self._step(withheld_poses, stated_poses, needs, runtime, policy_run, resume_at_ns, gc_steps)
+                with self._log_scope(log):
+                    stepped = self._step(
+                        withheld_poses, stated_poses, needs, runtime, policy_run, resume_at_ns, gc_steps
+                    )
                 if isinstance(stepped, _PolicyEnded):
                     ended = stepped
                 else:
@@ -1199,13 +1207,12 @@ class Harness(pimm.ControlSystem):
             simulated=self._embodiment.simulated,
             charge=task.inference_charge,
             max_real_time_factor=rollout.max_real_time_factor,
-            log=log,
         )
         # Start the policy in the scope, so that the calls it submits before its first step count too.
         with self._telemetry.counting_encodes():
             policy_run = None
             try:
-                with cancel_opening_if(rollout.cancelled):
+                with cancel_opening_if(rollout.cancelled), self._log_scope(log):
                     policy_run = rollout.policy.run(runtime)
                     next(policy_run)
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
@@ -1252,7 +1259,8 @@ class Harness(pimm.ControlSystem):
                 logging.info('Policy runtime closed')
                 if policy_run is not None:
                     logging.info('Closing the policy')
-                    policy_run.close()
+                    with self._log_scope(log):
+                        policy_run.close()
                     logging.info('Policy closed')
 
         self._telemetry.end(clock.now())

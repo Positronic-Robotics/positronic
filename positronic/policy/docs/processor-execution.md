@@ -325,8 +325,6 @@ required episode records remain open.
    be checked without `meta()`? Does any policy need rig information before its first observation?
 7. **Who advances a child?** Compare a suspended program with a model producing shadow predictions during
    takeover. Revisit helper dependencies, `pause_while_not_driving`, handback and commands withheld by a parent.
-8. **Where does a run live in the stack?** Can logging and profiling share a path that distinguishes two
-   instances of the same processor by role? Keep configuration, identity and licensing separate from control.
 
 ## Migration plan
 
@@ -343,8 +341,10 @@ removing the `Runtime` argument. Keep the public signature change separate from 
    rather than opening a second span around the same work.
 3. **Run startup.** Let the caller prime and close the generator. Built-in processors decorate `run` to trace each
    resumption. Callers need no knowledge of instrumentation. Leave requirements and metadata unchanged.
-4. **Reporting.** Separate scoped, write-only diagnostics from required episode records and startup data.
-   Test early termination and server reporting before removing `record` and `set_metadata` from processors.
+4. **Reporting.** Use explicit telemetry scopes for roles such as `base` and `manager`. Prefix recorded series
+   and label spans with the same path. Profiling a processor must not change its recorded series.
+   Separate required episode records and startup data before removing `set_metadata`. Test early termination
+   and server reporting.
    Try targeting `harness.step` by name instead of threading `step_ms` and the GC span through helpers.
    Compare the cost with batched writes and preserve episode counts for samples taken between steps.
 5. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
@@ -356,8 +356,11 @@ removing the `Runtime` argument. Keep the public signature change separate from 
    Simplify telemetry: let `Async` own worker execution and `Remote` own the round trip. Rename
    `policy.submit` at this boundary: it times execution, not submission. Preserve `charged_ms` and the
    timing report's grouping of encodes by call.
-8. **Serving.** Start one generator per session, then separate `Remote` from policy assembly. Compare a
-   stateful run locally and remotely, including codec placement. Prefer preserving the wire over maintaining
-   two Python APIs. Keep the server installation lightweight.
+8. **Processors inside servers.** Let a model session run a composition of processors around the loaded model.
+   Try moving [DreamZero's frame history and prediction cadence](../../vendors/dreamzero/serving/server.py)
+   into a processor. Verify that sessions share weights but not history, and that the same stack runs locally.
+   Keep the server installation lightweight.
+9. **Remote execution.** Separate `Remote` from policy assembly. Forward resumptions to a session and compare
+   a stateful run locally and remotely, including codec placement. Preserve the wire where possible.
 
 Revisit buffer optimizations, `SERVER` charging and cross-machine notifications separately.

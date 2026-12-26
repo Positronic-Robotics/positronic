@@ -26,7 +26,7 @@ class _HoldMark(Policy):
     def meta(self) -> dict[str, Any]:
         return self._manager.meta()
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime) -> PolicyRun:
         run = self._manager.run(runtime)
         try:

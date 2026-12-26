@@ -627,7 +627,7 @@ class LLMPolicy(Policy):
             'image_horizon': self.image_horizon,
         })
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime) -> PolicyRun:
         with self.endpoint.open() as client:
             if client.api_key_fingerprint is not None:

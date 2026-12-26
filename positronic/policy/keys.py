@@ -47,7 +47,7 @@ RESERVED_FIELDS = frozenset({END, HELP, ANSWER})
 POLICY_META = 'inference.policy'
 OUTPUT_PREFIX = 'policy.'
 SERVER_META = f'{POLICY_META}.{SERVER}'
-# The episode records the series ``name`` of ``Runtime.record`` as f'{LOG_PREFIX}{name}', so no output is named ``LOG``
+# The episode stores ``telemetry.record`` series as f'{LOG_PREFIX}{name}', so no output is named ``LOG``
 # or under it. The static items under ``LOG_META`` hold the version of the log and, by series, the counts of the
 # values that the log dropped from a full queue and of the values that it or the recording rejected.
 LOG = 'log'
@@ -88,7 +88,7 @@ class OBS:
 
 
 class CallLog:
-    """The series that a remote policy records with ``Runtime.record`` for each call, under ``NAME``.
+    """The series that a remote policy records with ``telemetry.record`` for each call, under ``NAME``.
 
     ``ID`` is the ``CALL_ID`` of the observation, when it carries one. ``REQUEST`` holds the observation as
     ``remote.request_digest`` gives it, with ``SHAPE`` and ``SHA256`` in place of each large value.
@@ -110,7 +110,7 @@ class CallLog:
 
 
 class PlanLog:
-    """The series that an inference schedule records with ``Runtime.record`` for each answer it reads, under ``NAME``.
+    """The series that an inference schedule records with ``telemetry.record`` for each answer it reads, under ``NAME``.
 
     ``CHUNK`` holds each numeric command value of the chunk as f'{CHUNK}.<channel><suffix>'.
     """

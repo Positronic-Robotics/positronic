@@ -216,7 +216,7 @@ def call_log_fields(runtime: Runtime, call_id: int | None = None) -> cabc.Iterat
     try:
         yield fields
     except Exception as failure:
-        runtime.record(policy_keys.CallLog.NAME, {**fields, policy_keys.CallLog.ERROR: repr(failure)})
+        telemetry.record(policy_keys.CallLog.NAME, {**fields, policy_keys.CallLog.ERROR: repr(failure)})
         raise
     if executor is not None:
         fields[policy_keys.CallLog.ANSWERED_NS] = executor._clock()
@@ -240,7 +240,7 @@ class _RecordedInference:
         with call_log_fields(self._runtime, obs.get(policy_keys.CALL_ID)) as fields:
             trip = round_trip(self._session, obs, self._compress_images, self._jpeg_quality)
         self.answered_session_id = self._session.session_id
-        self._runtime.record(policy_keys.CallLog.NAME, {**fields, **self._answered(obs, trip)})
+        telemetry.record(policy_keys.CallLog.NAME, {**fields, **self._answered(obs, trip)})
         return trip.reply.result
 
     def _answered(self, obs: cabc.Mapping[str, Any], trip: RoundTrip) -> dict[str, Any]:
@@ -273,7 +273,7 @@ class RemotePolicy(Policy):
     the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. The
     declared stack gets an observation of ``keys.travels_on_ask`` only where those needs name it. Where those needs
     name a camera, it gets only the cameras that they name. A server that states usage gives the totals of its latest
-    answer as ``USAGE``. Each call records the series of ``policy_keys.CallLog`` with ``runtime.record``.
+    answer as ``USAGE``. Each call records the series of ``policy_keys.CallLog`` with ``telemetry.record``.
     ``wait_for_server`` waits for the server without a session.
     """
 
@@ -344,7 +344,7 @@ class RemotePolicy(Policy):
         unasked = [name for name in on_ask if name not in asked.observations]
         return OverlayMapping(obs, remove=unasked) if unasked else obs
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
         session = self._client.new_session(args=args, kwargs=kwargs)
         del args, kwargs

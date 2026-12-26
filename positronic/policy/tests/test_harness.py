@@ -2116,7 +2116,7 @@ def test_step_spans_carry_the_step_durations_and_parent_the_policy(episode_harne
     h = episode_harness
 
     class EveryTenMs(Policy):
-        @telemetry.trace(level=telemetry.Level.STEP)
+        @telemetry.instrument(profile=telemetry.Level.STEP)
         def run(self, runtime):
             obs = yield
             while True:
@@ -3419,12 +3419,25 @@ def test_an_output_that_is_a_mapping_fails_the_step(episode_harness):
 LOG_TIMELINES = {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
 
 
+def test_a_suspended_harness_does_not_capture_records_from_its_caller(episode_harness: Any):
+    h = episode_harness
+    h.observation.emit(1)
+    outer: list[str] = []
+    with telemetry.records_to(lambda name, _: outer.append(name)):
+        answer = h.caller(Rollout(Task('record', 1.0), EndAfter(calls=2), h.dataset))
+        next(h.loop)
+        telemetry.record('outside', 1)
+        _until_answered(h, answer)
+    assert outer == ['outside']
+    assert all(name != f'{policy_keys.LOG_PREFIX}outside' for name, _, _ in h.dataset.episodes[0].records)
+
+
 def test_a_run_and_its_submitted_function_record_series_with_the_timelines_of_an_output(episode_harness, tmp_path):
     class Record(Policy):
         def run(self, runtime):
             obs = yield
-            runtime.record('plan', {'id': 1, 'chunk': np.ones(3)})
-            runtime.submit(runtime.record, 'call.answer', b'\x01\x02')
+            telemetry.record('plan', {'id': 1, 'chunk': np.ones(3)})
+            runtime.submit(telemetry.record, 'call.answer', b'\x01\x02')
             obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 1_000_000)
             obs = yield Step({MOTOR: 2}, obs[OBS.TIME_NS] + 1_000_000)
             return PolicyEnd.COMPLETE
@@ -3450,7 +3463,7 @@ def test_a_logged_array_in_another_byte_order_is_recorded_with_its_values(episod
     class Record(Policy):
         def run(self, runtime):
             obs = yield
-            runtime.record('vector', np.array([1.5, -2.0], dtype='>f8'))
+            telemetry.record('vector', np.array([1.5, -2.0], dtype='>f8'))
             obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 1_000_000)
             return PolicyEnd.COMPLETE
 
@@ -3467,12 +3480,12 @@ def test_a_logged_value_that_the_recording_refuses_is_counted_and_the_episode_go
     class Record(Policy):
         def run(self, runtime):
             obs = yield
-            runtime.record('chunk', np.zeros(3))
-            runtime.record('chunk', np.zeros(4))
-            runtime.record('frame', np.zeros((4, 4, 3), dtype=np.uint8))
-            runtime.record('latency', 1.0)
-            runtime.record('latency', np.zeros(3))
-            runtime.record('inference/latency', 1.0)
+            telemetry.record('chunk', np.zeros(3))
+            telemetry.record('chunk', np.zeros(4))
+            telemetry.record('frame', np.zeros((4, 4, 3), dtype=np.uint8))
+            telemetry.record('latency', 1.0)
+            telemetry.record('latency', np.zeros(3))
+            telemetry.record('inference/latency', 1.0)
             obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 1_000_000)
             return PolicyEnd.COMPLETE
 
@@ -3501,7 +3514,7 @@ def test_each_loop_pass_moves_logged_values_within_its_budget_and_the_episode_en
             count = 0
             while True:
                 count += 1
-                runtime.record('count', count)
+                telemetry.record('count', count)
                 obs = yield Step({MOTOR: count}, obs[OBS.TIME_NS] + 5_000_000)
 
     h = episode_harness
@@ -3542,9 +3555,13 @@ def test_an_output_named_for_the_policy_log_fails_the_step(episode_harness, name
 def test_a_dagger_source_records_its_log_series_under_its_name(episode_harness, tmp_path):
     class Manager(Policy):
         def run(self, runtime):
+            telemetry.record('started', True)
             obs = yield
-            runtime.record('plan.id', 7)
-            obs = yield Step({}, obs[OBS.TIME_NS])
+            telemetry.record('plan.id', 7)
+            answer = runtime.submit(telemetry.record, 'worker', 8)
+            while not answer.done():
+                obs = yield Step({}, obs[OBS.TIME_NS])
+            answer.result()
             return PolicyEnd.GIVE_UP
 
     h = episode_harness
@@ -3552,7 +3569,10 @@ def test_a_dagger_source_records_its_log_series_under_its_name(episode_harness, 
     answer = h.caller(Rollout(Task('move', 2.0), Dagger(EndAfter(calls=5), Manager()), LocalDatasetWriter(tmp_path)))
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.GIVE_UP
     episode = LocalDataset(tmp_path)[0]
-    assert list(episode[f'{policy_keys.LOG_PREFIX}{MANAGER}.plan.id'].values()) == [7]
+    prefix = f'{policy_keys.LOG_PREFIX}{MANAGER}.'
+    assert list(episode[f'{prefix}started'].values()) == [True]
+    assert list(episode[f'{prefix}plan.id'].values()) == [7]
+    assert list(episode[f'{prefix}worker'].values()) == [8]
 
 
 def test_output_and_command_can_share_a_local_name(episode_harness, tmp_path):
