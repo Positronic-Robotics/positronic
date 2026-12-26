@@ -493,6 +493,7 @@ class _Arm(DriverRun[command.CommandType]):
         arm_to_arm: ArmToArmGuard | None,
         stops: StopRule,
         hold: _ArmHold,
+        joint1_range: tuple[float, float] | None,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_CONTROL_HZ)
         self.vendor = vendor
@@ -540,6 +541,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._guard = guard
         self._arm_to_arm = arm_to_arm
         self._stops = stops
+        self._joint1_range = joint1_range
 
     @functools.cached_property
     @_chain_call()
@@ -561,11 +563,27 @@ class _Arm(DriverRun[command.CommandType]):
         return lambda q: JointSpring(stiffness, sag=-lack * gravity.torque(q) / stiffness)
 
     @functools.cached_property
-    def _joint_range(self) -> tuple[np.ndarray, np.ndarray]:
+    def _chain_range(self) -> tuple[np.ndarray, np.ndarray]:
         """The limits the chain reports, less ``_CHAIN_LIMIT_MARGIN_RAD``."""
         limits = np.asarray(self._robot_info[_JOINT_LIMITS], dtype=np.float64)
         margin = self._CHAIN_LIMIT_MARGIN_RAD
         return limits[:, 0] + margin, limits[:, 1] - margin
+
+    @functools.cached_property
+    def _joint_range(self) -> tuple[np.ndarray, np.ndarray]:
+        """The range of each joint target: ``_chain_range``, with joint 1 also inside ``joint1_range``."""
+        lower, upper = (limits.copy() for limits in self._chain_range)
+        if self._joint1_range is not None:
+            lower[0], upper[0] = max(lower[0], self._joint1_range[0]), min(upper[0], self._joint1_range[1])
+        return lower, upper
+
+    def _step_range(self, sent: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The range in which the guard checks a step from the joints ``sent``: ``_joint_range``, reaching to a ``sent``
+        past it but inside ``_chain_range``. A person can turn joint 1 past ``joint1_range`` while the motors are off.
+        The guard then checks each step back from where the arm is, and not from the limit."""
+        lower, upper = self._joint_range
+        lowest, highest = self._chain_range
+        return np.clip(sent, lowest, lower), np.clip(sent, upper, highest)
 
     def emit_meta(self) -> None:
         """Emit the settings that the chain reports it runs this arm with, and the ``ee_mass`` it was opened with, which
@@ -598,6 +616,8 @@ class _Arm(DriverRun[command.CommandType]):
             meta[roboarm_keys.COULOMB_FRICTION_FADE] = None if fade is None else asdict(fade)
         if self._guard is not None and (box := self._guard.bounds_meta) is not None:
             meta[roboarm_keys.WORKSPACE_BOUNDS] = box
+        if self._joint1_range is not None:
+            meta[roboarm_keys.JOINT1_RANGE] = list(self._joint1_range)
         self.meta_out.emit(meta)
 
     @staticmethod
@@ -704,10 +724,11 @@ class _Arm(DriverRun[command.CommandType]):
             sent = None if self._setpoint is None else self._setpoint.q
             if sent is not None:
                 # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
-                inside = np.clip(joints, *self._joint_range)
+                step_range = self._step_range(sent)
+                inside = np.clip(joints, *step_range)
                 gripper, now = self._gripper(obs, grip), self.clock.now()
                 guarded = self._guard.step(
-                    np.clip(sent, *self._joint_range),
+                    np.clip(sent, *step_range),
                     read,
                     inside,
                     1 / _CONTROL_HZ,
@@ -1579,6 +1600,17 @@ class Robot(ParkingArm):
             self._slide_approach_per_s,
         )
 
+    @staticmethod
+    def _checked_joint1_range(limits: tuple[float, float] | None) -> tuple[float, float] | None:
+        """``limits`` as floats. Raises ValueError where joint 1 of the parking pose or of the start pose is outside."""
+        if limits is None:
+            return None
+        lower, upper = (float(limit) for limit in limits)
+        own = YAM_PARK_JOINTS[0], _START_JOINTS[0]
+        if not (lower <= min(own) and max(own) <= upper):
+            raise ValueError(f'joint1_range {limits} must hold joint 1 of the parking and the start pose, {own}')
+        return lower, upper
+
     def __init__(
         self,
         channel: str = 'can0',
@@ -1602,6 +1634,7 @@ class Robot(ParkingArm):
         slide_approach_per_s: float | None = None,
         shared_space: SharedSpace | None = None,
         heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
+        joint1_range: tuple[float, float] | None = None,
         connect: Callable = _connect,
     ) -> None:
         """
@@ -1657,6 +1690,9 @@ class Robot(ParkingArm):
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
             again. The state gives the temperatures of each motor. A chain that reads no temperatures, such as i2rt's
             sim chain, runs no heat guard and gives none.
+        :param joint1_range: The lowest and the highest angle of joint 1, the base joint, in radians. Each target stops
+            there. An arm that starts past a limit comes back from where it is. None leaves joint 1 the range that the
+            chain reports. The arm meta carries a range that is set.
         :param connect: ``(channel, sim, compensation) -> i2rt Robot`` factory; the fake-mode smoke
             injects ``_FakeYam``.
         """
@@ -1688,6 +1724,7 @@ class Robot(ParkingArm):
         self._obstacles = obstacles
         self._attachments = tuple(attachments)
         self._shared_space = shared_space
+        self._joint1_range = self._checked_joint1_range(joint1_range)
         guarded = box is not None or shared_space is not None
         # The box at the start, then of each set_bounds call with a box. The run builds the guard: `World.start`
         # pickles a background control system, and a guard does not pickle
@@ -1854,6 +1891,7 @@ class Robot(ParkingArm):
                 self._arm_to_arm(guard, clock),
                 self._stops,
                 self._arm_hold,
+                self._joint1_range,
             )
             waiting = list(asked)  # until the start move ends
             end = yield from serve_then_park(

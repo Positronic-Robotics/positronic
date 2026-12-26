@@ -312,6 +312,7 @@ class Rig:
         base_pose=None,
         driver: yam.Robot | None = None,
         attachments: tuple[Attachment, ...] = (),
+        joint1_range: tuple[float, float] | None = None,
     ):
         if obstacles.boxes:
             pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
@@ -357,6 +358,7 @@ class Rig:
             obstacles=obstacles,
             attachments=attachments,
             base_pose=base_pose,
+            joint1_range=joint1_range,
         )
         self.clock = MockClock()
         self.driver.commands._bind(ports['commands'])
@@ -3505,6 +3507,77 @@ def test_a_blocking_move_past_the_joint_range_answers_once_the_arm_rests_at_the_
     assert at_limit is not None and rig.clock.now() - at_limit <= yam.MOVE_SETTLE.settle_timeout_s
     assert _asked(rig)[-1][JOINT3] == pytest.approx(limit)
     assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+JOINT1_LIMIT = 1.9
+TURNED_IN = RAISED + np.array([2.4, 0.0, 0.0, 0.0, 0.0, 0.0])  # joint 1 past the limit, inside the range of the chain
+
+
+@pytest.fixture
+def limited() -> Generator[Rig, None, None]:
+    """A rig whose joint 1 stops at ``JOINT1_LIMIT`` to one side and at the range of the chain to the other."""
+    rig = Rig(park_after_idle_s=60.0, joint1_range=(-3.0, JOINT1_LIMIT))
+    yield rig
+    rig.loop.close()
+
+
+@pytest.mark.parametrize('servo_on', [False, True], ids=['stream', 'servo'])
+def test_a_streamed_target_past_the_joint1_range_stops_joint_1_at_its_limit(limited: Rig, servo_on: bool):
+    limited.servo_on.push(servo_on)
+    limited.raise_arm()
+    sent = len(limited.vendor.targets)
+    past = TURNED_IN + np.array([0.0, 0.0, 0.0, 0.3, 0.0, 0.0])
+    limited.commands.push(command.JointPosition(past))
+    limited.tick(6.0)
+
+    asked = _asked(limited)[sent:]
+    assert np.max(asked[:, 0]) <= JOINT1_LIMIT + 1e-9
+    np.testing.assert_allclose(asked[-1], [JOINT1_LIMIT, *past[1:]], atol=1e-3)
+
+
+def test_joint_1_reaches_the_range_of_the_chain_on_the_side_that_a_joint1_range_leaves_wide(limited: Rig):
+    limited.raise_arm()
+    limited.commands.push(command.JointPosition(RAISED - np.array([3.0, 0.0, 0.0, 0.0, 0.0, 0.0])))
+    limited.tick(6.0)
+    assert _asked(limited)[-1][0] == pytest.approx(I2RT_YAM_RANGES[0, 0])
+
+
+def test_a_blocking_move_past_the_joint1_range_ends_bounded_at_the_limit(world: pimm.World, limited: Rig):
+    limited.raise_arm()
+    answer = _sync_caller(world, limited)(command.JointPosition(TURNED_IN))
+    _until_answered(limited, answer)
+
+    assert answer.result() is MoveStatus.BOUNDED
+    assert _asked(limited)[-1][0] == pytest.approx(JOINT1_LIMIT)
+
+
+@pytest.mark.parametrize('servo_on', [False, True], ids=['stream', 'servo'])
+def test_an_arm_past_its_joint1_range_comes_back_with_no_jump(world: pimm.World, limited: Rig, servo_on: bool):
+    limited.servo_on.push(servo_on)
+    limited.vendor._pos[:6] = TURNED_IN
+    limited.ready()
+    limited.tick(1.0)
+    np.testing.assert_allclose(_asked(limited)[-1], TURNED_IN, atol=0.005)  # the open holds it where it lies
+
+    _until_answered(limited, _readier(world, limited)(None))
+
+    asked = _asked(limited)[:, 0]
+    assert np.max(np.abs(np.diff(asked))) <= MAX_JOINT_SPEED / yam._CONTROL_HZ * 1.05
+    assert np.max(asked) <= TURNED_IN[0] + 0.005
+    np.testing.assert_allclose(limited.vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
+
+
+@pytest.mark.parametrize('limits', [(0.1, 2.0), (-2.0, -0.1), (2.0, -2.0), (float('nan'), 1.0)])
+def test_a_joint1_range_that_leaves_out_the_start_or_the_parking_pose_is_rejected(limits: tuple[float, float]):
+    with pytest.raises(ValueError, match='joint1_range'):
+        yam.Robot(joint1_range=limits)
+
+
+def test_the_arm_meta_carries_the_joint1_range_only_where_it_is_set(rig: Rig, limited: Rig):
+    rig.ready()
+    limited.ready()
+    assert roboarm_keys.JOINT1_RANGE not in _last(rig.arm_metas)
+    assert _last(limited.arm_metas)[roboarm_keys.JOINT1_RANGE] == [-3.0, JOINT1_LIMIT]
 
 
 @pytest.mark.parametrize('bad', [np.inf, -np.inf, np.nan])
