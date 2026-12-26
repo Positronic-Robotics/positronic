@@ -41,6 +41,7 @@ from positronic.drivers.roboarm.tests.menagerie_judge import (
 from positronic.drivers.roboarm.yam.driver import DEFAULT_MOTION
 from positronic.drivers.roboarm.yam.guard import yam_box
 from positronic.drivers.utils import MoveAbandoned, MoveStatus
+from positronic.tests.testing_coutils import RecordingEmitter
 
 T = TypeVar('T')
 
@@ -73,6 +74,7 @@ class PairTrace:
     traces: tuple[harness.Trace, harness.Trace]
     poses: tuple[list[ArmPose], list[ArmPose]]  # each pose that each arm sent
     answered_at: tuple[list[float], list[float]]  # when each blocking move of each arm had its answer
+    other_arm_bindings: tuple[list[int], list[int]]  # each count that each arm sent of its commands that the other held
 
 
 # Each arm reaches across the middle more often than in the cases of one arm
@@ -257,9 +259,11 @@ def run_pair(
                 kwargs['shared_space'] = SharedSpace(goes_back=arm == 1, blocked_timeout_s=blocked_timeout_s)
             runs.append(harness._Run(arm_case, world, kwargs, clock=clock, servo_on=servo_on))
         links = [_Link(clock, case.link, np.random.default_rng(case.seed + 10 + k)) for k in range(2)]
+        counts: tuple[RecordingEmitter[int], RecordingEmitter[int]] = (RecordingEmitter(), RecordingEmitter())
         for k, link in enumerate(links):
             runs[k].driver.pose._bind(link, clock=clock)
             runs[1 - k].driver.other_pose._bind(link)
+            runs[k].driver.other_arm_bindings._bind(counts[k], clock=clock)
         pair = _Pair(runs, links, case, clock, clear_boxes)
         start = pair.run()
     left, right = (
@@ -279,6 +283,7 @@ def run_pair(
         (left, right),
         ([pose for _, pose in links[0].sent], [pose for _, pose in links[1].sent]),
         pair.answered_at,
+        ([count for _, count in counts[0].emitted], [count for _, count in counts[1].emitted]),
     )
 
 

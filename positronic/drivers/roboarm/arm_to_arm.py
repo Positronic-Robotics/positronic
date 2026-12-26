@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -65,6 +65,15 @@ class ArmPose:
     read: PartCapsules  # at the joints read
     held_s: float  # how long the other arm holds this arm
     parked: bool = False  # the arm parked and let go, so this pose stands until a newer one comes
+
+
+@runtime_checkable
+class PairedArm(Protocol):
+    """An arm that can share its work space with one other arm."""
+
+    shared_space: SharedSpace | None  # None: the arm runs no arm-to-arm guard
+    # How many commands the other arm held this arm short of; an arm with a ``shared_space`` sends it with each state
+    other_arm_bindings: pimm.ControlSystemEmitter[int]
 
 
 class HeldByOtherArm(TimeoutError):

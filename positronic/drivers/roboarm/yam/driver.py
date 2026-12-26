@@ -474,6 +474,7 @@ class _Arm(DriverRun[command.CommandType]):
         out: pimm.SignalEmitter[SixJointState],
         grip_out: pimm.SignalEmitter[float],
         setpoint_out: pimm.SignalEmitter[Setpoint],
+        other_arm_bindings_out: pimm.SignalEmitter[int],
         base_pose: geom.Transform3D,
         should_stop: pimm.SignalReceiver,
         clock: pimm.Clock,
@@ -509,6 +510,7 @@ class _Arm(DriverRun[command.CommandType]):
         self.out = out
         self.grip_out = grip_out
         self.setpoint_out = setpoint_out
+        self.other_arm_bindings_out = other_arm_bindings_out
         self.state = state
         self._base_pose = base_pose
         self._kin = kinematics
@@ -580,8 +582,8 @@ class _Arm(DriverRun[command.CommandType]):
         it does not report. A chain with a gripper force limit runs the gripper force cap of this moment and the grasp
         tuning, and its limiter holds a stalled gripper with the force of that limit. i2rt's sim chain runs no friction
         and no gripper force limit, and reports neither. The meta names the attachments that the checks keep clear,
-        the heat limits that the arm stops at, and whether its guard runs the self-collision clip. A guard with a box
-        adds the box."""
+        the heat limits that the arm stops at, whether its guard runs the self-collision clip, and the gap that it
+        keeps to the other arm. A guard with a box adds the box."""
         self._reported_force_cap_n = self._force_cap_n
         info = self._robot_info
         meta = {
@@ -591,6 +593,7 @@ class _Arm(DriverRun[command.CommandType]):
             roboarm_keys.HEAT_LIMITS: asdict(self._stops.limits),
             roboarm_keys.CLIP_SELF_COLLISION: self._guard is not None and self._guard.clip_self_collision,
             roboarm_keys.SLIDE_ALONG_SIDES: self._guard is not None and self._guard.slide_along_sides,
+            roboarm_keys.ARM_GAP: None if self._arm_to_arm is None else self._arm_to_arm.shared.arm_gap_m,
         }
         if self._guard is not None and self._guard.slide_along_sides:
             meta[roboarm_keys.SLIDE_APPROACH_PER_S] = self._guard.slide_approach_per_s
@@ -659,8 +662,9 @@ class _Arm(DriverRun[command.CommandType]):
 
     def publish(self, obs: dict[str, np.ndarray], status: RobotStatus | None = None) -> None:
         """Publish the measured state: ERROR after a failed move, else AVAILABLE, the setpoint once the chain received
-        a command, and the arm meta when the gripper force cap changed. Each control step of each move publishes. In
-        shutdown a failed publish is logged, not raised. A shutdown that withholds readings publishes nothing."""
+        a command, the count of the commands that the other arm held where the arm shares its space, and the arm meta
+        when the gripper force cap changed. Each control step of each move publishes. In shutdown a failed publish is
+        logged, not raised. A shutdown that withholds readings publishes nothing."""
         if self._readings_withheld:
             return
         if status is None:
@@ -678,6 +682,8 @@ class _Arm(DriverRun[command.CommandType]):
             self.grip_out.emit(self.read_grip(obs))
             if self._setpoint is not None:
                 self.setpoint_out.emit(self._setpoint)
+            if self._arm_to_arm is not None:
+                self.other_arm_bindings_out.emit(self._arm_to_arm.held_commands)
             if self._force_cap_n != self._reported_force_cap_n:
                 self.emit_meta()
         except Exception:
@@ -1765,7 +1771,7 @@ class Robot(ParkingArm):
         self._motion = motion
         self._obstacles = obstacles
         self._attachments = tuple(attachments)
-        self._shared_space = shared_space
+        self.shared_space = shared_space
         if shared_space is not None:  # refuses a bad attachment here, not in the background process
             yam_parts(self._base_pose, self._attachments)
         self._joint1_range = self._checked_joint1_range(joint1_range, park_tuning.max_correction_rad)
@@ -1798,6 +1804,9 @@ class Robot(ParkingArm):
         # The pose of this arm to the other arm of ``shared_space``, and the pose of that arm
         self.pose = pimm.ControlSystemEmitter[ArmPose](self)
         self.other_pose = pimm.ControlSystemReceiver[ArmPose](self)
+        # How many commands the other arm held this arm short of since the open of the chain, with each state it
+        # publishes. An arm with no ``shared_space`` sends none.
+        self.other_arm_bindings = pimm.ControlSystemEmitter[int](self)
         # Answers once the arm is at the start pose, and opens a lost chain first. An open that holds the arm where it
         # lies answers why. After a miss or such a hold, each call moves the arm to that pose, and fails until it is
         # there.
@@ -1859,10 +1868,10 @@ class Robot(ParkingArm):
 
     def _arm_to_arm(self, clock: pimm.Clock) -> ArmToArmGuard | None:
         """The arm-to-arm guard of a run of the chain."""
-        if self._shared_space is None:
+        if self.shared_space is None:
             return None
         parts = yam_parts(self._base_pose, self._attachments)
-        return ArmToArmGuard(parts, self._shared_space, self.pose, self.other_pose, clock)
+        return ArmToArmGuard(parts, self.shared_space, self.pose, self.other_pose, clock)
 
     def _refuse_bounds_calls(self) -> None:
         """Answer each waiting set_bounds call with an error: it came while a blocking move ran."""
@@ -1915,6 +1924,7 @@ class Robot(ParkingArm):
                 self.state,
                 self.grip,
                 self.setpoint,
+                self.other_arm_bindings,
                 self._base_pose,
                 should_stop,
                 clock,

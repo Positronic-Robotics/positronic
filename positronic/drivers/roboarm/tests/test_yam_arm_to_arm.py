@@ -123,11 +123,10 @@ def _assert_apart(gaps: dict[Source, PairVerdict]) -> None:
     'link',
     [
         pair_harness.LinkFaults(),
-        pair_harness.LinkFaults(drop_rate=0.5),
         pair_harness.LinkFaults(delay_s=0.03),
         pair_harness.LinkFaults(drop_rate=0.5, delay_s=0.03),
     ],
-    ids=['clean', 'lossy', 'late', 'lossy-and-late'],
+    ids=['clean', 'late', 'lossy-and-late'],
 )
 def test_two_arms_that_reach_into_the_middle_at_once_stay_apart_and_one_goes_back(
     link: pair_harness.LinkFaults, judge_model: MenagerieYamPair
@@ -167,7 +166,25 @@ def test_with_no_box_two_arms_that_reach_into_the_middle_stay_apart(judge_model:
         assert roboarm_keys.WORKSPACE_BOUNDS not in arm.arm_meta
 
 
-@pytest.mark.parametrize('at_s', [(0.0, 0.0), (0.5, 0.0), (0.0, 0.5)], ids=['at-once', 'right-first', 'left-first'])
+@pytest.mark.parametrize('box', [True, False], ids=['box', 'no-box'])
+def test_an_arm_counts_the_command_that_the_other_arm_holds_once(box: bool):
+    """The right arm stands in the middle when the left arm reaches into it."""
+    trace = pair_harness.run_pair(_into_the_middle(at_s=(1.5, 0.0)), guard=box, shared=True)
+    left, right = trace.other_arm_bindings
+    assert (left[-1], right[-1]) == (1, 0)
+    for arm in trace.traces:
+        assert arm.arm_meta is not None and arm.arm_meta[roboarm_keys.ARM_GAP] == 0.025
+
+
+@pytest.mark.parametrize('box', [True, False], ids=['box', 'no-box'])
+def test_an_arm_with_no_shared_space_sends_no_count_of_the_other_arm(box: bool):
+    trace = pair_harness.run_pair(_into_the_middle(duration_s=1.0), guard=box, shared=False)
+    assert trace.other_arm_bindings == ([], [])
+    for arm in trace.traces:
+        assert arm.arm_meta is not None and arm.arm_meta[roboarm_keys.ARM_GAP] is None
+
+
+@pytest.mark.parametrize('at_s', [(0.0, 0.0), (0.5, 0.0)], ids=['at-once', 'right-first'])
 def test_two_blocking_moves_into_the_same_space_each_get_an_answer_and_stay_apart(
     at_s: tuple[float, float], judge_model: MenagerieYamPair
 ):

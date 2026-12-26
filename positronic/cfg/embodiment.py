@@ -12,6 +12,7 @@ from positronic import keys
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import camera_meta_sources, cameras_entry
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.arm_to_arm import PairedArm, SharedSpace
 from positronic.drivers.roboarm.guard import Guard
 from positronic.drivers.roboarm.models import YAM_BASE_IN_EARLIER_BASE
 from positronic.eval import (
@@ -155,7 +156,8 @@ def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[
 
     Each port of an arm gets the name of its channel for that side, as ``positronic/MULTI_ARM.md`` states. Each arm
     places its base in the world frame at its ``base_pose``, so ``ee_pose`` lands in the world frame the training data
-    uses, and static_meta records that mount. Each arm parks after a time with no command only between episodes.
+    uses, and static_meta records that mount. Each arm parks after a time with no command only between episodes. An arm
+    with a ``SharedSpace`` also gives the count of its commands that the other arm held.
     """
     if set(arms) != set(keys.BIMANUAL_ARMS):
         raise ValueError(f'bimanual wires the arms {list(keys.BIMANUAL_ARMS)}, got {list(arms)}')
@@ -169,6 +171,11 @@ def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[
         **{
             keys.arm_channel(keys.ROBOT_SETPOINT, side): Observation(arms[side].setpoint, Serializers.setpoint)
             for side in sides
+        },
+        **{
+            keys.arm_signal(keys.GUARD_OTHER_ARM_BINDINGS, side): Observation(arm.other_arm_bindings, None)
+            for side, arm in arms.items()
+            if isinstance(arm, PairedArm) and isinstance(arm.shared_space, SharedSpace)
         },
         **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
     }
