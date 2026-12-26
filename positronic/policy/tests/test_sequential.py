@@ -79,10 +79,9 @@ def test_codec_work_is_inside_submit(nested):
     conversion = (
         Sequential(ThreadCodec(), TransformImages(640, 640, mode=ResizeMode.BOUND)) if nested else ThreadCodec()
     )
-    run = runtime.start(
-        Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10), conversion),
-        lambda obs: [{'value': obs['encoded']}],
-    )
+    stack = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10), conversion)
+    run = stack.run(runtime, lambda obs: [{'value': obs['encoded']}])
+    next(run)
     try:
         first = run.send(runtime.start_tick())
         assert isinstance(first, Step)
@@ -142,7 +141,8 @@ def test_sequence_preserves_normal_processor_completion_and_its_return(with_code
     )
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.timings_to(lambda *_: None) if timed else nullcontext():
-        run = runtime.start(stack)
+        run = stack.run(runtime)
+        next(run)
         try:
             assert run.send({}) == Step({'value': 1}, 123)
             with pytest.raises(StopIteration) as end:
@@ -191,6 +191,7 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
             return {'codec': {self.name: self.factor}}
 
     class Forward(Policy):
+        @telemetry.trace(level=telemetry.Level.STEP)
         def run(self, runtime, infer):
             obs = yield
             try:
@@ -208,7 +209,8 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
     assert stack.meta() == {'codec.outer': 2, 'codec.inner': 3}
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'mixed-stack'):
-        run = runtime.start(stack, infer)
+        run = stack.run(runtime, infer)
+        next(run)
         try:
             assert run.send({'value': 1}) == Step({'value': 11}, 123, outputs=outputs)
             assert events == ['outer.encode', 'processor', 'inner.encode', 'infer', 'inner.decode', 'outer.decode']
@@ -237,6 +239,7 @@ def test_generator_forwards_exceptions_and_closes(finish, timed):
     closed = []
 
     class Recover(Policy):
+        @telemetry.trace(level=telemetry.Level.STEP)
         def run(self, runtime):
             try:
                 yield
@@ -250,7 +253,8 @@ def test_generator_forwards_exceptions_and_closes(finish, timed):
 
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.timings_to(lambda *_: None) if timed else nullcontext():
-        run = runtime.start(Recover())
+        run = Recover().run(runtime)
+        next(run)
         try:
             if finish != 'close':
                 assert run.send({}) == Step({}, 1)

@@ -5,6 +5,7 @@ from typing import Any
 
 from attr import evolve
 
+from positronic import telemetry
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
 from positronic.policy.needs import stated_needs
 from positronic.policy.selector import Mix, Role, Selector, Source
@@ -25,10 +26,11 @@ class _HoldMark(Policy):
     def meta(self) -> dict[str, Any]:
         return self._manager.meta()
 
+    @telemetry.trace(level=telemetry.Level.STEP)
     def run(self, runtime: Runtime) -> PolicyRun:
-        run = runtime.start(self._manager)
+        run = self._manager.run(runtime)
         try:
-            obs = yield
+            obs = yield next(run)
             while True:
                 try:
                     step = run.send(obs)

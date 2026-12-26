@@ -5,6 +5,7 @@ from typing import Any
 
 from positronic_model_server.spec import SEQ
 
+from positronic import telemetry
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import InputT, OutputT, Processor, ProcessorRun, ReturnT, Runtime
@@ -16,7 +17,7 @@ from positronic.utils import flatten_dict
 class Sequential(Processor[InputT, OutputT, ReturnT]):
     """Nest processors and codecs, with the first outermost.
 
-    ``runtime.start(Sequential(A(...), B(...)), infer)`` passes ``infer`` to B's generator and B's
+    Priming ``Sequential(A(...), B(...)).run(runtime, infer)`` passes ``infer`` to B's generator and B's
     generator to A. Each processor controls when and how often it sends inputs to its inner run.
     Codecs encode inputs and decode outputs at their position in the sequence. A codec around a
     generator preserves step timing; a codec around a callable runs wherever that callable runs.
@@ -33,12 +34,14 @@ class Sequential(Processor[InputT, OutputT, ReturnT]):
             for inner in (component._components if type(component) is Sequential else (component,))
         )
 
+    @telemetry.trace(level=telemetry.Level.STEP)
     def run(self, runtime: Runtime, *dependencies: Any) -> ProcessorRun[InputT, OutputT, ReturnT]:
         runs: list[ProcessorRun[Any, Any, Any]] = []
         try:
             for component in reversed(self._components):
                 if isinstance(component, Processor):
-                    inner = runtime.start(component, *dependencies)
+                    inner = component.run(runtime, *dependencies)
+                    next(inner)
                 else:
                     inner = component.wrap(*dependencies)
                 if isinstance(inner, Generator):

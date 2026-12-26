@@ -293,10 +293,9 @@ Moving those responsibilities out of `run` requires separating three uses of `se
 > A processor must be able to describe what it needs without a recorder, and report what it did without
 > changing its computation.
 
-Static configuration already has `meta()`. Try returning run requirements at the initial yield, before the
-first input. A remote run can then report what it learned when opening the session. A parent must combine
-its children's declarations. A diagnostic log cannot replace that handshake. Conversely, [episode logging](../DESIGN.md#recording-and-logging)
-can drop samples. Do not rely on it for a fact that changes control or determines whether data qualifies for training.
+Separate the responsibilities of `meta()` before replacing it. A remote run can learn its inputs only when
+its session opens. Whether that calls for a startup handshake is open. [Episode logging](../DESIGN.md#recording-and-logging)
+can drop samples, so it cannot carry a fact that changes control or determines whether data qualifies for training.
 
 For server reporting, distinguish what belongs in a reply from what belongs in a diagnostic stream. The
 [LLM server](../../vendors/llm/server.py) returns cumulative usage with each reply and writes a separate session
@@ -319,6 +318,15 @@ required episode records remain open.
 4. **What crosses a session boundary?** Test input order under pipelining, generator return versus exception,
    a disconnect during a wait and cleanup. An uncaught exception closes a Python generator. Retrying after a
    state change is not necessarily safe.
+5. **Who may see which signals?** Distinguish what the harness exposes to each policy from what a server
+   requests and what the recorder retains. Filtering at transmission cannot undo earlier disclosure.
+6. **Which inputs need declarations?** Test a field renamed before a remote call and a selector whose
+   children need different inputs. What must be checked before either child runs? How should pose frames
+   be checked without `meta()`? Does any policy need rig information before its first observation?
+7. **Who advances a child?** Compare a suspended program with a model producing shadow predictions during
+   takeover. Revisit helper dependencies, `pause_while_not_driving`, handback and commands withheld by a parent.
+8. **Where does a run live in the stack?** Can logging and profiling share a path that distinguishes two
+   instances of the same processor by role? Keep configuration, identity and licensing separate from control.
 
 ## Migration plan
 
@@ -333,9 +341,8 @@ removing the `Runtime` argument. Keep the public signature change separate from 
    Attach sample age to the nearest enclosing span of the requested name. Skip it if that span is absent;
    adding an intermediate span must not redirect the measurement. Reuse `policy.submit` for worker calls
    rather than opening a second span around the same work.
-3. **Run lifecycle and requirements.** Extract generator priming and closure from `Runtime.start`. Try the
-   initial yield for requirements. Combine child needs and frames before the first observation, including
-   requirements learned during a remote handshake. Account for recording needs separately.
+3. **Run startup.** Let the caller prime and close the generator. Built-in processors decorate `run` to trace each
+   resumption. Callers need no knowledge of instrumentation. Leave requirements and metadata unchanged.
 4. **Reporting.** Separate scoped, write-only diagnostics from required episode records and startup data.
    Test early termination and server reporting before removing `record` and `set_metadata` from processors.
    Try targeting `harness.step` by name instead of threading `step_ms` and the GC span through helpers.

@@ -164,7 +164,7 @@ def test_periodic_samples_do_not_follow_action_waypoints_or_answer_wakeups(perio
 
 def test_periodic_skips_missed_ticks_without_backdating_or_drifting(periodic_execution):
     runtime, now = periodic_execution
-    run = start_policy(runtime, Periodic(fps=10), runtime.start(Echo()))
+    run = start_policy(runtime, Sequential(Periodic(fps=10), Echo()))
     try:
         for tick, index, next_tick in (
             (1_000_000_000, 0, 1_100_000_000),
@@ -1037,7 +1037,7 @@ def test_charged_simulation_refuses_synchronous_polls_before_the_first_call(char
     ):
         for execution in (runtime, remote):
             with pytest.raises(ValueError, match='InferenceCharge.NONE'):
-                execution.start(HoldLatestCommands(fps=10, synchronous=True), infer)
+                next(HoldLatestCommands(fps=10, synchronous=True).run(execution, infer))
         infer.assert_not_called()
 
 

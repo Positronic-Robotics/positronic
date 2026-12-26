@@ -37,7 +37,10 @@ from positronic.utils.versions import Deprecation, Version
 def test_unavailability_withholds_commands_and_resumes_on_recovery(controlled_runtime, status, channel):
     runtime, now, _ = controlled_runtime
     inner = Mock(send=Mock(side_effect=lambda obs: Step(obs, 100_000_000)))
-    run = runtime.start(spec.from_spec(PauseOnUnavailable().to_spec()), inner)
+    policy = spec.from_spec(PauseOnUnavailable().to_spec())
+    assert isinstance(policy, PauseOnUnavailable)
+    run = policy.run(runtime, inner)
+    next(run)
     try:
         obs = {keys.ROBOT_STATUS: RobotStatus.AVAILABLE, channel: status, **runtime.start_tick()}
         assert run.send(obs) == Step({}, now[0] + 1_000_000)
@@ -59,7 +62,8 @@ def test_legacy_pause_returns_the_inner_run_result(controlled_runtime):
 
     inner_run = inner()
     next(inner_run)
-    run = runtime.start(PauseOnUnavailable(), inner_run)
+    run = PauseOnUnavailable().run(runtime, inner_run)
+    next(run)
     with pytest.raises(StopIteration) as end:
         run.send({})
     assert end.value.value is PolicyEnd.COMPLETE

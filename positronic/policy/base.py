@@ -5,14 +5,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Executor as WorkerExecutor
-from functools import partial
 from typing import Any, ClassVar, Generic, ParamSpec, Self
 
 from attr import dataclass, field
 from eval_vocabulary.episode import PolicyEnd
 from typing_extensions import TypeAliasType, TypeVar
-
-from positronic import telemetry
 
 
 class NotAnswered(RuntimeError):
@@ -115,46 +112,6 @@ class Runtime(ABC):
         which appends to the series ``<name>.<key>`` of each key.
         """
 
-    @staticmethod
-    def _timed_run(run: ProcessorRun[InputT, OutputT, ReturnT], name: str) -> ProcessorRun[InputT, OutputT, ReturnT]:
-        """Time each resumption, leaving no span active while the generator is suspended."""
-        result = None
-        try:
-            while True:
-                try:
-                    value = yield result
-                except GeneratorExit:
-                    raise
-                except BaseException as exc:
-                    resume = partial(run.throw, exc)
-                else:
-                    resume = partial(run.send, value)
-                with telemetry.span(name, telemetry.Level.STEP):
-                    try:
-                        result = resume()
-                    except StopIteration as end:
-                        return end.value
-        finally:
-            run.close()
-
-    def start(
-        self, processor: Processor[InputT, OutputT, ReturnT], /, *args: Any, **kwargs: Any
-    ) -> ProcessorRun[InputT, OutputT, ReturnT]:
-        """Create and prime an episode generator. The caller owns its closure.
-
-        Bind telemetry before starting processors; timing wrappers are selected at startup.
-        """
-        run = processor.run(self, *args, **kwargs)
-        initial = next(run)
-        if initial is not None:
-            run.close()
-            raise AssertionError('a processor must yield None before receiving its first input')
-        if not telemetry.enabled(telemetry.Level.STEP):
-            return run
-        timed = self._timed_run(run, telemetry.component_name(processor))
-        next(timed)
-        return timed
-
     @abstractmethod
     def submit(self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Answer[T]:
         """Submit without waiting; raise ``QueueFull`` if the runtime's admission capacity is exhausted."""
@@ -174,8 +131,8 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     """A reusable computation definition with typed inputs and outputs.
 
     Constructors hold configuration. Each ``run`` creates one episode's generator, keeping mutable
-    episode state in its locals. ``Runtime.start`` advances it to its first yield, which must be
-    ``None``, after which ``send(input)`` returns one output. Dependencies are supplied live and already
+    episode state in its locals. The caller advances it to its first yield with ``next(run)``.
+    After that, ``send(input)`` returns one output. Dependencies are supplied live and already
     primed when they are generators. Whoever starts a generator owns its closure. A run ends when it returns. A policy
     run returns a ``PolicyEnd``, and a run around another run returns what that run returned.
     """

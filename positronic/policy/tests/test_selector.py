@@ -438,13 +438,13 @@ def test_a_source_is_checked_for_the_needs_of_its_meta_and_the_needs_its_run_wri
 def test_a_source_whose_run_writes_a_pause_its_meta_does_not_state_is_refused_as_it_starts(runtime):
     model = RecordingNeeds('model', [], needs=Needs(pause_while_not_driving=True))
     with pytest.raises(ValueError, match='pause_while_not_driving as they start'):
-        runtime.start(Selector(Source('model', Role.DRIVER, model), pick=min))
+        start_policy(runtime, Selector(Source('model', Role.DRIVER, model), pick=min))
 
 
 def test_a_source_whose_meta_states_the_pause_its_run_writes_starts(runtime):
     pause = Needs(pause_while_not_driving=True)
     model = RecordingNeeds('model', [], needs=pause, meta=needs_entry(pause))
-    runtime.start(Selector(Source('model', Role.DRIVER, model), pick=min)).close()
+    start_policy(runtime, Selector(Source('model', Role.DRIVER, model), pick=min)).close()
 
 
 def test_a_source_with_the_name_of_a_held_step_fails():

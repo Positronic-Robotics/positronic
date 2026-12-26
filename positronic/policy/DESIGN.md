@@ -157,7 +157,7 @@ One algorithm may drive several robots at once.
   together with the time it wants to be called next.
 - Several runs of the same definition can exist independently, each remembering
   its own episode.
-- The runtime starts a run and prepares it to receive input. Each resumption
+- The caller primes a run to receive its first input. Each resumption
   supplies an input and gets an output back.
 - The framework receives a complete policy definition, creates one runtime per
   episode, and starts the policy. The definition resolves its own dependencies;
@@ -424,7 +424,7 @@ ProcessorRun = TypeAliasType(
 PolicyRun = ProcessorRun[Obs, Step, PolicyEnd]
 ```
 
-The runtime primes a generator to its first yield, which must be `None`.
+The caller primes a generator with `next(run)`.
 After that, sending an input returns its next output. A policy run must yield
 a step for each observation, or return its `PolicyEnd`.
 
@@ -520,7 +520,7 @@ class Answer(ABC, Generic[T]):
 ### The runtime
 
 The harness scopes the rollout's discard signal to the call that starts the policy. Direct callers can
-wrap `runtime.start(policy)` in `with cancel_opening_if(discarded):` from `positronic.utils.opening`.
+wrap `next(run)` in `with cancel_opening_if(discarded):` from `positronic.utils.opening`.
 During startup, nested policies share that recording's signal. A startup wait can obtain it with
 `opening_cancellation()`. The signal expires when the policy first yields or startup raises.
 
@@ -533,10 +533,6 @@ class Runtime(ABC):
 
     # Append a value to the episode's series `name`. Any thread may call it.
     def record(self, name: str, value: Any) -> None: ...
-
-    def start(
-        self, processor: Processor[InputT, OutputT, ReturnT], /, *args: Any, **kwargs: Any
-    ) -> ProcessorRun[InputT, OutputT, ReturnT]: ...
 
     def submit(
         self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
@@ -594,7 +590,7 @@ class Codec:
 `encode` and the wrapped function receive read-only mappings, not private dictionaries. A codec can return
 its input or a lazy view of it. Materialize a dictionary only where needed, for example at serialization.
 
-For example, `runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20)), infer)`
+For example, priming `Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20)).run(runtime, infer)`
 passes the inference callable into the scheduler, and the scheduler's live run
 into `TrajectoryPlayer`. The caller sends observations to the returned run.
 
