@@ -1,6 +1,7 @@
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -167,7 +168,7 @@ def _buttons(
     presses: dict[Button, int] | None = None,
     losses: int = 0,
 ) -> ControllerButtons:
-    """The buttons that the headset page sends for a controller, with ``losses`` of tracking. With no ``presses``, each
+    """The buttons of a controller of the first page in control, with ``losses`` of tracking. With no ``presses``, each
     button that is down has a press count of 1 and the others of 0. So a sample with a button down after a sample with
     it up is one press."""
     values = [0.0] * (max(Button) + 1)
@@ -176,7 +177,7 @@ def _buttons(
     counts = [int(value >= 0.5) for value in values] if presses is None else [0] * len(values)
     for button, count in (presses or {}).items():
         counts[button] = count
-    return ControllerButtons(tuple(values), tuple(counts), losses)
+    return ControllerButtons(tuple(values), tuple(counts), losses, holder=1)
 
 
 def _controls(*down: Control, presses: dict[Control, int] | None = None, restarted: bool = False) -> ControlSample:
@@ -511,9 +512,9 @@ def _pressed_after(previous: ControllerButtons, buttons: ControllerButtons, view
         for count, value, before in zip(previous.presses, buttons.values, previous.values, strict=True)
     )
     views = previous.press_views or (None,) * len(counts)
-    return ControllerButtons(
-        buttons.values,
-        counts,
+    return replace(
+        buttons,
+        presses=counts,
         press_views=tuple(
             view if new > old else shown for old, new, shown in zip(previous.presses, counts, views, strict=True)
         ),
@@ -622,15 +623,15 @@ class _Headset:
 
     def lose_right_in_a_dropped_sample(self) -> None:
         """Count one more loss of the right controller, as after a sample without it that did not arrive."""
-        buttons = self._buttons
-        self._buttons = ControllerButtons(buttons.values, buttons.presses, buttons.losses + 1)
+        self._buttons = replace(self._buttons, losses=self._buttons.losses + 1)
         self._samples(3)
 
     def press_a_twice_in_one_sample(self) -> None:
         """Count two more presses of A on the right controller in one sample, as a quick double press does."""
         counts = list(self._buttons.presses)
         counts[Button.A] += 2
-        self._buttons = _with_current_view(self._service, ControllerButtons(self._buttons.values, tuple(counts)))
+        views = (self._service.state().button_view,) * len(counts)
+        self._buttons = replace(self._buttons, presses=tuple(counts), press_views=views)
         self._samples(3)
 
     def press_left(self, trigger=0.0, stick=0.0, a=0.0, b=0.0) -> None:
@@ -4769,7 +4770,7 @@ def test_a_stale_touch_sample_stops_the_arm_and_grip_until_a_fresh_control_press
     served.controller_positions._bind(positions, clock=SystemClock())
     served.buttons._bind(buttons, clock=SystemClock())
     now = 0.0
-    stream = webxr._ControllerStream(served, lambda: now)
+    stream = webxr._ControllerStream(served, webxr._PageControl(served, math.inf, lambda: now))
 
     def sample(sent_ms: int, presses: int, trigger: float, *, read: bool = True) -> None:
         nonlocal now
@@ -8039,6 +8040,46 @@ def test_the_server_answers_the_headset_page_while_its_socket_is_open_or_after_i
     assert _server_answers_of_the_headset_page([1008]) == [False, True]
 
 
+@needs_node
+def test_the_headset_page_knows_that_another_page_has_control_until_the_service_says_otherwise_or_the_socket_closes():
+    script = (
+        _CORE_JS_STAND_INS
+        + """
+    let onMessage, socket;
+    globalThis.WebSocket = class {
+      constructor() { socket = this; }
+      addEventListener(type, listener) { if (type === 'message') onMessage = listener; }
+    };
+    globalThis.window = { location: { protocol: 'http:', host: 'page', hash: '' }, addEventListener() {} };
+    globalThis.document = { getElementById: () => null, createElement: () => ({}), querySelector: () => null };
+    const storage = { getItem: () => null, setItem() {} };
+    Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
+    Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+    // The page connects again at once
+    globalThis.setTimeout = connect => connect();
+    // `core.js` logs each close
+    const print = console.log;
+    console.log = () => {};
+
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const { startXRApp } = await import(coreUrl);
+    const app = startXRApp({});
+    const seen = [app.isViewer];
+    for (const message of JSON.parse(input)) {
+      if (message === null) socket.onclose({ code: 1006 });
+      else onMessage({ data: JSON.stringify(message) });
+      seen.push(app.isViewer);
+    }
+    print(JSON.stringify(seen));
+    """
+    )
+    viewer, free = {webxr.VIEWER_FIELD: True}, {webxr.VIEWER_FIELD: False}
+    # None is a close of the socket
+    messages = [viewer, {webxr.BUZZ_FIELD: [webxr.RIGHT]}, free, viewer, None]
+    assert _run_page_module('core.js', script, messages) == [False, True, True, False, True, False]
+
+
 def _video_streams_at_each_close() -> list[str | None]:
     """The stream that the video element of the headset page holds when the page closes each of its video connections.
     The page gets the track of its first connection and then connects again, as it does when the video is lost."""
@@ -8955,27 +8996,164 @@ def test_the_headset_page_counts_each_loss_of_a_controller_before_it_chooses_a_p
     ]
 
 
-def _poll_through_the_stream(service: TeleopService, polls: list[list[dict]]) -> None:
-    """Give each group of messages in ``polls`` to the controller channel of one connection of a ``WebXR``, and let the
-    headset bridge of ``service`` read the signals of the ``WebXR`` once after each group. Each signal keeps only its
-    last value."""
-    served = WebXR(port=0, use_https=False, pairing_key=PAIRING_KEY)
-    bridge = command._Bridge(service)
-    bridge.page_input._bind(ManualCommandReceiver())
-    for emitter in (bridge.buzz, bridge.page_state, bridge.view):
-        emitter._bind(RecordingEmitter(), clock=SystemClock())
-    with pimm.World() as world:
-        signals = ((served.controller_positions, bridge.controller_positions), (served.buttons, bridge.buttons))
-        for emitter, receiver in signals:
+class _HeadsetPages:
+    """The headset pages of ``service``, on a ``WebXR`` whose signals its headset bridge reads once in each ``poll``.
+    Each signal keeps only its last value."""
+
+    def __init__(self, service: TeleopService, world: pimm.World):
+        self._service = service
+        self._served = WebXR(port=0, use_https=False, pairing_key=PAIRING_KEY)
+        bridge = command._Bridge(service)
+        bridge.page_input._bind(ManualCommandReceiver())
+        for emitter in (bridge.buzz, bridge.page_state, bridge.view):
+            emitter._bind(RecordingEmitter(), clock=SystemClock())
+        for emitter, receiver in (
+            (self._served.controller_positions, bridge.controller_positions),
+            (self._served.buttons, bridge.buttons),
+            (bridge.keeps_viewers, self._served.keeps_viewers),
+        ):
             sender, reader = world.local_pipe()
             emitter._bind(sender, clock=SystemClock())
             receiver._bind(reader)
-        stream = webxr._ControllerStream(served)
-        loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock())
-        for group in polls:
-            for message in group:
-                stream.take_from_channel(json.dumps(message))
-            next(loop)
+        self._control = webxr._PageControl(self._served, math.inf)
+        self._loop = bridge.run(cast(pimm.SignalReceiver, types.SimpleNamespace(value=False)), SystemClock())
+        self._sent_ms = itertools.count(1.0)
+
+    def connect(self) -> webxr._ControllerStream:
+        return webxr._ControllerStream(self._served, self._control)
+
+    def disconnect(self, page: webxr._ControllerStream) -> None:
+        self._control.release(page)
+
+    def message(self, buttons: ControllerButtons, x: float = 0.0) -> dict:
+        """A message of the right controller, ``x`` metres from ``HAND`` along the x axis. The page shows the current
+        view of the service."""
+        hand = geom.Transform3D(HAND.translation + np.array([x, 0.0, 0.0]), HAND.rotation)
+        seen = _with_current_view(self._service, buttons)
+        return webxr.controller_message({RIGHT: hand}, {RIGHT: seen}, next(self._sent_ms))
+
+    def poll(self, page: webxr._ControllerStream | None = None, *messages: dict) -> None:
+        """Send ``messages`` on the controller channel of ``page``, and let the bridge read the last sample."""
+        if page is not None:
+            for message in messages:
+                page.take_from_channel(json.dumps(message))
+        next(self._loop)
+
+
+@pytest.fixture
+def headset_pages(service: TeleopService) -> Iterator[_HeadsetPages]:
+    with pimm.World() as world:
+        yield _HeadsetPages(service, world)
+
+
+@pytest.mark.parametrize('release_read', [True, False], ids=['release_read', 'release_overwritten'])
+def test_a_page_that_takes_control_drives_no_arm_until_its_own_press_of_a(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    headset_pages: _HeadsetPages,
+    release_read: bool,
+):
+    connection = _readied_connection(service, socket_path, connect)
+    pages, first = headset_pages, headset_pages.connect()
+    pages.poll(first, pages.message(_buttons()))
+    pages.poll(first, pages.message(_buttons(presses={Button.A: 1})))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    # Two presses that no frame applied yet
+    pages.poll(first, pages.message(_buttons(presses={Button.A: 3})))
+    pages.disconnect(first)
+    if release_read:
+        pages.poll()
+    second = pages.connect()
+    # The second page holds A and B from before it takes control, half a metre from the hand of the first page
+    held = _buttons(a=1.0, b=1.0, presses={Button.A: 8, Button.B: 4})
+    pages.poll(second, pages.message(held, x=0.5))
+    time.sleep(HOLD_SEC + 0.05)
+    pages.poll(second, pages.message(held, x=0.5))
+    assert connection.frame(FRAME_REQUEST) == {}
+    assert not service.state().control
+    off = Badge('Control off: connection lost (A: on)', TeleopService.CONTROL_OFF_COLOUR)
+    assert off in service.view_text().lines
+    pages.poll(second, pages.message(_buttons(presses={Button.A: 9, Button.B: 4}), x=0.5))
+    target = connection.frame(FRAME_REQUEST)[ACTION]
+    assert target[:3] == pytest.approx(FRAME_REQUEST[protocol.EE_POSE][:3]), 'control starts where the arm is'
+    connection.close()
+
+
+def test_an_open_page_gets_no_control_when_the_holder_disconnects_in_a_trial_and_the_holder_gets_it_back(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], headset_pages: _HeadsetPages
+):
+    pages, viewer, holder = headset_pages, headset_pages.connect(), headset_pages.connect()
+    connection = _readied_connection(service, socket_path, connect)
+    pages.poll(holder, pages.message(_buttons()))
+    pages.poll(holder, pages.message(_buttons(presses={Button.A: 1})))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    pages.disconnect(holder)
+    for count in range(3):
+        pages.poll(viewer, pages.message(_buttons(presses={Button.A: count}), x=0.5))
+        assert connection.frame(FRAME_REQUEST) == {}
+    again = pages.connect()
+    pages.poll(again, pages.message(_buttons(presses={Button.A: 1})))
+    assert connection.frame(FRAME_REQUEST) == {}, 'control is off after the holder connects again'
+    pages.poll(viewer, pages.message(_buttons(presses={Button.A: 4}), x=0.5))
+    pages.poll(again, pages.message(_buttons(presses={Button.A: 2})))
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    connection.close()
+
+
+@pytest.mark.parametrize('paused', [False, True], ids=['model', 'paused'])
+def test_a_disconnect_of_the_holder_fails_a_takeover_and_the_next_holder_starts_the_next_one_with_a_fresh_ready(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    headset_pages: _HeadsetPages,
+    paused: bool,
+):
+    pages, viewer, holder = headset_pages, headset_pages.connect(), headset_pages.connect()
+    connection = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    pages.poll(holder, pages.message(_buttons()))
+    pages.poll(holder, pages.message(_buttons(presses={Button.B: 1})))
+    connection.wait_open()
+    assert connection.frame(FRAME_REQUEST) == {}
+    if paused:
+        for count in (1, 2):
+            pages.poll(holder, pages.message(_buttons(presses={Button.A: count, Button.B: 1})))
+            connection.frame(FRAME_REQUEST)
+    assert service.state().paused is paused
+    pages.poll(viewer, pages.message(_buttons(presses={Button.B: 2})))
+    pages.disconnect(holder)
+    pages.poll(viewer, pages.message(_buttons(presses={Button.B: 3})))
+    with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
+        connection.frame(FRAME_REQUEST)
+    connection.close()
+    _until_cleared(service)
+    again = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    pages.poll()
+    # The presses of B from before the page took control are no Ready
+    pages.poll(viewer, pages.message(_buttons(presses={Button.B: 4})))
+    with pytest.raises(TimeoutError):
+        again.opening.result(timeout=0.05)
+    pages.poll(viewer, pages.message(_buttons(presses={Button.B: 5})))
+    again.wait_open()
+    assert again.frame(FRAME_REQUEST) == {}
+
+
+def test_a_trial_after_a_restart_of_the_service_waits_for_a_fresh_ready(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], headset_pages: _HeadsetPages
+):
+    connection = connect(socket_path)
+    _until_phase(service, Phase.READY_WAIT)
+    pages, page = headset_pages, headset_pages.connect()
+    # The page stayed open over the restart, so it counts on
+    for _ in range(2):
+        pages.poll(page, pages.message(_buttons(b=1.0, presses={Button.B: 3})))
+    with pytest.raises(TimeoutError):
+        connection.opening.result(timeout=0.05)
+    pages.poll(page, pages.message(_buttons(presses={Button.B: 4})))
+    connection.wait_open()
+    connection.close()
 
 
 @needs_node
@@ -8988,6 +9166,7 @@ def test_takeover_fails_on_a_loss_of_tracking_that_no_sample_of_the_service_show
     service: TeleopService,
     socket_path: Path,
     connect: Callable[..., TeleopConnection],
+    headset_pages: _HeadsetPages,
     take_over: bool,
     pause: bool,
     lost_buttons: list[bool] | None,
@@ -9014,7 +9193,9 @@ def test_takeover_fails_on_a_loss_of_tracking_that_no_sample_of_the_service_show
         'busy': [[tracked], [recovered]],
         'overwritten': [[tracked], [lost, recovered]],
     }[miss]
-    _poll_through_the_stream(service, polls)
+    page = headset_pages.connect()
+    for messages in polls:
+        headset_pages.poll(page, *messages)
     with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
         connection.frame(FRAME_REQUEST)
 

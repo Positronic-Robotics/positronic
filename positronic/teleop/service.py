@@ -136,8 +136,8 @@ class ResumeOutcome(Enum):
 
 class HeadsetControls:
     """The controls that the buttons of one controller of the headset give, by ``layout``. A button is down at
-    ``hold_threshold`` or above. A sample with a press count that went down, or with another number of counts, is of a
-    page that loaded again, so its counts are the counts to count from."""
+    ``hold_threshold`` or above. A sample with a press count that went down, with another number of counts, or of
+    another holder is of another page or of a page that loaded again, so its counts are the counts to count from."""
 
     def __init__(self, layout: Mapping[Control, Button], hold_threshold: float = 0.6):
         if not 0 < hold_threshold <= 1:
@@ -145,11 +145,14 @@ class HeadsetControls:
         self._layout = dict(layout)
         self._hold_threshold = hold_threshold
         self._presses: tuple[int, ...] | None = None
+        self._holder = 0
 
     def sample(self, buttons: ControllerButtons) -> ControlSample:
         previous, self._presses = self._presses, buttons.presses
+        previous_holder, self._holder = self._holder, buttons.holder
         restarted = (
             previous is None
+            or previous_holder != buttons.holder
             or len(previous) != len(buttons.presses)
             or any(now < before for now, before in zip(buttons.presses, previous, strict=True))
         )
@@ -715,6 +718,8 @@ class TeleopService:
         self._sample = _Sample(0, {}, {}, {}, {})
         # The loss count of each controller in the last sample that tracks it
         self._losses: dict[str, int] = {}
+        # The holder of the last sample that tracks a controller, or None before the first
+        self._holder: int | None = None
         # The `time.monotonic_ns()` instant of the last sample that tracks a controller, or None before the first
         self._tracked_at_ns: int | None = None
         self._phase = Phase.IDLE
@@ -986,9 +991,7 @@ class TeleopService:
             touch = None if right is None else right.touch
             if touch is not None and (self._touch_trial is None or touch.trial != self._touch_trial):
                 return
-            # A loss count that grew shows a loss of tracking in a sample that did not reach the service
-            lost = {name for name, state in tracked.items() if state.losses > self._losses.get(name, state.losses)}
-            self._losses.update((name, state.losses) for name, state in tracked.items())
+            lost = self._take_losses(tracked)
             if self._takeover and self._phase is not Phase.ENDED:
                 self._check_takeover_controllers(poses, tracked, lost)
             controls = {**given, **{name: self._headset[name].sample(state) for name, state in tracked.items()}}
@@ -1041,6 +1044,29 @@ class TeleopService:
             filtered = self._filtered(hands, self._clutched, now_ns)
             self._sample = _Sample(now_ns, filtered, tracked, controls, hands)
             self._changed.notify_all()
+
+    def _take_losses(self, tracked: Mapping[str, ControllerButtons]) -> set[str]:
+        """Take the holder and the loss counts of ``tracked``, and give the controllers that were lost since the last
+        sample that tracks them. Hold the lock."""
+        # A loss count that grew shows a loss of tracking in a sample that did not reach the service
+        lost = {name for name, state in tracked.items() if state.losses > self._losses.get(name, state.losses)}
+        self._losses.update((name, state.losses) for name, state in tracked.items())
+        for state in tracked.values():
+            self._take_holder(state.holder)
+        return lost
+
+    def _take_holder(self, holder: int) -> None:
+        """Take the holder of a sample. Control does not go from one holder to the next, also when no sample shows the
+        time between them. Hold the lock."""
+        previous, self._holder = self._holder, holder
+        if previous is None or previous == holder:
+            return
+        self._drop_clutch_presses()
+        self._connection_lost.update(self._trackers)
+        for arm, tracker in self._trackers.items():
+            if tracker.on and not tracker.is_umi_mode:
+                tracker.turn_off()
+                self._log(f'{self._arm_name(arm)} off: connection lost, another page took control')
 
     @property
     def _handing_back(self) -> bool:
@@ -1373,15 +1399,19 @@ class TeleopService:
             self._log(f'Teleop trial: {self._phase} -> {phase} ({cause})')
         self._phase = phase
 
-    def _unhold_pedal(self, now_ns: int) -> None:
-        """Take a sample with the clutch pedal up or no pedal: free each leader that travels, unless the key clutch
-        holds, because then the pedal does not count. Hold the lock."""
-        self._clutch_unheld = True
+    def _drop_clutch_presses(self) -> None:
+        """Discard the clutch presses that no frame applied yet. Hold the lock."""
         tap = self._confirm_tap()
         self._events = [(source, event) for source, event in self._events if event is not Event.CLUTCH]
         self._clutched.clear()
         if self._confirm_tap() is not tap:
             self._button_view += 1
+
+    def _unhold_pedal(self, now_ns: int) -> None:
+        """Take a sample with the clutch pedal up or no pedal: free each leader that travels, unless the key clutch
+        holds, because then the pedal does not count. Hold the lock."""
+        self._clutch_unheld = True
+        self._drop_clutch_presses()
         if not self._key_clutch.held(now_ns):
             self._free_leaders()
 

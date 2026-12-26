@@ -7,6 +7,7 @@ import io
 import itertools
 import json
 import logging
+import math
 import os
 import pwd
 import re
@@ -19,7 +20,7 @@ import sys
 import tempfile
 import time
 import types
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
 
@@ -349,6 +350,11 @@ def test_the_controller_stream_emits_a_sample_in_which_no_controller_is_tracked(
     assert buttons.emitted[1][1] == {webxr.LEFT: None, webxr.RIGHT: None}
 
 
+def _xs(positions: RecordingEmitter) -> list[float | None]:
+    """The x of the right controller in each sample that ``positions`` recorded, or None where it is not tracked."""
+    return [None if (pose := sample[webxr.RIGHT]) is None else pose.translation[0] for _, sample in positions.emitted]
+
+
 def _sample(x: float, sent_ms: float | None = None) -> str:
     """A page message of a right controller at ``x`` along x of the headset, sent at ``sent_ms``, or now."""
     pose = {webxr.RIGHT: Transform3D([x, 0, 0])}
@@ -366,7 +372,10 @@ def test_one_phone_controls_until_it_disconnects_and_sends_a_release(
 
         monkeypatch.setattr(webxr.WebSocket, 'send_json', failed_send)
 
-    served = WebXR(port=0, frontend=Frontend.PHONE, use_https=False, pairing_key=_KEY)
+    # A phone that sends nothing keeps control, so this limit does nothing
+    served = WebXR(
+        port=0, frontend=Frontend.PHONE, use_https=False, pairing_key=_KEY, holder_silence_limit=sys.float_info.min
+    )
     positions, buttons = RecordingEmitter(), RecordingEmitter()
     served.controller_positions._bind(positions, clock=world.clock)
     served.buttons._bind(buttons, clock=world.clock)
@@ -384,15 +393,27 @@ def test_one_phone_controls_until_it_disconnects_and_sends_a_release(
             time.sleep(0.01)
         with ws_client.connect(url) as replacement:
             replacement.send(_sample(3.0))
-    assert [None if (pose := v[webxr.RIGHT]) is None else pose.translation[0] for _, v in positions.emitted] == [
-        1.0,
-        2.0,
-        None,
-        3.0,
-        None,
-    ]
+    assert _xs(positions) == [1.0, 2.0, None, 3.0, None]
     assert buttons.emitted[2][1][webxr.RIGHT] is None
     assert buttons.emitted[3][1][webxr.RIGHT].losses == 1
+
+
+def test_another_headset_page_takes_control_after_the_silence_limit_of_the_server(world: pimm.World):
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY, holder_silence_limit=0.05)
+    positions = RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    with _served_webxr(webxr=served) as base:
+        url = base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED
+        with ws_client.connect(url) as silent, ws_client.connect(url) as other:
+            silent.send(_sample(1.0))
+            deadline = time.monotonic() + 5
+            while len(positions.emitted) < 3:
+                assert time.monotonic() < deadline, 'the other page did not take control'
+                time.sleep(0.02)
+                if positions.emitted:
+                    other.send(_sample(2.0))
+    assert _xs(positions)[:3] == [1.0, None, 2.0]
 
 
 def _assert_closed_as_not_paired(url: str) -> None:
@@ -421,7 +442,8 @@ def test_the_controller_stream_closes_a_client_that_is_not_paired_with_code_1008
             while not positions.emitted:
                 assert time.monotonic() < deadline, 'the stream emitted no sample of the paired client'
                 time.sleep(0.01)
-    assert [sample[webxr.RIGHT].translation[0] for _, sample in positions.emitted] == [1.0]
+    # The close of the paired page emits the sample with no controller
+    assert _xs(positions) == [1.0, None]
 
 
 def _banner_key(capsys: pytest.CaptureFixture[str]) -> str:
@@ -1010,6 +1032,10 @@ def _presses_of_a(world, connections: list[list[tuple[int, float]]]) -> list[int
     served.buttons._bind(buttons, clock=world.clock)
     page_clock_ms = -1e9
 
+    def tracked() -> list[webxr.ControllerButtons]:
+        # The close of each connection emits a sample with no controller
+        return [right for _, sample in buttons.emitted if (right := sample[webxr.RIGHT]) is not None]
+
     def message(presses_of_a: int, delay_ms: float) -> str:
         state = webxr.ControllerButtons((0.0,) * 6, (0, 0, 0, 0, presses_of_a, 0))
         sent_ms = time.monotonic() * 1000 + page_clock_ms - delay_ms
@@ -1018,14 +1044,14 @@ def _presses_of_a(world, connections: list[list[tuple[int, float]]]) -> list[int
     with _served_webxr(webxr=served) as base:
         for messages in connections:
             with ws_client.connect(base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED) as ws:
-                sent = len(buttons.emitted) + len(messages)
+                sent = len(tracked()) + len(messages)
                 for presses_of_a, delay_ms in messages:
                     ws.send(message(presses_of_a, delay_ms))
                 deadline = time.monotonic() + 5
-                while len(buttons.emitted) < sent:
+                while len(tracked()) < sent:
                     assert time.monotonic() < deadline, 'the stream emitted no sample'
                     time.sleep(0.01)
-    return [sample[webxr.RIGHT].presses[4] for _, sample in buttons.emitted]
+    return [right.presses[4] for right in tracked()]
 
 
 def test_a_press_that_the_page_counted_while_its_socket_was_closed_does_not_count(world):
@@ -1060,6 +1086,11 @@ def test_a_press_at_the_end_of_a_long_connection_counts_while_the_page_clock_run
     assert seen == counts
 
 
+def _stream(served: WebXR, clock: Callable[[], float] = time.monotonic) -> webxr._ControllerStream:
+    """The controller stream of the only page of ``served``, on ``clock``."""
+    return webxr._ControllerStream(served, webxr._PageControl(served, math.inf, clock))
+
+
 def _losses_emitted(world: pimm.World, connections: list[list[tuple[int | None, bool, float]]]) -> list[int | None]:
     """The losses of tracking of the right controller that the controller stream emits for ``connections``, one after
     the other, or ``None`` for a sample that does not track it. Each message of a connection gives the count of losses
@@ -1070,7 +1101,7 @@ def _losses_emitted(world: pimm.World, connections: list[list[tuple[int | None, 
     served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
     served.buttons._bind(buttons, clock=world.clock)
     for messages in connections:
-        stream = webxr._ControllerStream(served)
+        stream = _stream(served)
         for losses, tracked, delay_ms in messages:
             sent_ms = time.monotonic() * 1000 - delay_ms
             pose = {webxr.RIGHT: Transform3D()} if tracked else {}
@@ -1119,7 +1150,7 @@ def test_a_stale_touch_stream_loses_tracking_once_and_discards_the_press_during_
     served.controller_positions._bind(positions, clock=world.clock)
     served.buttons._bind(buttons, clock=world.clock)
     clock = _ManualClock()
-    stream = webxr._ControllerStream(served, clock)
+    stream = _stream(served, clock)
     messages = [(0, 0, 0), (33, 1, 0), (66, 2, 0), (99, 3, 1), (240, 3, 1), (300, 4, 1)]
     for i, (sent_ms, count, losses) in enumerate(messages):
         clock.now = i * 0.06
@@ -1136,6 +1167,137 @@ def test_a_stale_touch_stream_loses_tracking_once_and_discards_the_press_during_
     ] == [(0, 0), (1, 0), None, None, (0, 2), (1, 2)]
 
 
+@pytest.mark.parametrize('silence_s', [2.9, 3.1])
+def test_a_page_keeps_control_through_a_short_silence_and_loses_it_to_another_page_after_a_long_one(
+    world: pimm.World, silence_s: float
+):
+    served = WebXR(port=0)
+    positions, buttons = RecordingEmitter(), RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(buttons, clock=world.clock)
+    clock = _ManualClock()
+    control = webxr._PageControl(served, served.holder_silence_limit, clock)
+    silent, other = webxr._ControllerStream(served, control), webxr._ControllerStream(served, control)
+    silent.take_from_channel(_sample(1.0, 0.0))
+    clock.now = silence_s
+    other.take_from_channel(_sample(2.0, 0.0))
+    silent.take_from_channel(_sample(3.0, 3500.0))
+    if silence_s < 3:
+        assert _xs(positions) == [1.0, 3.0]
+    else:
+        assert _xs(positions) == [1.0, None, 2.0]
+        assert buttons.emitted[1][1] == {webxr.LEFT: None, webxr.RIGHT: None}
+        assert served.tracking_losses == {webxr.LEFT: 1, webxr.RIGHT: 1}
+
+
+@pytest.mark.parametrize('disconnects', [True, False], ids=['disconnect', 'silence'])
+def test_while_viewers_are_kept_a_lost_control_goes_to_a_page_that_connects_after_the_loss_and_not_to_an_open_one(
+    world: pimm.World, disconnects: bool
+):
+    served = WebXR(port=0)
+    positions = RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    keeps_viewers = ManualCommandReceiver[bool]()
+    served.keeps_viewers._bind(keeps_viewers)
+    clock = _ManualClock()
+    control = webxr._PageControl(served, served.holder_silence_limit, clock)
+    holder, viewer = webxr._ControllerStream(served, control), webxr._ControllerStream(served, control)
+    keeps_viewers.push(True)
+    clock.now = 1.0
+    holder.take_from_channel(_sample(1.0, 0.0))
+    if disconnects:
+        control.release(holder)
+    clock.now = 2.0
+    again = webxr._ControllerStream(served, control)
+    clock.now = 10.0
+    viewer.take_from_channel(_sample(-1.0, 0.0))
+    again.take_from_channel(_sample(2.0, 0.0))
+    control.release(again)
+    viewer.take_from_channel(_sample(-2.0, 10.0))
+    keeps_viewers.push(False)
+    viewer.take_from_channel(_sample(3.0, 20.0))
+    assert _xs(positions) == [1.0, None, 2.0, None, 3.0]
+
+
+def test_a_freed_control_goes_to_one_of_two_viewers(world: pimm.World):
+    served = WebXR(port=0)
+    positions = RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    clock = _ManualClock()
+    control = webxr._PageControl(served, served.holder_silence_limit, clock)
+    holder, second, third = (webxr._ControllerStream(served, control) for _ in range(3))
+    for x, page in [(1.0, holder), (2.0, second), (3.0, third)]:
+        page.take_from_channel(_sample(x, 10.0))
+    control.release(holder)
+    for x, page in [(4.0, third), (5.0, second), (6.0, third)]:
+        page.take_from_channel(_sample(x, 10.0 * x))
+    assert _xs(positions) == [1.0, None, 4.0, 6.0]
+
+
+def test_a_page_whose_controllers_the_headset_does_not_track_keeps_control(world: pimm.World):
+    served = WebXR(port=0)
+    positions = RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    clock = _ManualClock()
+    control = webxr._PageControl(served, served.holder_silence_limit, clock)
+    holder, other = webxr._ControllerStream(served, control), webxr._ControllerStream(served, control)
+    for second in range(1, 6):
+        clock.now = float(second)
+        holder.take_from_channel(json.dumps(webxr.controller_message({}, {}, second * 1000.0)))
+        other.take_from_channel(_sample(9.0, second * 1000.0))
+    assert _xs(positions) == [None] * 5
+
+
+def test_a_page_that_no_other_page_replaced_goes_on_after_a_long_silence_with_no_loss(world: pimm.World):
+    served = WebXR(port=0)
+    positions, buttons = RecordingEmitter(), RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(buttons, clock=world.clock)
+    clock = _ManualClock()
+    stream = webxr._ControllerStream(served, webxr._PageControl(served, served.holder_silence_limit, clock))
+    stream.take_from_socket(json.loads(_sample(1.0, 0.0)))
+    clock.now = 60.0
+    stream.take_from_socket(json.loads(_sample(2.0, 60_000.0)))
+    assert _xs(positions) == [1.0, 2.0]
+    assert [sample[webxr.RIGHT].holder for _, sample in buttons.emitted] == [1, 1]
+    assert served.tracking_losses == {webxr.LEFT: 0, webxr.RIGHT: 0}
+
+
+def test_the_presses_and_the_losses_of_a_page_while_another_page_has_control_do_not_count(world: pimm.World):
+    served = WebXR(port=0)
+    buttons = RecordingEmitter()
+    served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
+    served.buttons._bind(buttons, clock=world.clock)
+    clock = _ManualClock()
+    control = webxr._PageControl(served, served.holder_silence_limit, clock)
+    first, second = webxr._ControllerStream(served, control), webxr._ControllerStream(served, control)
+
+    def send(page: webxr._ControllerStream, presses: int, losses: int) -> None:
+        clock.now += 0.01
+        state = webxr.ControllerButtons((0.0,) * 6, (0, 0, 0, 0, presses, 0), losses)
+        message = webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: state}, clock.now * 1000)
+        page.take_from_socket(message)
+
+    send(first, 0, 0)
+    send(first, 1, 0)
+    clock.now += 4
+    send(second, 5, 7)
+    # The first page is back, and sees that the second page has control
+    send(first, 3, 2)
+    control.release(second)
+    send(first, 4, 3)
+    send(first, 5, 4)
+    seen = [
+        None if (right := sample[webxr.RIGHT]) is None else (right.holder, right.presses[4], right.losses)
+        for _, sample in buttons.emitted
+    ]
+    # Each release adds one loss
+    assert seen == [(1, 0, 0), (1, 1, 0), None, (2, 0, 1), None, (3, 0, 2), (3, 1, 3)]
+
+
 def _arrival_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
     return [message for message in caplog.messages if message.startswith('Controller messages:')]
 
@@ -1148,7 +1310,7 @@ def test_the_controller_stream_logs_how_its_messages_came_on_each_path_each_5_s(
     served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
     served.buttons._bind(RecordingEmitter(), clock=world.clock)
     clock = _ManualClock()
-    stream = webxr._ControllerStream(served, clock)
+    stream = _stream(served, clock)
     CHANNEL, SOCKET = webxr._MessagePath.CHANNEL, webxr._MessagePath.SOCKET
     # The arrival time in s on the clock of the service, the path, and the page time in ms or None for a bad message
     messages = [
@@ -1201,7 +1363,7 @@ def test_the_controller_stream_logs_the_new_late_frames_and_frames_with_no_head_
     served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
     served.buttons._bind(RecordingEmitter(), clock=world.clock)
     clock = _ManualClock()
-    stream = webxr._ControllerStream(served, clock)
+    stream = _stream(served, clock)
     for received_s, late_frames, poseless in zip([0.0, 2.0, 5.0, 7.0, 10.0], late, [4, 4, 7, 7, 7], strict=True):
         clock.now = received_s
         message = json.loads(_sample(1.0, received_s * 1000))
@@ -1211,9 +1373,11 @@ def test_the_controller_stream_logs_the_new_late_frames_and_frames_with_no_head_
 
 
 @pytest.mark.parametrize('limit', [0.0, -0.5, float('inf'), float('nan')])
-def test_a_stale_limit_that_is_not_finite_and_positive_is_refused(limit):
+def test_a_time_limit_that_is_not_finite_and_positive_is_refused(limit: float):
     with pytest.raises(ValueError, match='stale_limit must be finite and positive'):
         WebXR(port=0, stale_limit=limit)
+    with pytest.raises(ValueError, match='holder_silence_limit must be finite and positive'):
+        WebXR(port=0, holder_silence_limit=limit)
 
 
 def test_a_controller_message_refuses_a_controller_with_a_pose_and_no_buttons():
@@ -1707,6 +1871,48 @@ async def _emitted(recorder: RecordingEmitter, count: int) -> None:
         await asyncio.sleep(0.01)
 
 
+async def _viewer_message(page: ClientConnection) -> bool:
+    """Whether ``page`` is a viewer, from the next message of the service that says so."""
+    while True:
+        message = json.loads(await asyncio.wait_for(page.recv(), 10))
+        if webxr.VIEWER_FIELD in message:
+            return message[webxr.VIEWER_FIELD]
+
+
+@pytest.mark.asyncio
+async def test_a_second_headset_page_gets_the_video_and_controls_only_after_the_page_in_control_disconnects(
+    world: pimm.World,
+):
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
+    emitter, receiver = world.local_pipe()
+    served.frame._bind(receiver)
+    positions, buttons = RecordingEmitter(), RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(buttons, clock=world.clock)
+    with _served_webxr(webxr=served) as base:
+        async with _page_socket(base) as second, _peer_of_page(second) as (track, _timing, channel):
+            await _open(channel)
+            async with _page_socket(base) as first:
+                await first.send(_sample(1.0, 10.0))
+                await _emitted(positions, 1)
+                channel.send(_sample(-1.0, 10.0))
+                await second.send(_sample(-2.0, 20.0))
+                assert await _viewer_message(second)
+                async with _frames_flowing(emitter):
+                    await _received_frame(track)
+                await first.send(_sample(2.0, 20.0))
+                await _emitted(positions, 2)
+            await _emitted(positions, 3)
+            assert not await _viewer_message(second)
+            channel.send(_sample(3.0, 30.0))
+            await _emitted(positions, 4)
+    assert _xs(positions) == [1.0, 2.0, None, 3.0, None]
+    assert positions.emitted[2][1] == buttons.emitted[2][1] == {webxr.LEFT: None, webxr.RIGHT: None}
+    first_buttons, second_buttons = buttons.emitted[1][1][webxr.RIGHT], buttons.emitted[3][1][webxr.RIGHT]
+    assert (first_buttons.holder, first_buttons.losses) == (1, 0)
+    assert (second_buttons.holder, second_buttons.losses) == (2, 1)
+
+
 @pytest.mark.asyncio
 async def test_the_controller_channel_emits_each_message_newer_than_the_ones_before_it_and_logs_a_bad_one(
     world, caplog
@@ -1724,7 +1930,7 @@ async def test_the_controller_channel_emits_each_message_newer_than_the_ones_bef
             controllers.send('not a controller message')
             controllers.send(_sample(4.0, 40.0))
             await _emitted(positions, 3)
-    assert [sample[webxr.RIGHT].translation[0] for _, sample in positions.emitted] == [1.0, 3.0, 4.0]
+    assert _xs(positions) == [1.0, 3.0, 4.0, None]
     assert 'The WebXR server cannot use a controller message of the page' in caplog.text
 
 
@@ -1799,7 +2005,7 @@ async def test_the_controller_stream_emits_no_message_of_the_socket_or_the_chann
             for x, sent_ms in [(3.5, 35.0), (5.0, 50.0)]:
                 controllers.send(_sample(x, sent_ms))
             await _emitted(positions, 4)
-    assert [sample[webxr.RIGHT].translation[0] for _, sample in positions.emitted] == [1.0, 3.0, 4.0, 5.0]
+    assert _xs(positions) == [1.0, 3.0, 4.0, 5.0, None]
 
 
 @pytest.mark.asyncio

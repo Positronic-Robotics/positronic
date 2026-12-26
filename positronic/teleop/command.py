@@ -137,6 +137,8 @@ class _Bridge(pimm.ControlSystem):
         self.page_state = pimm.ControlSystemEmitter(self)
         # The count of the buzzes of each controller since the service started (`TeleopService.buzzes`)
         self.buzz = pimm.ControlSystemEmitter(self)
+        # Whether a trial runs, so that an open page does not take the control that another page lost
+        self.keeps_viewers = pimm.ControlSystemEmitter(self)
 
     def _log_feeds(self) -> None:
         feeds = self._service.camera_feeds()
@@ -148,6 +150,7 @@ class _Bridge(pimm.ControlSystem):
         next_log = clock.now() + self.FEED_LOG_SEC
         last_view, sent_count, page_changed = -math.inf, None, False
         buzzes = None
+        running = None
         while not should_stop.value:
             if clock.now() >= next_log:
                 next_log = clock.now() + self.FEED_LOG_SEC
@@ -177,6 +180,9 @@ class _Bridge(pimm.ControlSystem):
             if (counts := self._service.buzzes()) != buzzes:
                 buzzes = counts
                 self.buzz.emit(counts)
+            if (runs := self._service.phase is Phase.RUNNING) != running:
+                running = runs
+                self.keeps_viewers.emit(runs)
             image_count = self._service.shown_image_count()
             now = clock.now()
             changed = image_count != sent_count or page_changed
@@ -526,6 +532,7 @@ def serve(
             world.connect(bridge.view, webxr.frame)
             world.connect(bridge.page_state, webxr.page_state)
             world.connect(bridge.buzz, webxr.buzz)
+            world.connect(bridge.keeps_viewers, webxr.keeps_viewers)
         logger.info('The teleop service serves on %s. Its window is %s', service.served_address, window.url)
         if open_window:
             webbrowser.open(window.url)
