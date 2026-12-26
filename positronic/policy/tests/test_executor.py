@@ -459,6 +459,17 @@ def test_server_charge_of_a_call_that_reports_none_includes_its_wait_for_a_worke
     assert answer.elapsed_sec == answer.execution_sec == 0.03
 
 
+@pytest.mark.parametrize(('reported', 'charged'), [(0.45, 0.371), (0.3, 0.371), (0.004, 0.004)])
+def test_a_fixed_model_call_time_replaces_the_reported_time_of_model_calls_only(
+    executors, monkeypatch, reported, charged
+):
+    monkeypatch.setenv(module.MODEL_CALL_MS_ENV, '371')
+    runtime, now, answer = _run_server_charged(executors, monkeypatch, wall_ns=2_000_000_000, reports=[reported])
+    now[0] = round(charged * 1e9)
+    assert runtime.wait(timeout_sec=0) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
+    assert answer.elapsed_sec == answer.execution_sec == pytest.approx(charged)
+
+
 def test_wall_charge_ignores_a_reported_server_time(executors, monkeypatch):
     runtime, now, answer = _run_server_charged(
         executors, monkeypatch, wall_ns=20_000_000, reports=[0.005], charge=InferenceCharge.WALL

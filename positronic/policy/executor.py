@@ -4,6 +4,7 @@ import concurrent.futures
 import contextvars
 import logging
 import math
+import os
 import time
 from collections.abc import Callable
 from concurrent.futures import CancelledError, ThreadPoolExecutor
@@ -119,12 +120,17 @@ class _ChargedAnswer(_UnchargedAnswer[T]):
 # The charge of the call that runs in this context. Each call runs in its own copy of the submitter's context.
 _CALL_CHARGE: ContextVar['_CallCharge | None'] = ContextVar('call_charge', default=None)
 
+# Under ``InferenceCharge.SERVER``, the fixed charge in ms of each call that ran the model: one whose server reports at
+# least ``MODEL_CALL_FLOOR_MS``. Trials that share a GPU then cost the policy the latency it has alone.
+MODEL_CALL_MS_ENV = 'POSITRONIC_MODEL_CALL_MS'
+MODEL_CALL_FLOOR_MS = 50.0
+
 
 class _CallCharge:
     """The episode time one call costs under ``InferenceCharge.SERVER``.
 
     That is the server time that the call's function reports with ``report_server_time``, or the wall time from
-    submission to completion where it reports none.
+    submission to completion where it reports none. ``MODEL_CALL_MS_ENV`` replaces the time of a model call.
     """
 
     def __init__(self) -> None:
@@ -139,6 +145,9 @@ class _CallCharge:
         finally:
             wall_ns = time.monotonic_ns() - self._submitted_wall_ns
             self.charged_ns = wall_ns if self.reported_ns is None else self.reported_ns
+            fixed_ms = os.environ.get(MODEL_CALL_MS_ENV)
+            if fixed_ms and self.charged_ns >= MODEL_CALL_FLOOR_MS * 1e6:
+                self.charged_ns = round(float(fixed_ms) * 1e6)
 
 
 def report_server_time(seconds: float) -> None:
