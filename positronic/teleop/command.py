@@ -328,17 +328,28 @@ network = cfn.Config(ServedHostPort, host='0.0.0.0', port=DEFAULT_PORT)
 @dataclass(frozen=True)
 class OperatorControls:
     """The controls of the operator: the name of each control in the view, and whether the keys of the window give
-    them."""
+    them. With ``leader_names``, the service also takes the leaders, and these are the names of their controls."""
 
     names: Mapping[Control, str]
     window_keys: bool = False
+    leader_names: Mapping[Control, str] | None = None
 
 
 def operator_controls(
-    webxr: WebXR | None, pedal: 'Pedal | None', leaders: Mapping[str | None, LeaderArm] | None
+    webxr: WebXR | None,
+    pedal: 'Pedal | None',
+    leaders: Mapping[str | None, LeaderArm] | None,
+    input_per_session: bool = False,
 ) -> OperatorControls:
     """The controls of the operator: the buttons of the headset, the pedals of a pedal, or with leader arms and neither,
-    the keys of the window. Raise ``ValueError`` for inputs that cannot drive a trial."""
+    the keys of the window. With ``input_per_session``, the buttons of the headset and, for the leaders, the pedals or
+    the keys. Raise ``ValueError`` for inputs that cannot drive a trial."""
+    if input_per_session:
+        if webxr is None or not leaders:
+            raise ValueError('an input for each session needs a headset and leader arms')
+        headset = operator_controls(webxr, None, None)
+        leader = operator_controls(None, pedal, leaders)
+        return OperatorControls(headset.names, leader.window_keys, leader.names)
     if webxr is not None:
         if pedal is not None:
             raise ValueError('the teleop service takes its controls from one of a headset and a pedal')
@@ -394,6 +405,7 @@ def serve(
     leaders: Mapping[str | None, LeaderArm] | None = None,
     control_mode: ControlModeType | None = None,
     tool_rotation: bool = False,
+    input_per_session: bool = False,
 ):
     """Run the teleop service until Ctrl-C. Open the WebXR page in the headset, and the window on the station screen.
 
@@ -434,11 +446,12 @@ def serve(
     law. An arm whose driver takes no control mode refuses a command with one.
     ``--webxr=None`` with ``leaders`` and no pedal takes the controls from the keys of the window (`operator_controls`).
     ``--tool_rotation=True`` turns on tool rotation for each session that does not set it (`TeleopService`).
+    ``--input_per_session=True`` with the headset and ``leaders`` lets each session pick its input
+    (`SessionParams.teleop_input`). A session that names none uses the headset. The leaders take the controls from the
+    pedal, or with no pedal, from the keys of the window.
     """
-    controls = operator_controls(webxr, pedal, leaders)
+    controls = operator_controls(webxr, pedal, leaders, input_per_session)
     control_names = controls.names
-    # The sender of the samples of the operator, or None for the keys of the window
-    source = webxr if webxr is not None else pedal
     if webxr is not None and webxr.stale_limit > silence_limit:
         raise ValueError(
             f'the stale_limit of the headset must not exceed silence_limit, got {webxr.stale_limit:g} s and '
@@ -484,12 +497,15 @@ def serve(
         intervention_license=os.environ.get('POSITRONIC_INTERVENTION_LICENSE'),
         leaders=leaders,
         control_names=control_names,
+        leader_control_names=controls.leader_names,
         control_mode=control_mode,
         tool_rotation=tool_rotation,
         frontend=Frontend.HEADSET if webxr is None else webxr.frontend,
     )
     bridge = _Bridge(service) if webxr is None else _Bridge(service, webxr.video_fps)
     ready_button = control_names[Control.CONFIRM] + ('' if webxr is None else ' on the Quest')
+    if controls.leader_names is not None:
+        ready_button += f' or {controls.leader_names[Control.CONFIRM]} at the leaders'
     ready_text = (
         f'A teleoperation trial waits for Ready. Within {ready_limit:g} s, press {ready_button}, '
         'or tap Ready on the phone page.'
@@ -521,4 +537,4 @@ def serve(
             logger.info('The teleop service serves on %s. Its window is %s', service.served_address, window.url)
             if open_window:
                 webbrowser.open(window.url)
-            world.run([bridge, phase_notice], [] if source is None else [source])
+            world.run([bridge, phase_notice], [webxr, pedal])

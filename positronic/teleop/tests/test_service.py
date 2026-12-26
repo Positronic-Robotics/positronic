@@ -96,7 +96,7 @@ from positronic.teleop import service as service_module
 from positronic.teleop.clutch import CONTROLLER_AXES, OperatorPosition, Tracker
 from positronic.teleop.controls import Control, ControlSample
 from positronic.teleop.leader import LeaderReading
-from positronic.teleop.protocol import VIEW_SIZE, session_query
+from positronic.teleop.protocol import VIEW_SIZE, TeleopInput, session_query
 from positronic.teleop.service import (
     HEADSET_LAYOUT,
     OTHERS_WIDTH,
@@ -2228,6 +2228,144 @@ def test_a_service_with_leader_arms_refuses_a_session_of_other_arms(leader_servi
     with pytest.raises(RuntimeError, match='leader arms drive'):
         _client(socket_path, session_query()).new_session()
     assert leader_service.phase is Phase.IDLE
+
+
+class _Pedal(_Headset):
+    """A pedal that sends the controls of the right controller every 10 ms, with no pose, as a device with only
+    controls (`TeleopService.take_controls`). A is the clutch and B is confirm."""
+
+    def _send(self) -> None:
+        controls = HeadsetControls(HEADSET_LAYOUT[webxr.RIGHT])
+        while not self._stop.is_set():
+            if self.sending:
+                self._service.take_controls(controls.sample(self.buttons))
+                self.sent += 1
+            time.sleep(0.01)
+
+
+# The pedals of the leader arms on a service with both inputs
+LEADER_PEDALS = {Control.CLUTCH: 'the left pedal', Control.CONFIRM: 'the right pedal'}
+
+
+def _ready_from(service: TeleopService, other: _Headset, device: _Headset, ready: str) -> None:
+    """Wait for Ready, see the line ``ready``, press confirm on ``other`` and see that it is no Ready, then press
+    confirm on ``device``."""
+    _until_phase(service, Phase.READY_WAIT, 60)
+    assert ready in service.view_text().lines
+    other.press(b=1.0)
+    time.sleep(0.2)
+    assert service.phase is Phase.READY_WAIT, f'{ready} is the only Ready'
+    device.press(b=1.0)
+
+
+@pytest.fixture
+def both_service(socket_path: Path, leaders: dict[str | None, _Leader]) -> Iterator[TeleopService]:
+    """A service with the headset and the leader arms, whose leaders take their controls from a pedal."""
+    with TeleopService(
+        ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, leader_control_names=LEADER_PEDALS
+    ) as served:
+        yield served
+
+
+def test_a_session_that_names_no_input_drives_with_the_headset_and_the_pedal_does_not_count(
+    both_service: TeleopService, socket_path: Path, runtime: Executor
+):
+    with _Headset(both_service) as headset, _Pedal(both_service) as pedal:
+        with _in_thread(_ready_from, both_service, pedal, headset, 'Press B: Ready'):
+            run = start_policy(runtime, _policy(socket_path))
+        assert both_service.state().teleop_input is TeleopInput.HEADSET
+        pedal.hold(a=1.0)
+        _assert_no_commands(both_service, run)
+        headset.press(a=1.0)
+        _drive_until(run, lambda _: both_service.state().control)
+        headset.pose = geom.Transform3D(HAND.translation + np.array([0.0, 0.0, 0.05]), HAND.rotation)
+        _drive_until(run, _is_move)
+        run.close()
+
+
+def test_a_session_that_names_the_leaders_drives_with_the_leaders_and_the_headset_does_not_count(
+    both_service: TeleopService, leaders: dict[str | None, _Leader], socket_path: Path, runtime: Executor
+):
+    left = keys.LEFT_ARM
+    with _Headset(both_service) as headset, _Pedal(both_service) as pedal:
+        with _in_thread(_ready_from, both_service, headset, pedal, 'Press the right pedal: Ready'):
+            run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL', teleop_input='LEADERS'))
+        assert both_service.state().teleop_input is TeleopInput.LEADERS
+        headset.hold(a=1.0)
+        leaders[left].joints = FOLLOWER_JOINTS[left]
+        _assert_no_commands(both_service, run, LEADER_OBS)
+        pedal.hold(a=1.0)
+        step = _drive_until(run, lambda step: ARM_COMMANDS[left] in step.commands, obs=LEADER_OBS)
+        np.testing.assert_allclose(_joints(step, left), FOLLOWER_JOINTS[left])
+        run.close()
+    _until_cleared(both_service)
+    assert both_service.state().teleop_input is TeleopInput.HEADSET
+
+
+def test_a_pedal_press_in_the_first_sample_of_a_leader_trial_is_ready(
+    both_service: TeleopService, socket_path: Path, runtime: Executor
+):
+    def pedal(confirms: int, views: dict[Control, int | None]) -> ControlSample:
+        return ControlSample(frozenset(), {Control.CLUTCH: 0, Control.CONFIRM: confirms}, press_views=views)
+
+    def ready() -> None:
+        _until_phase(both_service, Phase.READY_WAIT, 60)
+        both_service.take_controls(pedal(1, {Control.CONFIRM: both_service.state().button_view}))
+
+    # The pedal sends while no trial runs, and its next sample after the start of the trial presses confirm
+    both_service.take_controls(pedal(0, {}))
+    with _in_thread(ready):
+        run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL', teleop_input='LEADERS'))
+    assert both_service.phase is Phase.RUNNING
+    run.close()
+
+
+def test_a_left_press_in_a_leader_trial_does_not_engage_the_left_arm_in_the_next_headset_trial(
+    both_service: TeleopService, socket_path: Path, runtime: Executor
+):
+    headset = _Headset(both_service)
+    with headset, _Pedal(both_service) as pedal:
+        run = _readied_run(both_service, pedal, runtime, socket_path, arms='BIMANUAL', teleop_input='LEADERS')
+        headset.left_buttons = _buttons(a=1.0)
+        headset._samples(3)
+        headset.left_buttons = _buttons()
+        headset._samples(3)
+        # The left controller is out of sight until the next headset trial runs
+        headset.left_pose = None
+        left, headset._left_buttons = headset.left_buttons, cast(ControllerButtons, None)
+        # A trial that answered one frame stays for a client that reconnects
+        _drive(run, 0.1, obs=LEADER_OBS)
+        run.close()
+        _until_cleared(both_service)
+        run = _readied_run(both_service, headset, runtime, socket_path, leader_obs=BIMANUAL_OBS, arms='BIMANUAL')
+        headset.left_pose, headset._left_buttons = LEFT_HAND, left
+        headset._samples(5)
+        _drive(run, 0.3, obs=BIMANUAL_OBS)
+        assert not both_service.state().control, 'the left press of the leader trial engages no arm'
+        run.close()
+
+
+def test_leader_control_names_need_leader_arms_and_a_confirm(socket_path: Path, leaders: dict[str | None, _Leader]):
+    with pytest.raises(ValueError, match='leader_control_names needs leader arms'):
+        TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leader_control_names=LEADER_PEDALS)
+    with pytest.raises(ValueError, match='leader_control_names must name confirm'):
+        TeleopService(ServedUnixSocket(socket_path), 60.0, 60.0, HOLD_SEC, leaders=leaders, leader_control_names={})
+
+
+def test_a_service_with_both_inputs_takes_the_contact_buzz_for_the_headset(
+    socket_path: Path, leaders: dict[str | None, _Leader]
+):
+    service = TeleopService(
+        ServedUnixSocket(socket_path),
+        60.0,
+        60.0,
+        HOLD_SEC,
+        leaders=leaders,
+        leader_control_names=LEADER_PEDALS,
+        contact_force=10.0,
+    )
+    assert service.default_input is TeleopInput.HEADSET
+    assert service.contact_fields == (protocol.STATUS, protocol.EE_WRENCH)
 
 
 def test_a_service_with_leader_arms_refuses_a_session_that_asks_for_the_headset(

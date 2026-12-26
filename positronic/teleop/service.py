@@ -406,6 +406,8 @@ class TrialState:
     handing_back: bool = False
     # The first observation brings the task and the instructions for engaging the arms.
     waiting_for_robot: bool = False
+    # The input of the trial, or the input of a session that names none while no trial runs
+    teleop_input: TeleopInput = TeleopInput.HEADSET
 
 
 # The use of Y and the stick on the left controller, at the bottom of the view
@@ -535,6 +537,11 @@ class TeleopService:
     ``control_names`` names each control in the view, such as the pedal that gives it. With leader arms and no name
     for the clutch, the key clutch is the only clutch, as for the keys of the window (`WINDOW_CONTROL_NAMES`).
 
+    With ``leaders`` and ``leader_control_names``, the service takes two inputs, and each session picks one
+    (`SessionParams.teleop_input`). The headset takes ``control_names``, and the leaders take ``leader_control_names``
+    from a pedal or the keys of the window (`take_controls`). A session that names no input uses the headset. In a
+    trial, only the samples of its input count. The contact buzz acts only in a headset trial.
+
     Each arm command carries ``control_mode``. With None, the arm runs its native law.
 
     ``tool_rotation`` is the tool rotation of a session that does not set it (`SessionParams`). With it on, only the
@@ -591,6 +598,7 @@ class TeleopService:
         meet_rad: float = 0.1,
         key_delay_sec: float = 10.0,
         control_names: Mapping[Control, str] = HEADSET_CONTROL_NAMES,
+        leader_control_names: Mapping[Control, str] | None = None,
         control_mode: ControlModeType | None = None,
         tool_rotation: bool = False,
         frontend: Frontend = Frontend.HEADSET,
@@ -653,7 +661,10 @@ class TeleopService:
         self.frontend = frontend
         self.tool_rotation = tool_rotation
         self.leaders = dict(leaders or {})
-        if self.leaders and self._new_contact_sense is not None:
+        if leader_control_names is not None and not self.leaders:
+            raise ValueError('leader_control_names needs leader arms')
+        both = leader_control_names is not None
+        if self.leaders and not both and self._new_contact_sense is not None:
             raise ValueError('the contact buzz needs a controller in the hand, and leader arms drive this service')
         check_finite_positive(meet_rad, 'meet_rad')
         self._meet_rad = meet_rad
@@ -662,14 +673,18 @@ class TeleopService:
         self._key_held = False
         if Control.CONFIRM not in control_names:
             raise ValueError('control_names must name confirm')
-        if not leaders and Control.CLUTCH not in control_names:
+        if (not leaders or both) and Control.CLUTCH not in control_names:
             raise ValueError('control_names must name the clutch of a controller in the hand')
-        teleop_input = TeleopInput.LEADERS if self.leaders else TeleopInput.HEADSET
+        if leader_control_names is not None and Control.CONFIRM not in leader_control_names:
+            raise ValueError('leader_control_names must name confirm')
+        names = {TeleopInput.LEADERS if self.leaders and not both else TeleopInput.HEADSET: control_names}
+        if leader_control_names is not None:
+            names[TeleopInput.LEADERS] = leader_control_names
         # The input of a session that names none, and the controls of each input, by input
-        self.default_input = teleop_input
-        self._inputs = {teleop_input: InputControls(teleop_input, MappingProxyType(dict(control_names)))}
+        self.default_input = next(iter(names))
+        self._inputs = {kind: InputControls(kind, MappingProxyType(dict(names[kind]))) for kind in names}
         # The input of the trial, or the default input while no trial runs
-        self._trial_input = self._inputs[teleop_input]
+        self._trial_input = self._inputs[self.default_input]
         self._binds = served_address
         self._auth_token = auth_token
         self.stereo_pitch_deg = stereo_pitch_deg
@@ -686,7 +701,9 @@ class TeleopService:
         self.heads_up_limit = heads_up_limit
         self.silence_limit = silence_limit
         self._headset = {name: HeadsetControls(layout, hold_threshold) for name, layout in HEADSET_LAYOUT.items()}
-        self._control_maps = {name: ControlMap(hold_sec) for name in HEADSET_LAYOUT}
+        # The control maps of each input. The samples of the other input keep its press counts current
+        self._input_maps = {kind: {name: ControlMap(hold_sec) for name in HEADSET_LAYOUT} for kind in self._inputs}
+        self._control_maps = self._input_maps[self.default_input]
         self._changed = threading.Condition()
         # The level and the line of each log of a change under `_changed`. `_locked` writes them after the release
         self._log_lines: list[tuple[int, str]] = []
@@ -883,13 +900,13 @@ class TeleopService:
     ) -> None:
         """Take one sample of the controllers, by ``LEFT`` and ``RIGHT``. A controller that the headset does not track
         is absent or ``None``."""
-        # A controller with fewer button values than the maps read cannot press the clutch, so it drives no arm. With
-        # leader arms, only the right controller counts.
-        leaders = self._trial_input.uses_leaders
+        # A controller with fewer button values than the maps read cannot press the clutch, so it drives no arm. When
+        # the headset gives the controls of the leader arms, only the right controller counts.
+        right_only = self._trial_input.uses_leaders and len(self._inputs) == 1
         tracked = {
             name: state
             for name, state in buttons.items()
-            if state is not None and len(state.values) > max(Button) and (not leaders or name == RIGHT)
+            if state is not None and len(state.values) > max(Button) and (not right_only or name == RIGHT)
         }
         self._take(poses, tracked, {})
 
@@ -902,6 +919,33 @@ class TeleopService:
         """The time when the selected mono image expires. Hold the lock."""
         return self._seen.get(name, -math.inf) + self.FEED_SEC if name is not None else -math.inf
 
+    def _from_other_input(self, given: Mapping[str, ControlSample]) -> bool:
+        """Whether a sample comes from the input that the trial does not take. Hold the lock."""
+        return len(self._inputs) > 1 and self._trial_input.uses_leaders != bool(given)
+
+    def _observe_other_input(
+        self, tracked: dict[str, ControllerButtons], given: Mapping[str, ControlSample], now_ns: int
+    ) -> None:
+        """Observe a sample of the input that the trial does not take. Hold the lock."""
+        # A sample of the other input presses nothing, and its first press after a switch counts
+        other = {name: self._headset[name].sample(state) for name, state in tracked.items()} or given
+        maps = self._input_maps[TeleopInput.LEADERS if given else TeleopInput.HEADSET]
+        for name, state in other.items():
+            maps[name].observe(state, now_ns)
+
+    def _take_pedal(self, pedal: ControlSample | None, pedal_lost: bool, now_ns: int) -> None:
+        """End the hold of the clutch pedal when the pedal is lost, goes up or counts a new press. Hold the lock."""
+        prior = self._sample.controls.get(RIGHT)
+        # A changed count ends the old hold even when the new press saw no prompt.
+        if (
+            pedal_lost
+            or pedal is None
+            or Control.CLUTCH not in pedal.down
+            or pedal.restarted
+            or (prior is not None and prior.presses.get(Control.CLUTCH) != pedal.presses.get(Control.CLUTCH))
+        ):
+            self._unhold_pedal(now_ns)
+
     def _take(
         self,
         poses: Mapping[str, geom.Transform3D | None],
@@ -912,6 +956,9 @@ class TeleopService:
         controls of a device with no buttons."""
         now_ns = time.monotonic_ns()
         with self._locked():  # the events, the filters and the sample change as one; two controllers bound the work
+            if self._from_other_input(given):
+                self._observe_other_input(tracked, given, now_ns)
+                return
             right = tracked.get(RIGHT)
             touch = None if right is None else right.touch
             if touch is not None and (self._touch_trial is None or touch.trial != self._touch_trial):
@@ -946,16 +993,7 @@ class TeleopService:
             leaders = self._trial_input.uses_leaders
             pedal_lost = leaders and (pedal is None or RIGHT in lost or silent)
             if leaders:
-                prior = self._sample.controls.get(RIGHT)
-                # A changed count ends the old hold even when the new press saw no prompt.
-                if (
-                    pedal_lost
-                    or pedal is None
-                    or Control.CLUTCH not in pedal.down
-                    or pedal.restarted
-                    or (prior is not None and prior.presses.get(Control.CLUTCH) != pedal.presses.get(Control.CLUTCH))
-                ):
-                    self._unhold_pedal(now_ns)
+                self._take_pedal(pedal, pedal_lost, now_ns)
             if pedal_lost and self._leader_takeover:
                 if self._phase is Phase.READY_WAIT and self._ready is ReadyAnswer.READY:
                     self._ready = None
@@ -1281,6 +1319,7 @@ class TeleopService:
             needs_window_prompt=needs_prompt,
             handing_back=self._handing_back,
             waiting_for_robot=waiting,
+            teleop_input=self._trial_input.teleop_input,
         )
 
     def state(self) -> TrialState:
@@ -1323,6 +1362,15 @@ class TeleopService:
         if not self._key_clutch.held(now_ns):
             self._free_leaders()
 
+    def _use_input(self, trial_input: InputControls) -> None:
+        """Take the samples of ``trial_input`` from now on. A change of the input forgets the samples of the other
+        input, so its silence does not count. Hold the lock."""
+        if trial_input is self._trial_input:
+            return
+        self._trial_input = trial_input
+        self._sample, self._losses, self._tracked_at_ns = _Sample(0, {}, {}, {}, {}), {}, None
+        self._control_maps = self._input_maps[trial_input.teleop_input]
+
     def _free_leaders(self) -> None:
         """Free each leader that travels to its arm. Hold the lock."""
         for arm in self._travelling:
@@ -1350,7 +1398,7 @@ class TeleopService:
         self._touch_grip = None
         self._touch_after = self._shown_image_count
         self._hand_filters, self._follows = {}, {}
-        self._trial_input = self._inputs[self.default_input]
+        self._use_input(self._inputs[self.default_input])
         self._operator_position, self._hand_logged_ns = None, {}
         self._free_leaders()
         self._headset_camera, self._stereo_camera, self._frames, self._resumable_until = None, None, 0, None
@@ -1983,7 +2031,7 @@ class TeleopService:
         """Start the heads-up of a run that has a teleop episode, in place of the trial that the service kept."""
         with self._locked():  # Field writes only: no reader sees the heads-up with the fields of the old trial.
             self._clear_trial('a warm-up session starts')
-            self._trial_input = self.session_input(settings)
+            self._use_input(self.session_input(settings))
             self._set_phase(Phase.HEADS_UP, 'a warm-up session starts')
             self._remote = settings.remote
             self._heads_up_until = time.monotonic() + self.heads_up_limit
@@ -2018,7 +2066,7 @@ class TeleopService:
         deadline = time.monotonic() + self.ready_limit
         with self._locked():
             self._clear_trial('a new trial starts')
-            self._trial_input = self.session_input(settings)
+            self._use_input(self.session_input(settings))
             leaders = self._trial_input.uses_leaders
             self._set_phase(Phase.READY_WAIT, 'a session waits for Ready')
             takeover = settings.takeover and not leaders
