@@ -909,6 +909,22 @@ class _Arm(DriverRun[command.CommandType]):
         rate = self._obstacles.approach_rate_per_s * elapsed
         return self._obstacle_check.clear_step(sent, self._read_joints(), step, rate, bounds.least, bounds.most, False)
 
+    def _servo_goal(self, sent: np.ndarray, joints: np.ndarray, grip: float, *, new_command: bool) -> np.ndarray:
+        """The joint goal ``joints`` of the servo from the joints ``sent``, cut as ``_guarded`` cuts it. Where the arm
+        slides along the sides of its box, the goal is also clear at the offset of the joints read from the joints sent:
+        the guard cuts each step there, so an arm that sags would never reach another goal."""
+        goal = self._guarded(sent, joints, grip, new_command=new_command)
+        if self._guard is None or not self._guard.slide_along_sides:
+            return goal
+        obs = self.recent_observations()
+        read = obs[_JOINT_POS]
+        offset = read - sent
+        if not self._guard.sides_past(goal + offset):
+            return goal
+        opening = self._gripper(obs, grip).to_commanded(self.clock.now())
+        clear = self._guard.clip(read, goal + offset, opening=opening) - offset
+        return self._guarded(sent, clear, grip, new_command=False)  # the report keeps the goal in force
+
     def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
         """One tick of the servo toward the arm-base pose ``goal``. The guard cuts the joint goal of the servo, and the
         obstacle check cuts the joints sent within the acceleration cap; the servo plans on from the joints sent."""
@@ -920,7 +936,7 @@ class _Arm(DriverRun[command.CommandType]):
             servo.aim(goal, now)
 
         def guard(start: np.ndarray, joints: np.ndarray) -> np.ndarray:
-            return self._guarded(start, joints, grip, new_command=receipt is not None)
+            return self._servo_goal(start, joints, grip, new_command=receipt is not None)
 
         out = servo.step(now, guard)
         speeds = np.zeros(len(YAM_JOINT_NAMES)) if out.stalled else self._stream_speeds

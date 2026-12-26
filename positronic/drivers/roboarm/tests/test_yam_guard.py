@@ -718,6 +718,85 @@ def test_with_the_slide_no_random_case_sends_the_arm_past_a_side(seed: int, judg
     assert not passes, passes[0]
 
 
+class SaggingChain(harness.FaultyChain):
+    """A chain whose joints rest ``sag`` from its command, in rad."""
+
+    def __init__(self, *args: Any, sag: np.ndarray):
+        super().__init__(*args)
+        self._sag = np.append(sag, 0.0)
+
+    def command_joint_pos(self, joint_pos: np.ndarray) -> None:
+        super().command_joint_pos(joint_pos)
+        self.arm += self._faults.lag * self._sag
+        self.where[-1] = self.arm.copy()
+
+
+OVER_DESK = np.radians([2.0, 126.0, 76.0, -46.0, 76.0, 8.0])  # the pads are 34 mm over the desk
+OVER_DESK_HAND = harness.RIGHT_MOUNT * YamKinematics().fk(OVER_DESK)
+DESK_SAG = np.radians([0.0, 1.3, -0.8, 1.1, -1.3, -0.3])  # lowers the pads by 11 mm
+SLIDING_SERVO: dict[str, Any] = {
+    'base_pose': harness.RIGHT_MOUNT,
+    'box': BOX,
+    'clip_self_collision': False,
+    'slide_along_sides': True,
+    'motion': dataclasses.replace(yam.DEFAULT_MOTION, accel=np.full(6, 30.0)),
+}
+
+
+def _under_the_desk(y: float) -> command.CartesianPosition:
+    """The hand of ``OVER_DESK`` with the pads 8 mm under the desk, moved by ``y`` along it."""
+    moved = OVER_DESK_HAND.translation + np.array([0.0, y, -0.042])
+    return command.CartesianPosition(geom.Transform3D(moved, OVER_DESK_HAND.rotation))
+
+
+@pytest.mark.parametrize('lag', [0.15, 0.3])
+@pytest.mark.parametrize('sag', [0.0, 0.5, 1.0, 1.5, 2.0])
+def test_a_servo_that_slides_a_sagging_arm_along_the_desk_keeps_the_hand_over_the_asked_path(
+    judge_model: MenagerieYam, lag: float, sag: float
+):
+    along = np.linspace(0.0, -0.05, 11)
+    steps = (
+        harness.Step(0.0, harness.Kind.JOINTS, command.JointPosition(OVER_DESK), grip=0.35),
+        harness.Step(1.5, harness.Kind.POSE, _under_the_desk(0.0)),
+        *(harness.Step(3.5 + i / 25, harness.Kind.POSE, _under_the_desk(y)) for i, y in enumerate(along)),
+    )
+    trace = harness.run_case(
+        harness.Case(0, steps, harness.Faults(lag=lag), duration_s=5.0),
+        servo_on=True,
+        make_chain=functools.partial(SaggingChain, sag=sag * DESK_SAG),
+        **SLIDING_SERVO,
+    )
+    at, joints = _streamed_joints(trace)
+    kinematics = YamKinematics()
+    hands = [harness.RIGHT_MOUNT * kinematics.fk(q) for q in joints[at >= 3.5]]
+    off = np.array([hand.translation[:2] - OVER_DESK_HAND.translation[:2] for hand in hands])
+    off[:, 1] -= np.clip(off[:, 1], along[-1], along[0])
+    assert np.max(np.linalg.norm(off, axis=1)) < 0.01
+    assert max((OVER_DESK_HAND.rotation.inv * hand.rotation).angle for hand in hands) < np.radians(3.0)
+    # The joints sent rise only as far as the arm sags, so the gripper itself ends at the desk
+    end = trace.where[np.searchsorted(trace.times - trace.start_s, trace.case.duration_s) - 1]
+    height = judge_model.side_distances(end[:6], float(end[6]), (harness.DESK_TOP,)).min()
+    assert 0.0 <= height < 0.005
+
+
+def test_the_state_reports_the_joint_goal_where_the_servo_rests_a_sagging_arm_at_the_desk():
+    with pimm.World() as world:
+        run = harness._Run(
+            harness.Case(0, (), harness.Faults(), duration_s=0.0),
+            world,
+            SLIDING_SERVO,
+            servo_on=True,
+            make_chain=functools.partial(SaggingChain, sag=DESK_SAG),
+        )
+        run.ready()
+        run.commands.push(command.JointPosition(OVER_DESK))
+        run.run_for(1.5)
+        _stream(run, _under_the_desk(0.0), 3.0)
+        guard = _last_state(run).guard
+    assert guard is not None and guard.committed_target is not None
+    np.testing.assert_allclose(guard.committed_target, run.chain.sent[-1][:6], atol=1e-3)
+
+
 def test_a_box_that_slides_needs_the_setting_of_the_arm():
     slides = BOX.model_copy(update={'side_rule': 'toward_part'})
     with pytest.raises(ValueError, match='slide_along_sides'):
