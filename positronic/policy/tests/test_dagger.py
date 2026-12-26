@@ -182,7 +182,7 @@ def test_child_metadata_is_scoped_and_shared_pose_frames_must_agree(runtime, sit
     policy = Dagger(base, manager)
     if site == 'flange':
         with pytest.raises(ValueError, match='pose'):
-            runtime.start(policy)
+            start_policy(runtime, policy)
     else:
         with closing(start_policy(runtime, policy)):
             meta = runtime.metadata_snapshot()
