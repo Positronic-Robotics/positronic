@@ -225,6 +225,7 @@ def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[
     park_after_idle_s=60.0,
     heat_limits=positronic.cfg.hardware.roboarm.trossen_heat_limits,
     pace=positronic.cfg.hardware.roboarm.trossen_pace,
+    gripper_force_cap_n=None,
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.trossen_d405_top,
         keys.EXTERIOR_IMAGE_2: positronic.cfg.hardware.camera.trossen_d405_bottom,
@@ -240,6 +241,7 @@ def trossen(
     park_after_idle_s: float | None,
     heat_limits: 'trossen_heat.HeatLimits',
     pace: 'trossen_pace.PaceLimits',
+    gripper_force_cap_n: float | None,
     cameras: Mapping[str, Any],
 ):
     """Real Trossen WidowX AI: two arms, each on its own controller address, as ``bimanual`` wires them.
@@ -247,6 +249,7 @@ def trossen(
     The base of each arm stands at ``mounts[side]``, a mount as ``mount_pose`` reads it, and ``guard[side]`` is its
     workspace guard (see ``trossen.Robot``). ``heat_limits`` are the motor temperatures at which each arm stops, and
     opens again. Each arm parks at rest after ``park_after_idle_s`` with no command, and ``pace`` sets its speed limits.
+    ``gripper_force_cap_n`` is the gripper force cap of both arms.
     """
     from positronic.drivers.roboarm.trossen import driver as trossen_driver
 
@@ -259,6 +262,7 @@ def trossen(
             park_after_idle_s=park_after_idle_s,
             heat_limits=heat_limits,
             pace=pace,
+            gripper_force_cap_n=gripper_force_cap_n,
         )
         for side, ip in zip(keys.BIMANUAL_ARMS, (left_ip, right_ip), strict=True)
     }
@@ -284,6 +288,7 @@ def trossen(
     slide_approach_per_s=None,
     slide_along_own_links=False,
     heat_limits=positronic.cfg.hardware.roboarm.yam_heat_limits,
+    joint1_range={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
     # World-frame arm-base mount positions of the sim scene the training data uses: the arms at (0.30, ±0.305),
     # facing +x, on the 0.011 base plate of the 0.30 tabletop. z is 9.5mm below the top of the plate: the base frame
     # of the i2rt model is 9.5mm below the base frame of the sim arm.
@@ -327,6 +332,7 @@ def yam_bimanual(
     slide_approach_per_s: float | None,
     slide_along_own_links: bool,
     heat_limits: 'HeatLimits',
+    joint1_range: dict[str, tuple[float, float] | None],
 ):
     """Real bimanual i2rt YAM on two CAN chains, as ``bimanual`` wires them.
 
@@ -341,8 +347,9 @@ def yam_bimanual(
     and a part nears a side at most at ``slide_approach_per_s`` times its distance to it; None is the driver rate.
     With ``slide_along_own_links``, which needs ``slide_along_sides``, two parts of an arm at the limit of their
     clearance also take only the part of a move toward each other.
-    ``heat_limits`` are the motor temperatures at which each arm stops, and opens again. Each arm's meta carries the
-    settings that its chain reports.
+    ``heat_limits`` are the motor temperatures at which each arm stops, and opens again. ``joint1_range[side]`` is the
+    lowest and the highest angle of the base joint of that arm, and None leaves it the range of the chain. Each arm's
+    meta carries the settings that its chain reports.
     """
     from positronic import geom
     from positronic.drivers.roboarm.yam import driver as yam_driver
@@ -367,6 +374,7 @@ def yam_bimanual(
             slide_approach_per_s=slide_approach_per_s,
             slide_along_own_links=slide_along_own_links,
             heat_limits=heat_limits,
+            joint1_range=joint1_range[side],
         )
         for side, channel in zip(keys.BIMANUAL_ARMS, (left_channel, right_channel), strict=True)
     }

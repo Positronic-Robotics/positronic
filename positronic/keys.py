@@ -30,7 +30,8 @@ FAULT_COUNTS_SUFFIX = '.fault_counts'
 # The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
 MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
-# The torque in Nm that the gripper motor of an arm reads, as ``State.gripper_effort`` gives it.
+# The effort that the gripper motor of an arm reads, as ``State.gripper_effort`` gives it: in Nm on a YAM, and in N
+# along the finger joint on a Trossen.
 GRIPPER_EFFORT_SUFFIX = '.gripper_effort'
 POSE_SUFFIX = '.pose'
 STATUS_SUFFIX = '.status'

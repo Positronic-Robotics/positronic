@@ -14,7 +14,7 @@ from .guard import GuardSlots
 class SixJointState(State, pimm.shared_memory.NumpySMAdapter):
     """The state of one arm of six joints, as the YAM and Trossen drivers publish it. The motor temperatures are NaN,
     and ``motor_temperatures`` None, from an arm that reads none, such as i2rt's sim chain. The gripper effort is NaN,
-    and ``gripper_effort`` None, from an arm that reads no torque of its gripper motor, such as a Trossen arm."""
+    and ``gripper_effort`` None, from an arm that reads no effort of its gripper motor."""
 
     Q_OFFSET = 0
     DQ_OFFSET = Q_OFFSET + 6

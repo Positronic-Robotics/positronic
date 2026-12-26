@@ -391,6 +391,7 @@ yambox_compensation = yam_compensation.override(
     slide_approach_per_s=None,
     slide_along_own_links=False,
     heat_limits=yam_heat_limits,
+    joint1_range=None,
 )
 def yam(
     channel: str,
@@ -412,6 +413,7 @@ def yam(
     slide_approach_per_s: float | None,
     slide_along_own_links: bool,
     heat_limits: 'HeatLimits',
+    joint1_range: tuple[float, float] | None,
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -435,4 +437,5 @@ def yam(
         slide_approach_per_s=slide_approach_per_s,
         slide_along_own_links=slide_along_own_links,
         heat_limits=heat_limits,
+        joint1_range=joint1_range,
     )

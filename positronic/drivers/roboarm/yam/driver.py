@@ -28,6 +28,7 @@ from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 from positronic.drivers.gripper import aperture
+from positronic.drivers.gripper.force_cap import checked_gripper_force_cap
 from positronic.drivers.utils import (
     CommandReceipt,
     DriverRun,
@@ -40,7 +41,7 @@ from positronic.drivers.utils import (
     grip_setpoint,
     log_failure,
 )
-from positronic.utils import check_finite_nonnegative, check_finite_positive
+from positronic.utils import check_finite_positive
 
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
@@ -48,6 +49,7 @@ from ..arm_state import SixJointState
 from ..guard import Attachment, JointSpring, SetpointRest, gripper_report, refuse_box_while_moving
 from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
 from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
+from ..joint_range import JointRange, narrowed, reaching
 from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
 from ..motion import Motion, travel_s
 from ..obstacles import NO_OBSTACLES, Obstacles
@@ -492,6 +494,7 @@ class _Arm(DriverRun[command.CommandType]):
         arm_to_arm: ArmToArmGuard | None,
         stops: StopRule,
         hold: _ArmHold,
+        joint1_range: tuple[float, float] | None,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_CONTROL_HZ)
         self.vendor = vendor
@@ -539,6 +542,7 @@ class _Arm(DriverRun[command.CommandType]):
         self._guard = guard
         self._arm_to_arm = arm_to_arm
         self._stops = stops
+        self._joint1_range = joint1_range
 
     @functools.cached_property
     @_chain_call()
@@ -560,11 +564,16 @@ class _Arm(DriverRun[command.CommandType]):
         return lambda q: JointSpring(stiffness, sag=-lack * gravity.torque(q) / stiffness)
 
     @functools.cached_property
-    def _joint_range(self) -> tuple[np.ndarray, np.ndarray]:
+    def _chain_range(self) -> JointRange:
         """The limits the chain reports, less ``_CHAIN_LIMIT_MARGIN_RAD``."""
         limits = np.asarray(self._robot_info[_JOINT_LIMITS], dtype=np.float64)
         margin = self._CHAIN_LIMIT_MARGIN_RAD
         return limits[:, 0] + margin, limits[:, 1] - margin
+
+    @functools.cached_property
+    def _joint_range(self) -> JointRange:
+        """The range of each joint target: ``_chain_range``, with joint 1 also inside ``joint1_range``."""
+        return self._chain_range if self._joint1_range is None else narrowed(self._chain_range, 0, self._joint1_range)
 
     def emit_meta(self) -> None:
         """Emit the settings that the chain reports it runs this arm with, and the ``ee_mass`` it was opened with, which
@@ -598,6 +607,8 @@ class _Arm(DriverRun[command.CommandType]):
             meta[roboarm_keys.COULOMB_FRICTION_FADE] = None if fade is None else asdict(fade)
         if self._guard is not None and (box := self._guard.bounds_meta) is not None:
             meta[roboarm_keys.WORKSPACE_BOUNDS] = box
+        if self._joint1_range is not None:
+            meta[roboarm_keys.JOINT1_RANGE] = list(self._joint1_range)
         self.meta_out.emit(meta)
 
     @staticmethod
@@ -704,10 +715,11 @@ class _Arm(DriverRun[command.CommandType]):
             sent = None if self._setpoint is None else self._setpoint.q
             if sent is not None:
                 # The park presses joints 2 and 3 past the range onto their stops once the guard passes the move inside
-                inside = np.clip(joints, *self._joint_range)
+                step_range = reaching(self._joint_range, sent, self._chain_range)
+                inside = np.clip(joints, *step_range)
                 gripper, now = self._gripper(obs, grip), self.clock.now()
                 guarded = self._guard.step(
-                    np.clip(sent, *self._joint_range),
+                    np.clip(sent, *step_range),
                     read,
                     inside,
                     1 / _CONTROL_HZ,
@@ -1580,6 +1592,23 @@ class Robot(ParkingArm):
             self._slide_along_own_links,
         )
 
+    @staticmethod
+    def _checked_joint1_range(
+        limits: tuple[float, float] | None, park_correction_rad: float
+    ) -> tuple[float, float] | None:
+        """``limits`` as floats. Raises ValueError where joint 1 of the start pose is outside, or joint 1 of the parking
+        pose, which a park corrects by up to ``park_correction_rad``."""
+        if limits is None:
+            return None
+        lower, upper = (float(limit) for limit in limits)
+        park, start = YAM_PARK_JOINTS[0], _START_JOINTS[0]
+        if not (lower <= min(park - park_correction_rad, start) and max(park + park_correction_rad, start) <= upper):
+            raise ValueError(
+                f'joint1_range {limits} must hold joint 1 of the start pose, {start}, and of the parking pose, {park}, '
+                f'with the {park_correction_rad} rad to each side that a park corrects it by'
+            )
+        return lower, upper
+
     def __init__(
         self,
         channel: str = 'can0',
@@ -1604,6 +1633,7 @@ class Robot(ParkingArm):
         slide_along_own_links: bool = False,
         shared_space: SharedSpace | None = None,
         heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
+        joint1_range: tuple[float, float] | None = None,
         connect: Callable = _connect,
     ) -> None:
         """
@@ -1663,12 +1693,15 @@ class Robot(ParkingArm):
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
             again. The state gives the temperatures of each motor. A chain that reads no temperatures, such as i2rt's
             sim chain, runs no heat guard and gives none.
+        :param joint1_range: The lowest and the highest angle of joint 1, the base joint, in radians. Each target stops
+            there. An arm that starts past a limit comes back from where it is. None leaves joint 1 the range that the
+            chain reports. The arm meta carries a range that is set.
         :param connect: ``(channel, sim, compensation) -> i2rt Robot`` factory; the fake-mode smoke
             injects ``_FakeYam``.
         """
         super().__init__(park_after_idle_s)
         # The cap that the control thread of the chain reads. The driver loop writes it from ``gripper_force_cap_n``.
-        self._gripper_force_cap_n = self._checked_gripper_force_cap(gripper_force_cap_n)
+        self._gripper_force_cap_n = checked_gripper_force_cap(gripper_force_cap_n)
         # The setter writes the friction on an open chain, past the length and sign checks of i2rt. So the conversion
         # it does, those checks and a check that each value is finite run here first.
         friction = compensation.coulomb_friction
@@ -1694,6 +1727,7 @@ class Robot(ParkingArm):
         self._obstacles = obstacles
         self._attachments = tuple(attachments)
         self._shared_space = shared_space
+        self._joint1_range = self._checked_joint1_range(joint1_range, park_tuning.max_correction_rad)
         guarded = box is not None or shared_space is not None
         # The box at the start, then of each set_bounds call with a box. The run builds the guard: `World.start`
         # pickles a background control system, and a guard does not pickle
@@ -1749,17 +1783,10 @@ class Robot(ParkingArm):
         """The arm-base mount pose in the world frame."""
         return self._base_pose
 
-    @staticmethod
-    def _checked_gripper_force_cap(cap_n: float | None) -> float | None:
-        """``cap_n`` as the cap that the chain runs: None for no cap. Raises ValueError where it is no finite force."""
-        if cap_n is not None:
-            check_finite_nonnegative(cap_n, 'gripper_force_cap_n')
-        return float(cap_n) if cap_n else None
-
     def _take_gripper_force_cap(self) -> float | None:
         """Read ``gripper_force_cap_n``, put its cap in force for the chain, and return the cap."""
         # One reference write: the control thread of the chain reads the old cap or the new one
-        self._gripper_force_cap_n = self._checked_gripper_force_cap(self.gripper_force_cap_n.value)
+        self._gripper_force_cap_n = checked_gripper_force_cap(self.gripper_force_cap_n.value)
         return self._gripper_force_cap_n
 
     @staticmethod
@@ -1868,6 +1895,7 @@ class Robot(ParkingArm):
                 self._arm_to_arm(guard, clock),
                 self._stops,
                 self._arm_hold,
+                self._joint1_range,
             )
             waiting = list(asked)  # until the start move ends
             end = yield from serve_then_park(

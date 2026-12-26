@@ -396,6 +396,24 @@ def test_the_config_of_a_yam_rig_lets_each_arm_slide_along_its_own_links(monkeyp
     assert slides == dict.fromkeys(('can0', 'can1', 'can2'), True)
 
 
+def test_the_config_of_a_yam_rig_gives_each_arm_its_own_joint1_range(monkeypatch: pytest.MonkeyPatch):
+    ranges: dict[str, tuple[float, float] | None] = {}
+
+    def robot(channel: str, *, joint1_range: tuple[float, float] | None, **_: object) -> MagicMock:
+        ranges[channel] = joint1_range
+        return MagicMock()
+
+    monkeypatch.setattr(yam_driver, 'Robot', robot)
+    embodiment.yam_bimanual.override(cameras={}).instantiate()
+    roboarm.yam.override(channel='can2').instantiate()
+    assert ranges == dict.fromkeys(('can0', 'can1', 'can2'))
+
+    each = {keys.LEFT_ARM: (-1.9, 3.1), keys.RIGHT_ARM: (-2.6, 1.9)}
+    embodiment.yam_bimanual.override(cameras={}, joint1_range=each).instantiate()
+    roboarm.yam.override(channel='can2', joint1_range=(-1.0, 1.0)).instantiate()
+    assert ranges == {'can0': (-1.9, 3.1), 'can1': (-2.6, 1.9), 'can2': (-1.0, 1.0)}
+
+
 def test_bimanual_parks_each_arm_when_idle_only_between_episodes():
     arms = {side: MagicMock(base_pose=geom.Transform3D.identity) for side in keys.BIMANUAL_ARMS}
 
@@ -456,23 +474,30 @@ def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_came
     assert set(rig.tasks()[0].prepare_args) == set(built.prepare_handlers)
 
 
-def test_each_trossen_arm_takes_the_heat_limits_the_pace_and_the_idle_park_time_of_its_config(
+def test_each_trossen_arm_takes_the_heat_limits_the_pace_the_idle_park_time_and_the_gripper_cap_of_its_config(
     monkeypatch: pytest.MonkeyPatch,
 ):
     taken: dict[str, dict[str, object]] = {}
 
     def robot(ip: str, *_: object, **settings: object) -> MagicMock:
-        taken[ip] = {name: settings[name] for name in ('heat_limits', 'pace', 'park_after_idle_s')}
+        names = ('heat_limits', 'pace', 'park_after_idle_s', 'gripper_force_cap_n')
+        taken[ip] = {name: settings[name] for name in names}
         return MagicMock()
 
     monkeypatch.setattr(trossen_driver, 'Robot', robot)
-    rig = {'heat_limits.rotor_stop_c': 75.0, 'pace.move_speed': 0.3, 'park_after_idle_s': 30.0}
+    rig = {
+        'heat_limits.rotor_stop_c': 75.0,
+        'pace.move_speed': 0.3,
+        'park_after_idle_s': 30.0,
+        'gripper_force_cap_n': 12.0,
+    }
     embodiment.trossen.override(cameras={}, **rig).instantiate()
 
     expected = {
         'heat_limits': trossen_heat.HeatLimits(rotor_stop_c=75.0, mos_stop_c=80.0, resume_c=60.0),
         'pace': trossen_pace.PaceLimits(move_speed=0.3),
         'park_after_idle_s': 30.0,
+        'gripper_force_cap_n': 12.0,
     }
     assert taken == {'192.168.1.4': expected, '192.168.1.5': expected}
     assert roboarm.trossen_heat_limits.instantiate() == trossen_heat.DEFAULT_HEAT_LIMITS
@@ -618,6 +643,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             slide_approach_per_s=None,
             slide_along_own_links=False,
             heat_limits=MagicMock(),
+            joint1_range=dict.fromkeys(keys.BIMANUAL_ARMS),
             stream=MagicMock(),
             motion=MagicMock(),
             obstacles=MagicMock(),
@@ -631,6 +657,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             park_after_idle_s=None,
             heat_limits=MagicMock(),
             pace=MagicMock(),
+            gripper_force_cap_n=None,
             cameras={},
         ),
         embodiment.bimanual: embodiment.bimanual('bimanual', {side: MagicMock() for side in keys.BIMANUAL_ARMS}, {}),
