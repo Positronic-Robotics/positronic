@@ -110,7 +110,7 @@ class PauseOnUnavailable(Policy):
             RobotStatus(value) is RobotStatus.AVAILABLE for name, value in obs.items() if obs_keys.is_robot_status(name)
         )
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         obs = yield
         while True:
@@ -285,7 +285,7 @@ class RTCScheduleV1(Policy):
             RTCSchedule(fps, call_after_sec, ConstantDuration()),
         )
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, infer: Callable[[Obs], Any]) -> PolicyRun:
         duration = self._latency_estimate.run()
         measured: float | None = None

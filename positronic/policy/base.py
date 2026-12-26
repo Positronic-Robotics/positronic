@@ -103,16 +103,6 @@ class Runtime(ABC):
         """Write a deep copy of an episode value on the control thread, replacing any value at this name."""
 
     @abstractmethod
-    def record(self, name: str, value: Any) -> None:
-        """Append ``value`` to the episode's series ``name``, stamped now. The call returns at once and raises nothing
-        for the value: the episode drops and counts a value that it cannot keep.
-
-        Any thread may call it, also a submitted function. A value is a number that fits 64 bits, a bool, a str,
-        bytes, a numeric array of one dimension and one length per series, or a flat mapping of at most 64 of those,
-        which appends to the series ``<name>.<key>`` of each key.
-        """
-
-    @abstractmethod
     def submit(self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Answer[T]:
         """Submit without waiting; raise ``QueueFull`` if the runtime's admission capacity is exhausted."""
 

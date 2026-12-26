@@ -55,7 +55,7 @@ class EndOnField(Policy):
     WIRE_NAME = 'end_on_field'
     WIRE_VERSION = 1
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         obs = yield
         while True:
@@ -112,7 +112,7 @@ class HoldLatestCommands(Policy):
         self._period_ns = max(1, round(1e9 / fps))
         self._synchronous = synchronous
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
         if self._synchronous:
             check_synchronous_inference(runtime)
@@ -470,7 +470,7 @@ class TrajectoryPlayer(Policy):
             obs, add=LazyDict({}, {self._plan_key: partial(self._remaining_plan, tuple(plan), current, now_ns)})
         )
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         unpack = UnpackSamples()
         plan: deque[TrajectoryPlayer._Waypoint] = deque()
@@ -550,7 +550,7 @@ class Periodic(Policy):
         self._fps = fps
         self._obs_time_key = obs_time_key
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         obs = yield
         origin_ns = next_sample_ns = obs[OBS.TIME_NS]
@@ -735,8 +735,7 @@ class _PlanRecord:
     rows.
     """
 
-    def __init__(self, runtime: Runtime):
-        self._runtime = runtime
+    def __init__(self) -> None:
         self._steps: int | None = None
 
     @staticmethod
@@ -785,7 +784,7 @@ class _PlanRecord:
         if chunk:
             self._steps = self._steps or len(chunk)
             values |= self._chunk_values(chunk, self._steps)
-        self._runtime.record(PlanLog.NAME, values)
+        telemetry.record(PlanLog.NAME, values)
 
 
 class InferenceSchedule(Policy):
@@ -801,7 +800,7 @@ class InferenceSchedule(Policy):
     episode metadata; recovery intent is retained until a call can carry it.
     Replanning ignores predictions from earlier calls while letting those calls finish.
     Each accepted call carries a per-run ``call_id`` and unreported completions in ``call_timings``.
-    Each answer that a run reads records the series of ``policy_keys.PlanLog`` with ``runtime.record``.
+    Each answer that a run reads records the series of ``policy_keys.PlanLog`` with ``telemetry.record``.
     """
 
     WIRE_NAME = 'inference_schedule'
@@ -889,12 +888,12 @@ class InferenceSchedule(Policy):
             for call in self._pending:
                 call.answer.cancel()
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands] | None]) -> PolicyRun:
         duration = self._latency_estimate.run()
         timing = self._request_timing.run()
         calls = self._CallQueue(runtime)
-        record_plan = _PlanRecord(runtime)
+        record_plan = _PlanRecord()
         first_valid_call_id = 0
         previous: Trajectory | None = None
         skipped = 0

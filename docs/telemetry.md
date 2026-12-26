@@ -68,16 +68,37 @@ default, `CALL`. A span at `call` that opens inside an unrecorded step span pare
 the innermost anchor, for example the episode. The env server of a simulation writes its own file with its own
 writer, and it records every span at both levels.
 
-Built-in processors decorate `run` with `@telemetry.trace(level=telemetry.Level.STEP)`. Custom processors can
+Built-in processors decorate `run` with `@telemetry.instrument(profile=telemetry.Level.STEP)`. Custom processors can
 opt in with the same decorator. Each `send` or `throw` gets a span named for the concrete processor class.
 Priming and time suspended at a yield are excluded.
 
-The recording stack is not a default dependency: it ships in the `telemetry` extra
+The span exporter is not a default dependency: it ships in the `telemetry` extra
 (`uv sync --extra telemetry`, or `pip install positronic[telemetry]`), which the dev dependency group pulls in,
 so a checkout has it. `--timing` raises without it and names the extra. A recording run without it warns and
 records no spans, because a run delivers episodes and the sidecar is not one. The RoboLab image ships the repo
 and resolves its dependencies at run time, so a timed eval inside it names the extra on the invocation itself:
 `uv run --extra telemetry positronic eval run … --timing`.
+
+## Scopes and recording
+
+`telemetry.record(name, value)` sends a value to the current `telemetry.records_to(sink)` callback. It does
+nothing without a sink. The [harness](../positronic/policy/DESIGN.md#recording-and-logging) supplies the episode
+log, independently of profiling. Submitted calls inherit the scope and sink at submission.
+
+`with telemetry.scope('base'):` prefixes series names and labels spans with a `scope` attribute. Nested scopes
+join with dots. Span names stay unchanged. Set `scope` on a generator's decorator rather than holding a context
+manager open across a yield:
+
+```python
+@telemetry.instrument(profile=telemetry.Level.STEP, scope='model')
+def predict(obs):
+    prediction = model(obs)
+    telemetry.record('confidence', prediction.confidence)
+    return prediction
+```
+
+Under `base`, each call appends to `base.model.confidence` and its `predict` span carries `scope=base.model`.
+Omit `profile` to keep just the scope. Omit `scope` to profile without adding a prefix.
 
 ## File layout
 

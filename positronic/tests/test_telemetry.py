@@ -139,12 +139,76 @@ def test_named_attributes_follow_the_nearest_matching_scope(tmp_path: Path):
     assert intermediate.attrs == {}
 
 
-def test_trace_times_calls_and_generator_resumptions_but_not_suspension(tmp_path: Path):
-    @telemetry.trace
+@pytest.mark.parametrize('level', list(telemetry.Level))
+def test_records_keep_the_same_series_with_or_without_step_spans(tmp_path: Path, level: telemetry.Level):
+    records: list[tuple[str, int]] = []
+
+    @telemetry.instrument(scope='model')
+    def predict(value: int) -> None:
+        telemetry.record('prediction', value)
+
+    @telemetry.instrument(profile=telemetry.Level.STEP, scope='base')
+    def decide() -> Generator[None, int, None]:
+        telemetry.record('start', 1)
+        try:
+            value = yield
+            while True:
+                predict(value)
+                value = yield
+        finally:
+            telemetry.record('stop', 1)
+
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'scopes', level=level):
+        with telemetry.records_to(lambda name, value: records.append((name, value))), telemetry.scope('dagger'):
+            run = decide()
+            next(run)
+            run.send(2)
+            telemetry.record('between', 3)
+            run.send(4)
+            run.close()
+            telemetry.record('after', 5)
+    assert records == [
+        ('dagger.base.start', 1),
+        ('dagger.base.model.prediction', 2),
+        ('dagger.between', 3),
+        ('dagger.base.model.prediction', 4),
+        ('dagger.base.stop', 1),
+        ('dagger.after', 5),
+    ]
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, HARNESS_PROCESS))
+    expected = [('decide', 'dagger.base')] * 2 if level == telemetry.Level.STEP else []
+    assert [(s.name, s.attrs[telemetry.ATTR_SCOPE]) for s in spans] == expected
+
+
+def test_scoped_recording_without_profiling_restores_the_parent_after_throw():
+    names: list[str] = []
+
+    @telemetry.instrument(scope='worker')
+    def work() -> Generator[None, None, None]:
+        try:
+            yield
+        except ValueError:
+            telemetry.record('failed', True)
+            raise
+
+    with telemetry.records_to(lambda name, _: names.append(name)):
+        run = work()
+        next(run)
+        with pytest.raises(ValueError, match='bad input'):
+            run.throw(ValueError('bad input'))
+        with telemetry.records_to(None):
+            telemetry.record('disabled', True)
+        telemetry.record('done', True)
+    telemetry.record('unbound', True)
+    assert names == ['worker.failed', 'done']
+
+
+def test_instrument_times_calls_and_generator_resumptions_but_not_suspension(tmp_path: Path):
+    @telemetry.instrument(profile=telemetry.Level.CALL)
     def increment(value: int) -> int:
         return value + 1
 
-    @telemetry.trace
+    @telemetry.instrument(profile=telemetry.Level.CALL)
     def counter() -> Generator[str, int, int]:
         value = yield 'ready'
         yield str(increment(value))
@@ -168,9 +232,9 @@ def test_trace_times_calls_and_generator_resumptions_but_not_suspension(tmp_path
     assert first.end_ns <= between.start_ns <= between.end_ns <= last.start_ns
 
 
-def test_trace_names_an_inherited_method_for_the_concrete_instance():
+def test_instrument_names_an_inherited_method_for_the_concrete_instance():
     class Base:
-        @telemetry.trace(level=telemetry.Level.STEP)
+        @telemetry.instrument(profile=telemetry.Level.STEP)
         def run(self) -> Generator[int, int, None]:
             value = yield 0
             yield value
@@ -188,13 +252,13 @@ def test_trace_names_an_inherited_method_for_the_concrete_instance():
     assert names == ['base', 'derived_processor']
 
 
-def test_trace_times_a_regular_factory_not_the_generator_it_returns():
+def test_instrument_times_a_regular_factory_not_the_generator_it_returns():
     def factory() -> Generator[int, None, None]:
         return (i for i in range(2))
 
     names: list[str] = []
     with telemetry.timings_to(lambda name, *_: names.append(name)):
-        run = telemetry.trace(factory)()
+        run = telemetry.instrument(profile=telemetry.Level.CALL)(factory)()
         assert names == ['factory']
         assert list(run) == [0, 1]
         assert names == ['factory']

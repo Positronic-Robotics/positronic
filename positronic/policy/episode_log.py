@@ -1,4 +1,4 @@
-"""The values that the runs of one episode record with ``Runtime.record``, queued for the episode recording."""
+"""The values that the runs of one episode record with ``telemetry.record``, queued for the episode recording."""
 
 import logging
 import time

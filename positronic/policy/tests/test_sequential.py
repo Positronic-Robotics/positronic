@@ -191,7 +191,7 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
             return {'codec': {self.name: self.factor}}
 
     class Forward(Policy):
-        @telemetry.trace(level=telemetry.Level.STEP)
+        @telemetry.instrument(profile=telemetry.Level.STEP)
         def run(self, runtime, infer):
             obs = yield
             try:
@@ -239,7 +239,7 @@ def test_generator_forwards_exceptions_and_closes(finish, timed):
     closed = []
 
     class Recover(Policy):
-        @telemetry.trace(level=telemetry.Level.STEP)
+        @telemetry.instrument(profile=telemetry.Level.STEP)
         def run(self, runtime):
             try:
                 yield

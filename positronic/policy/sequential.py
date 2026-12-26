@@ -34,7 +34,7 @@ class Sequential(Processor[InputT, OutputT, ReturnT]):
             for inner in (component._components if type(component) is Sequential else (component,))
         )
 
-    @telemetry.trace(level=telemetry.Level.STEP)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, *dependencies: Any) -> ProcessorRun[InputT, OutputT, ReturnT]:
         runs: list[ProcessorRun[Any, Any, Any]] = []
         try:
