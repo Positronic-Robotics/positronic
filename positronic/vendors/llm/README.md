@@ -92,6 +92,7 @@ Defaults are experimental bounds for supervised testing:
 | `max_calls` / `max_invalid` | 100 / 3 |
 | `camera_keys` | `image.wrist`, `image.exterior` |
 | `camera_mounts` | none |
+| `rig_notes` | none |
 | `arms` / `min_hand_distance` / `max_tracking_error` | `ONE_ARM` (one arm with no name) / 0.1 m / 0.005 m |
 | `control_mode` | none: the arm runs its native law |
 | `image_size` | 640 pixels on the longest edge; aspect ratio preserved |
@@ -105,6 +106,14 @@ Set, for example, `--policy.motion.max_translation=0.02` or `--policy.images=on_
 ```bash
 '--policy.camera_mounts=[{"camera": "image.wrist", "position_m": [-0.074, 0.031, -0.126], "view": [0.313, 0.008, 0.95], "image_up": [-0.95, -0.016, 0.313]}]'
 ```
+
+`--policy.rig_notes` adds text about the robot to the prompt, as it is written. `YAM_CLEARANCE` holds the notes for two YAM arms that face +x, with their bases at x 0.3 and y ±0.3 and a camera on each wrist. They tell the model to keep out of the camera and the cable of the other arm, to keep the hands apart, not to reach behind the arm bases, not to put a hand close to the base of its own arm, to pull an object back from these places, not to wind a wrist, and to go back when a hand is blocked:
+
+```bash
+--policy.rig_notes=@positronic.vendors.llm.policy.YAM_CLEARANCE
+```
+
+The notes are instructions to the model. The policy does not check a path against them.
 
 `--policy.control_mode` sets the control mode of every arm command. The native law of a Franka is a stiff position servo, and the workspace guard gives it no allowance to press into a surface. For contact with a table, as when the hand picks up a flat object, run the Franka under the DROID impedance:
 

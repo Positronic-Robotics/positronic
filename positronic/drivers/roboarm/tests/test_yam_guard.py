@@ -32,6 +32,7 @@ from positronic.drivers.roboarm.tests.menagerie_judge import MENAGERIE_BASE_IN_B
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.compensation import Compensation, GravityModel
 from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard, yam_box
+from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 from positronic.drivers.utils import MoveStatus
 from positronic.utils import package_assets_path
@@ -435,6 +436,35 @@ def _at_rest(world: pimm.World, **robot_kwargs) -> harness._Run:
     run.ready()
     run.run_for(BOUNDS_AT_REST_S)
     return run
+
+
+def _returned(joint1_range: tuple[float, float] | None, wall_x: float) -> np.ndarray:
+    """The joint 1 sent on a ready call to an arm that opens turned away from the other arm, with a wall at ``wall_x``
+    in front of it."""
+    wall = sk.Side(name=BoxSide.FRONT, kind='virtual', n=(-1.0, 0.0, 0.0), d=wall_x)
+    settings = {'base_pose': harness.RIGHT_MOUNT, 'box': yam_box([wall]), 'joint1_range': joint1_range}
+    with pimm.World() as world:
+        run = harness._Run(harness.Case(0, (), harness.Faults(), duration_s=0.0), world, settings)
+        readier = pimm.calls.ControlSystemCaller[None, None](run.driver)
+        wire_call(world, readier, run.driver.ready)
+        run.chain.arm[:6] = [-1.0, 1.047, 1.047, 0.0, 0.0, 0.0]
+        run.run_for(5.0)  # the open holds it where it lies
+        called = len(run.chain.sent) - 1
+        answer = readier(None)
+        run.run_for(60.0, until=answer.done)
+    return np.array(run.chain.sent)[called:, 0]
+
+
+def test_the_box_stops_an_arm_that_comes_back_from_past_its_joint1_range_where_it_stops_any_arm():
+    # The wall stands at the grip point of the start pose, so the arm stops before joint 1 is back in its range
+    wall_x = float(
+        (harness.RIGHT_MOUNT * YamKinematics().fk(np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0]))).translation[0]
+    )
+    limited, free = _returned((-0.1, 2.0), wall_x), _returned(None, wall_x)
+
+    assert free[-1] < -0.2
+    assert limited[-1] == pytest.approx(free[-1], abs=1e-3)
+    assert np.max(np.abs(np.diff(limited))) <= np.max(yam.DEFAULT_MOTION.speed) / yam._CONTROL_HZ * 1.05
 
 
 def _last_state(run: harness._Run) -> SixJointState:

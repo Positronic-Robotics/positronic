@@ -288,6 +288,7 @@ def trossen(
     slide_approach_per_s=None,
     keep_arms_apart=False,
     heat_limits=positronic.cfg.hardware.roboarm.yam_heat_limits,
+    joint1_range={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
     # World-frame arm-base mount positions of the sim scene the training data uses: the arms at (0.30, ±0.305),
     # facing +x, on the 0.011 base plate of the 0.30 tabletop. z is 9.5mm below the top of the plate: the base frame
     # of the i2rt model is 9.5mm below the base frame of the sim arm.
@@ -331,6 +332,7 @@ def yam_bimanual(
     slide_approach_per_s: float | None,
     keep_arms_apart: bool,
     heat_limits: 'HeatLimits',
+    joint1_range: dict[str, tuple[float, float] | None],
 ):
     """Real bimanual i2rt YAM on two CAN chains, as ``bimanual`` wires them.
 
@@ -345,8 +347,9 @@ def yam_bimanual(
     and a part nears a side at most at ``slide_approach_per_s`` times its distance to it; None is the driver rate.
     With ``keep_arms_apart``, each arm stops before a part of it comes within 25 mm of a part of the other arm, but a
     finger may touch a finger, and the right arm makes way where each arm holds the other (``SharedSpace``).
-    ``heat_limits`` are the motor temperatures at which each arm stops, and opens again. Each arm's meta carries the
-    settings that its chain reports.
+    ``heat_limits`` are the motor temperatures at which each arm stops, and opens again. ``joint1_range[side]`` is the
+    lowest and the highest angle of the base joint of that arm, and None leaves it the range of the chain. Each arm's
+    meta carries the settings that its chain reports.
     """
     from positronic import geom
     from positronic.drivers.roboarm.arm_to_arm import SharedSpace
@@ -372,6 +375,7 @@ def yam_bimanual(
             slide_approach_per_s=slide_approach_per_s,
             shared_space=SharedSpace(goes_back=side == keys.RIGHT_ARM) if keep_arms_apart else None,
             heat_limits=heat_limits,
+            joint1_range=joint1_range[side],
         )
         for side, channel in zip(keys.BIMANUAL_ARMS, (left_channel, right_channel), strict=True)
     }

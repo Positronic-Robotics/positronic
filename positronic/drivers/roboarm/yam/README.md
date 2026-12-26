@@ -154,3 +154,23 @@ The arm refuses a box whose `side_rule` is `toward_part` while `slide_along_side
 
 The arm meta states `slide_along_sides`, False for an arm that runs no guard. With True, it also states
 `slide_approach_per_s`.
+
+## The range of joint 1
+
+`joint1_range` is the lowest and the highest angle of joint 1, the base joint, in radians. By default an arm has the
+range of the motor chain, -2.62 to 3.14 rad, so it can turn back past its own base. In a bimanual rig it can then touch
+the other arm, or a part that stands behind the bases. `yam_bimanual` takes one range for each arm. Toward the other
+arm, joint 1 of the left arm (+y) goes down and joint 1 of the right arm goes up. So this stops each arm 110 degrees
+toward the other one:
+
+```
+--eval.embodiment.joint1_range='{"left": [-1.92, 3.14], "right": [-2.62, 1.92]}'
+```
+
+Each target stops at the range: joint and Cartesian targets, policies and teleop, and blocking moves, which end
+`BOUNDED` there. The other joints of a joint target go on. An arm that starts past the range, for example after a person
+turned it by hand, comes back from where it is at the speed of its move. The driver refuses a range that leaves out the
+start pose or the parking pose, or that ends nearer to the parking pose than a park corrects joint 1 by. The range works with no `box`, and it looks at joint 1 only: it does not know where the
+other arm or an obstacle is.
+
+The arm meta states `joint1_range` where it is set.
