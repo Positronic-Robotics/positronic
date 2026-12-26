@@ -207,6 +207,18 @@ def test_one_recorder_receives_series_and_static_values_under_the_same_scope():
     assert recorder.events == [('base.model.plan', 3)]
 
 
+def test_a_root_scope_preserves_the_recorder_and_restores_the_outer_path():
+    recorder = _Recorder()
+    with telemetry.records_to(recorder), telemetry.scope('caller'):
+        with telemetry.scope(None):
+            telemetry.set_static('calls', 1)
+            with telemetry.scope('model'):
+                telemetry.append('prediction', 2)
+        telemetry.append('done', True)
+    assert recorder.statics == {'calls': 1}
+    assert recorder.events == [('model.prediction', 2), ('caller.done', True)]
+
+
 def test_scoped_recording_without_profiling_restores_the_parent_after_throw():
     recorder = _Recorder()
 

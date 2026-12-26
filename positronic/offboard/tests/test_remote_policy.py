@@ -1292,30 +1292,32 @@ class UsageModel(FixedModel):
         return {'input_tokens': 100 * calls, 'output_tokens': 10 * calls, 'details': {'reasoning_tokens': calls}}
 
 
-def _run_two_calls(policy: RemotePolicy) -> Executor:
-    """Run one episode of ``policy`` through two calls to the server, and return its runtime."""
+def _run_two_calls(policy: RemotePolicy) -> dict[str, Any]:
+    """Run one episode of ``policy`` through two calls to the server, and return its static values."""
     now = [0]
     runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
-    run = start_policy(runtime, policy)
-    try:
-        for now[0] in (0, 200_000_000):
-            run.send({})
-            assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
-            run.send({})
-            now[0] += 100_000_000
-            run.send({})
-    finally:
-        runtime.close()
-        run.close()
-    return runtime
+    log = EpisodeLog()
+    with telemetry.records_to(log):
+        run = start_policy(runtime, policy)
+        try:
+            for now[0] in (0, 200_000_000):
+                run.send({})
+                assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+                run.send({})
+                now[0] += 100_000_000
+                run.send({})
+        finally:
+            runtime.close()
+            run.close()
+    return log.statics
 
 
 @pytest.mark.parametrize('transport', ['websocket', 'grpc'])
 def test_the_episode_records_the_usage_totals_of_the_last_answer(served, transport):
     address, model, _ = served(model=UsageModel(), transport=transport)
-    runtime = _run_two_calls(RemotePolicy(transport, address))
+    statics = _run_two_calls(RemotePolicy(transport, address))
     assert len(model.observations) == 2
-    assert flatten_dict(runtime.metadata_snapshot()[policy_keys.USAGE]) == {
+    assert flatten_dict(statics[policy_keys.USAGE]) == {
         'input_tokens': 200,
         'output_tokens': 20,
         'details.reasoning_tokens': 2,
@@ -1324,9 +1326,9 @@ def test_the_episode_records_the_usage_totals_of_the_last_answer(served, transpo
 
 def test_a_server_that_states_no_usage_gives_the_episode_no_usage(served):
     address, model, _ = served()
-    runtime = _run_two_calls(RemotePolicy('websocket', address))
+    statics = _run_two_calls(RemotePolicy('websocket', address))
     assert len(model.observations) == 2
-    assert policy_keys.USAGE not in runtime.metadata_snapshot()
+    assert policy_keys.USAGE not in statics
 
 
 def _logged_series(log: EpisodeLog) -> dict[str, list]:
