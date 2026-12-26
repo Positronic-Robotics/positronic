@@ -89,6 +89,17 @@ class MenagerieYam:
         self.data.qpos[self._finger_qpos] = np.clip(opening, 0.0, 1.0) * FINGER_TRAVEL_M
         mujoco.mj_kinematics(self.model, self.data)
 
+    def corners(self) -> list[np.ndarray]:
+        """The corners of the hulls of each part, in the world frame at the last pose."""
+        in_model = [
+            np.concatenate([
+                local @ self.data.geom_xmat[g].reshape(3, 3).T + self.data.geom_xpos[g]
+                for g, local in zip(part.geoms, part.corners, strict=True)
+            ])
+            for part in self.parts
+        ]
+        return [corners @ self._rotation.T + self._translation for corners in in_model]
+
     def side_distances(self, joints: np.ndarray, opening: float, sides: tuple[HalfSpace, ...]) -> np.ndarray:
         """The signed distance of each part (rows, in ``parts`` order) to each side (columns), in m.
 
@@ -177,7 +188,7 @@ class MenagerieYamPair:
 
     The distance of two parts is the distance of the convex hulls of their visual meshes. A hull holds its mesh, so
     the distance is never more than the distance of the meshes: the judge cannot miss a contact. The base of each arm
-    counts, as the other arm can hit it.
+    counts, as the other arm can hit it. Two fingers do not count: they may touch.
     """
 
     def __init__(self, mounts: tuple[geom.Transform3D, geom.Transform3D]):
@@ -202,6 +213,9 @@ class MenagerieYamPair:
         self.geoms = tuple(
             np.array([g for g in visual if model.body(model.geom_bodyid[g]).name.startswith(p)]) for p in self.prefixes
         )
+        self._is_finger = [
+            np.array([model.body(model.geom_bodyid[g]).name.endswith('_finger') for g in geoms]) for geoms in self.geoms
+        ]
         self._corners: dict[int, np.ndarray] = {}
         for g in visual:
             start, count = model.mesh_vertadr[model.geom_dataid[g]], model.mesh_vertnum[model.geom_dataid[g]]
@@ -241,6 +255,7 @@ class MenagerieYamPair:
         ]
         bounds = cdist(middles[0], middles[1]) - self._reach[0][:, None] - self._reach[1][None, :]
         least, parts = below, ('', '')
+        bounds[np.ix_(self._is_finger[0], self._is_finger[1])] = np.inf
         for k in np.argsort(bounds, axis=None):
             i, j = np.unravel_index(k, bounds.shape)
             if bounds[i, j] >= least:

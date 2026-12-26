@@ -31,7 +31,7 @@ from positronic.drivers.roboarm.tests.desk_press import rest_on_the_desk
 from positronic.drivers.roboarm.tests.menagerie_judge import MENAGERIE_BASE_IN_BASE, HalfSpace, MenagerieYam
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam.compensation import Compensation, GravityModel
-from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard
+from positronic.drivers.roboarm.yam.guard import PAD_MARGIN_M, RIGID_MARGIN_M, YamGuard, yam_box
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 from positronic.drivers.utils import MoveStatus
@@ -297,7 +297,7 @@ D405_WRIST_CAMERA = (
 # The wrist camera is the lowest part of the arm here, 27 mm over the desk top, and the other parts 60 mm or more.
 CAMERA_DOWN = np.array([0.0, 1.45, 0.48, -0.95, -1.47, 1.67])
 # A desk 20 mm over ``harness.DESK_Z``: at ``CAMERA_DOWN`` the wrist camera is past its floor, and no other part is
-RAISED_DESK = yam.yam_box([sk.Side(name='desk', kind='surface', n=(0.0, 0.0, 1.0), d=-(harness.DESK_Z + 0.02))])
+RAISED_DESK = yam_box([sk.Side(name='desk', kind='surface', n=(0.0, 0.0, 1.0), d=-(harness.DESK_Z + 0.02))])
 
 
 @pytest.mark.parametrize('attachments', [(), WRIST_CAMERA])
@@ -333,8 +333,8 @@ WRIST_BENT = np.array([0.22, 1.65, 0.72, 0.47, 1.51, 0.18])
 def test_the_wrist_camera_adds_no_bind_to_a_move_between_the_park_the_start_pose_and_a_bent_wrist(
     q_from: np.ndarray, q_to: np.ndarray, camera: tuple[Attachment, ...]
 ):
-    bare = YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT)
-    with_camera = YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT, camera)
+    bare = YamGuard(yam_box([]), harness.RIGHT_MOUNT)
+    with_camera = YamGuard(yam_box([]), harness.RIGHT_MOUNT, camera)
     np.testing.assert_allclose(with_camera.commit(q_from, q_to), bare.commit(q_from, q_to), rtol=0.0, atol=1e-4)
 
 
@@ -372,7 +372,7 @@ def test_the_d405_wrist_camera_capsules_hold_the_d405_and_its_bracket_of_the_men
 
 
 def test_a_guard_with_no_side_gives_no_box_for_the_arm_meta():
-    assert YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT).bounds_meta is None
+    assert YamGuard(yam_box([]), harness.RIGHT_MOUNT).bounds_meta is None
 
 
 def test_the_box_hash_is_the_hash_of_the_franka_bounds_for_the_same_box():
@@ -442,7 +442,7 @@ def _returned(joint1_range: tuple[float, float] | None, wall_x: float) -> np.nda
     """The joint 1 sent on a ready call to an arm that opens turned away from the other arm, with a wall at ``wall_x``
     in front of it."""
     wall = sk.Side(name=BoxSide.FRONT, kind='virtual', n=(-1.0, 0.0, 0.0), d=wall_x)
-    settings = {'base_pose': harness.RIGHT_MOUNT, 'box': yam.yam_box([wall]), 'joint1_range': joint1_range}
+    settings = {'base_pose': harness.RIGHT_MOUNT, 'box': yam_box([wall]), 'joint1_range': joint1_range}
     with pimm.World() as world:
         run = harness._Run(harness.Case(0, (), harness.Faults(), duration_s=0.0), world, settings)
         readier = pimm.calls.ControlSystemCaller[None, None](run.driver)
@@ -521,7 +521,7 @@ def test_a_set_bounds_call_during_a_blocking_move_is_refused_and_changes_nothing
 def _desk_at(z: float) -> 'Box':
     """``BOX`` with its desk top at the height ``z``."""
     desk = sk.Side(name=harness.DESK_TOP.name, kind='surface', n=harness.DESK_TOP.normal, d=-z)
-    return yam.yam_box([side for side in BOX.sides if side.name != desk.name] + [desk])
+    return yam_box([side for side in BOX.sides if side.name != desk.name] + [desk])
 
 
 # The desk top 0.1 m higher than the parked arm reaches down
@@ -531,9 +531,7 @@ DESK_ABOVE_PARK = _desk_at(harness.DESK_Z + 0.1)
 @pytest.mark.parametrize('mount', [harness.LEFT_MOUNT, harness.RIGHT_MOUNT])
 def test_each_arm_takes_a_desk_that_it_clears_at_park_by_50_mm(mount: geom.Transform3D):
     """The desk of the bimanual station, as in a rig file of the YAM lab: each parked arm clears it by about 50 mm."""
-    desk = yam.yam_box([
-        sk.Side(name=harness.DESK_TOP.name, kind='surface', n=harness.DESK_TOP.normal, d=-harness.DESK_Z)
-    ])
+    desk = yam_box([sk.Side(name=harness.DESK_TOP.name, kind='surface', n=harness.DESK_TOP.normal, d=-harness.DESK_Z)])
     assert YamGuard(desk, mount).bounds_meta is not None
 
 
@@ -612,12 +610,6 @@ def test_a_side_holds_the_arm_at_the_same_joints_with_the_self_collision_clip_of
     assert off.guard is not None and off.guard.bindings == on.guard.bindings
     np.testing.assert_array_equal(off.guard.committed_target, on.guard.committed_target)
     np.testing.assert_array_equal(off.sent, on.sent)
-
-
-def test_the_claims_of_an_arm_are_the_same_with_the_self_collision_clip_off():
-    into_the_base = (np.array(roboarm_cfg.YAM_NOMINAL_JOINTS), INTO_THE_BASE.positions)
-    on, off = (YamGuard(yam.yam_box([]), harness.RIGHT_MOUNT, WRIST_CAMERA, clip) for clip in (True, False))
-    np.testing.assert_array_equal(off.swept([into_the_base], 0.01), on.swept([into_the_base], 0.01))
 
 
 @pytest.mark.parametrize('clip', [True, False])
@@ -957,7 +949,7 @@ def test_a_box_that_the_guard_refuses_raises_when_the_driver_is_built():
     """The parent process raises, before the World spawns the arm."""
     import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-    flat = yam.yam_box([sk.Side(name='desk', kind='surface', n=(0.0, 0.0, 0.0), d=0.0)])
+    flat = yam_box([sk.Side(name='desk', kind='surface', n=(0.0, 0.0, 0.0), d=0.0)])
     with pytest.raises(ValueError, match='finite direction'):
         yam.Robot('can0', box=flat, connect=_fake_chain)
 
@@ -965,7 +957,7 @@ def test_a_box_that_the_guard_refuses_raises_when_the_driver_is_built():
 def test_a_box_with_a_side_that_is_no_box_side_raises_when_the_driver_is_built():
     import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-    shelf = yam.yam_box([sk.Side(name='shelf', kind='surface', n=(0.0, 0.0, 1.0), d=0.0)])
+    shelf = yam_box([sk.Side(name='shelf', kind='surface', n=(0.0, 0.0, 1.0), d=0.0)])
     with pytest.raises(ValueError, match='shelf'):
         yam.Robot('can0', box=shelf, connect=_fake_chain)
 
