@@ -1591,14 +1591,20 @@ class Robot(ParkingArm):
         )
 
     @staticmethod
-    def _checked_joint1_range(limits: tuple[float, float] | None) -> tuple[float, float] | None:
-        """``limits`` as floats. Raises ValueError where joint 1 of the parking pose or of the start pose is outside."""
+    def _checked_joint1_range(
+        limits: tuple[float, float] | None, park_correction_rad: float
+    ) -> tuple[float, float] | None:
+        """``limits`` as floats. Raises ValueError where joint 1 of the start pose is outside, or joint 1 of the parking
+        pose, which a park corrects by up to ``park_correction_rad``."""
         if limits is None:
             return None
         lower, upper = (float(limit) for limit in limits)
-        own = YAM_PARK_JOINTS[0], _START_JOINTS[0]
-        if not (lower <= min(own) and max(own) <= upper):
-            raise ValueError(f'joint1_range {limits} must hold joint 1 of the parking and the start pose, {own}')
+        park, start = YAM_PARK_JOINTS[0], _START_JOINTS[0]
+        if not (lower <= min(park - park_correction_rad, start) and max(park + park_correction_rad, start) <= upper):
+            raise ValueError(
+                f'joint1_range {limits} must hold joint 1 of the start pose, {start}, and of the parking pose, {park}, '
+                f'with the {park_correction_rad} rad to each side that a park corrects it by'
+            )
         return lower, upper
 
     def __init__(
@@ -1714,7 +1720,7 @@ class Robot(ParkingArm):
         self._obstacles = obstacles
         self._attachments = tuple(attachments)
         self._shared_space = shared_space
-        self._joint1_range = self._checked_joint1_range(joint1_range)
+        self._joint1_range = self._checked_joint1_range(joint1_range, park_tuning.max_correction_rad)
         guarded = box is not None or shared_space is not None
         # The box at the start, then of each set_bounds call with a box. The run builds the guard: `World.start`
         # pickles a background control system, and a guard does not pickle

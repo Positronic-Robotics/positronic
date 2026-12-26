@@ -145,7 +145,7 @@ toward the other one:
 Each target stops at the range: joint and Cartesian targets, policies and teleop, and blocking moves, which end
 `BOUNDED` there. The other joints of a joint target go on. An arm that starts past the range, for example after a person
 turned it by hand, comes back from where it is at the speed of its move. The driver refuses a range that leaves out the
-start pose or the parking pose. The range works with no `box`, and it looks at joint 1 only: it does not know where the
+start pose or the parking pose, or that ends nearer to the parking pose than a park corrects joint 1 by. The range works with no `box`, and it looks at joint 1 only: it does not know where the
 other arm or an obstacle is.
 
 The arm meta states `joint1_range` where it is set.

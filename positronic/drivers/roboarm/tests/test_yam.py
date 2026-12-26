@@ -3567,7 +3567,9 @@ def test_an_arm_past_its_joint1_range_comes_back_with_no_jump(world: pimm.World,
     np.testing.assert_allclose(limited.vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
 
 
-@pytest.mark.parametrize('limits', [(0.1, 2.0), (-2.0, -0.1), (2.0, -2.0), (float('nan'), 1.0)])
+@pytest.mark.parametrize(
+    'limits', [(0.1, 2.0), (-2.0, -0.1), (0.0, 2.0), (-2.0, 0.0), (2.0, -2.0), (float('nan'), 1.0)]
+)
 def test_a_joint1_range_that_leaves_out_the_start_or_the_parking_pose_is_rejected(limits: tuple[float, float]):
     with pytest.raises(ValueError, match='joint1_range'):
         yam.Robot(joint1_range=limits)
