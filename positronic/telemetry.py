@@ -325,9 +325,9 @@ def _scoped_name(name: str) -> str:
 
 
 @contextmanager
-def scope(name: str) -> Iterator[None]:
-    """Prefix series and static names and label spans with the dotted path of the current computation."""
-    token = _scope.set(_scoped_name(name))
+def scope(name: str | None) -> Iterator[None]:
+    """Prefix recordings and label spans with the current path. ``None`` starts at the root."""
+    token = _scope.set('' if name is None else _scoped_name(name))
     try:
         yield
     finally:
