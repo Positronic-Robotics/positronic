@@ -27,6 +27,8 @@ import pos3
 from positronic_model_server import protocol
 
 from positronic.cli.account.gateway import CommandFailed, Fault
+from positronic.eval import keys as eval_keys
+from positronic.policy import keys as policy_keys
 from positronic.telemetry import (
     COMPRESSED_SPANS_SUFFIX,
     GPU_INDEX,
@@ -50,11 +52,7 @@ from positronic.telemetry_keys import (
     ATTR_PASS_FAILED,
     ATTR_SERVED_PREFIX,
     ATTR_STEP_RECORD_WAIT_MS,
-    ATTR_WAYPOINTS_DROPPED,
-    ATTR_WAYPOINTS_EMITTED,
-    ATTR_WAYPOINTS_LATE_MAX_MS,
-    ATTR_WAYPOINTS_LATE_SUM_MS,
-    ATTR_WAYPOINTS_SCHEDULED,
+    ATTR_WAYPOINTS_PREFIX,
     ATTR_WIRE_NETWORK_MS,
     ATTR_WIRE_SENT_ALONE,
     HARNESS_PROCESS,
@@ -487,14 +485,17 @@ class _EpisodeTiming:
 
 def _episode_waypoints(episode: SpanRec) -> _EpisodeWaypoints | None:
     """One episode's waypoint account, or ``None`` for a span that carries none."""
-    if ATTR_WAYPOINTS_SCHEDULED not in episode.attrs:
-        return None
-    late_max_ms = episode.attrs.get(ATTR_WAYPOINTS_LATE_MAX_MS)
+    prefix = f'{policy_keys.POLICY_META}.{eval_keys.SCHEDULE}.'
+    if prefix + eval_keys.SCHEDULED not in episode.attrs:
+        prefix = ATTR_WAYPOINTS_PREFIX
+        if prefix + eval_keys.SCHEDULED not in episode.attrs:
+            return None
+    late_max_ms = episode.attrs.get(prefix + eval_keys.LATE_MAX_MS)
     return _EpisodeWaypoints(
-        scheduled=int(episode.attrs[ATTR_WAYPOINTS_SCHEDULED]),
-        emitted=int(episode.attrs[ATTR_WAYPOINTS_EMITTED]),
-        dropped=int(episode.attrs[ATTR_WAYPOINTS_DROPPED]),
-        late_sum_ms=float(episode.attrs[ATTR_WAYPOINTS_LATE_SUM_MS]),
+        scheduled=int(episode.attrs[prefix + eval_keys.SCHEDULED]),
+        emitted=int(episode.attrs[prefix + eval_keys.EMITTED]),
+        dropped=int(episode.attrs[prefix + eval_keys.DROPPED]),
+        late_sum_ms=float(episode.attrs[prefix + eval_keys.LATE_SUM_MS]),
         late_max_ms=None if late_max_ms is None else float(late_max_ms),
     )
 

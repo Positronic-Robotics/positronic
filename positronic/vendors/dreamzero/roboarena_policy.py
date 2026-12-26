@@ -122,7 +122,7 @@ class RoboarenaEndpoint:
     """The inference function one episode submits: an observation in, the chunk the server answers.
 
     It gives the server's own ``infer_ms`` to ``report_server_time``. Each call records the series of ``CallLog`` with
-    ``telemetry.record``, with no ID: the codec in front of it keeps only the keys of the server, so no ``CALL_ID``
+    ``telemetry.append``, with no ID: the codec in front of it keeps only the keys of the server, so no ``CALL_ID``
     arrives. It holds ``connection_lock`` for the round trip alone.
     """
 
@@ -169,7 +169,7 @@ class RoboarenaEndpoint:
             served_ms = timing[offboard_roboarena.INFER_MS]
             answered[CallLog.SERVED_MS] = served_ms
             report_server_time(served_ms / 1e3)
-        telemetry.record(CallLog.NAME, answered)
+        telemetry.append(CallLog.NAME, answered)
         return reply.result
 
     def _chunk(self, reply: Mapping[str, Any]) -> np.ndarray:
@@ -205,7 +205,7 @@ class RoboarenaPolicy(Policy):
     Each episode opens its own connection, with `headers` on its handshake. `connect_deadline` bounds that opening
     and `infer_timeout` each inference call, as in `RoboarenaClient`. The codec's geometry and the cameras it sends
     come from the config the server announces on that connection, so the stack is built when the episode starts.
-    Each call records the series of ``CallLog`` with ``telemetry.record``.
+    Each call records the series of ``CallLog`` with ``telemetry.append``.
 
     `binarize_grip` closes the gripper above 0.5 and opens it at or below, as the reference DROID clients of
     DreamZero, Cosmos3 and FLUX 3 Action do. False plays the grip that the server answers, for a model whose

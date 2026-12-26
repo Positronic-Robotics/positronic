@@ -557,7 +557,7 @@ def logged_episode(websocket, drive) -> dict[str, list]:
     """
     log = EpisodeLog(lambda: Time(world=0))
     runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
-    with telemetry.records_to(log.put), patch('positronic_wire.roboarena.connect', return_value=websocket):
+    with telemetry.records_to(log), patch('positronic_wire.roboarena.connect', return_value=websocket):
         run = start_policy(runtime, roboarena_policy.RoboarenaPolicy(ADDRESS))
         try:
             drive(runtime, run)
@@ -631,7 +631,10 @@ class TestTheCallLog:
         def record(*_):
             held['record'].append(connection_lock.locked())
 
-        with patch.object(client, 'infer_reply', side_effect=round_trip), telemetry.records_to(record):
+        with (
+            patch.object(client, 'infer_reply', side_effect=round_trip),
+            telemetry.records_to(MagicMock(append=record)),
+        ):
             endpoint_over(client, ANNOUNCED, runtime, connection_lock)(encoded())
 
         assert held == {'round_trip': [True], 'record': [False]}

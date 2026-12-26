@@ -1,4 +1,5 @@
 from contextlib import closing
+from typing import Any
 
 import numpy as np
 import pytest
@@ -115,18 +116,27 @@ def test_sibling_frame_declarations_do_not_grant_pose_access(runtime):
             run.send({robot_keys.EE_POSE: geom.Transform3D.identity})
 
 
-def test_base_end_waits_until_handback(runtime):
+def test_base_end_waits_until_handback(runtime: Executor, statics: dict[str, Any]):
     base = Script(PolicyEnd.COMPLETE)
     manager = Script(Step({'grip': 1}, 10), Step({'grip': 2}, 10), Step({}, 10))
     with closing(start_policy(runtime, Dagger(base, manager))) as run:
         assert run.send({}) == Step({'grip': 1}, 10, {SOURCE: 'manager'})
         assert run.send({}) == Step({'grip': 2}, 10, {SOURCE: 'manager'})
         assert run.send({}) == Step({}, 0, {SOURCE: 'base'})
-        assert f'{control.CONTROL_END}.base' not in runtime.metadata_snapshot()
+        assert statics == {}
         with pytest.raises(StopIteration) as stop:
             run.send({})
         assert stop.value.value is PolicyEnd.COMPLETE
-    assert runtime.metadata_snapshot()[f'{control.CONTROL_END}.base'] == 'complete'
+    assert statics == {f'{control.CONTROL_END}.{BASE}': PolicyEnd.COMPLETE.value}
+
+
+def test_closing_on_the_handback_step_does_not_record_an_end(runtime: Executor, statics: dict[str, Any]):
+    base = Script(PolicyEnd.COMPLETE)
+    manager = Script(Step({'grip': 1}, 10), Step({}, 10))
+    with closing(start_policy(runtime, Dagger(base, manager))) as run:
+        assert run.send({}).outputs[SOURCE] == MANAGER
+        assert run.send({}) == Step({}, 0, {SOURCE: BASE})
+    assert statics == {}
 
 
 def test_a_base_end_while_the_base_drives_keeps_the_last_manager_outputs(runtime):
@@ -143,7 +153,9 @@ def test_a_base_end_while_the_base_drives_keeps_the_last_manager_outputs(runtime
 @pytest.mark.parametrize('engaged', [False, True])
 @pytest.mark.parametrize('manager_end', list(PolicyEnd))
 @pytest.mark.parametrize('base_ends', [False, True])
-def test_manager_ending_wins(runtime, engaged, manager_end, base_ends):
+def test_manager_ending_wins(
+    runtime: Executor, engaged: bool, manager_end: PolicyEnd, base_ends: bool, statics: dict[str, Any]
+):
     base_end = PolicyEnd.GIVE_UP if manager_end == PolicyEnd.COMPLETE else PolicyEnd.COMPLETE
     base = Script(Step({'motor': 1}, 20), base_end if base_ends else Step({'motor': 2}, 20))
     manager = Sequential(
@@ -154,8 +166,7 @@ def test_manager_ending_wins(runtime, engaged, manager_end, base_ends):
         with pytest.raises(StopIteration) as stop:
             run.send({})
         assert stop.value.value is manager_end
-    ends = {k: v for k, v in runtime.metadata_snapshot().items() if k.startswith(control.CONTROL_END)}
-    assert ends == {f'{control.CONTROL_END}.manager': manager_end.value}
+    assert statics == {f'{control.CONTROL_END}.{MANAGER}': manager_end.value}
 
 
 def test_handback_does_not_replay_a_suppressed_base_step(runtime):
