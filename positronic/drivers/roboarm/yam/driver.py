@@ -1733,8 +1733,8 @@ class Robot(ParkingArm):
             its command late touches the desk harder. None is ``guard.SLIDE_APPROACH_PER_S``. The meta of
             an arm that slides carries it.
         :param shared_space: How the arm shares its work space with one other arm: each arm needs one, and its ``pose``
-            connects to the ``other_pose`` of the other arm. None runs no arm-to-arm guard. It needs
-            ``shared_kinematics``, as a box does.
+            connects to the ``other_pose`` of the other arm (``connect_shared_space``). None runs no arm-to-arm
+            guard. It needs ``shared_kinematics``, as a box does.
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
             again. The state gives the temperatures of each motor. A chain that reads no temperatures, such as i2rt's
             sim chain, runs no heat guard and gives none.

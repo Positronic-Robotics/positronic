@@ -10,7 +10,7 @@ import configuronic as cfn
 import numpy as np
 import pytest
 
-from positronic import geom, keys
+from positronic import geom, keys, wire
 from positronic.cfg import embodiment
 from positronic.cfg.eval.real import trossen as trossen_eval
 from positronic.cfg.eval.real import yam as yam_eval
@@ -22,6 +22,7 @@ from positronic.dataset.serializers import Serializers
 from positronic.drivers.camera import CAMERAS, zed_uvc
 from positronic.drivers.camera.linux_video import LinuxVideo
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.arm_to_arm import SharedSpace
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
     CartesianPosition,
@@ -39,6 +40,7 @@ from positronic.drivers.roboarm.yam import heat as yam_heat
 from positronic.drivers.tests import vendor_stubs
 from positronic.eval import Embodiment, mount_vector, rig_config_meta
 from positronic.eval import keys as eval_keys
+from positronic.policy.harness import Harness
 
 
 def test_each_fake_droid_is_built_by_the_droid_factory_over_the_same_cameras():
@@ -379,6 +381,23 @@ def test_the_config_of_a_yam_rig_lets_each_arm_slide_along_the_sides_of_its_box(
     assert slides == dict.fromkeys(('can0', 'can1', 'can2'), (True, 3.0))
 
 
+def test_the_config_of_a_yam_rig_keeps_its_arms_apart_only_where_it_says_so():
+    config = embodiment.yam_bimanual.override(cameras={})
+    assert [arm.shared_space for arm in config.instantiate().control_systems] == [None, None]
+    left, right = config.override(keep_arms_apart=True).instantiate().control_systems
+    assert (left.shared_space, right.shared_space) == (SharedSpace(goes_back=False), SharedSpace(goes_back=True))
+
+
+@pytest.mark.parametrize('keep_arms_apart', [False, True])
+def test_the_wiring_gives_each_yam_arm_the_pose_of_the_other_arm_where_they_share_a_space(keep_arms_apart: bool):
+    built = embodiment.yam_bimanual.override(cameras={}, keep_arms_apart=keep_arms_apart).instantiate()
+    left, right = built.control_systems
+    world = MagicMock()
+    wire.wire_embodiment(world, Harness(built), built)
+    links = [call.args for call in world.connect.call_args_list if call.args[1] in (left.other_pose, right.other_pose)]
+    assert links == ([(left.pose, right.other_pose), (right.pose, left.other_pose)] if keep_arms_apart else [])
+
+
 def test_the_config_of_a_yam_rig_gives_each_arm_its_own_joint1_range(monkeypatch: pytest.MonkeyPatch):
     ranges: dict[str, tuple[float, float] | None] = {}
 
@@ -624,6 +643,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             clip_self_collision=True,
             slide_along_sides=False,
             slide_approach_per_s=None,
+            keep_arms_apart=False,
             heat_limits=MagicMock(),
             joint1_range=dict.fromkeys(keys.BIMANUAL_ARMS),
             stream=MagicMock(),

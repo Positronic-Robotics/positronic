@@ -8,7 +8,7 @@ that hears nothing from the other arm holds still.
 
 import logging
 from collections import deque
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
@@ -74,6 +74,27 @@ class PairedArm(Protocol):
     shared_space: SharedSpace | None  # None: the arm runs no arm-to-arm guard
     # How many commands the other arm held this arm short of; an arm with a ``shared_space`` sends it with each state
     other_arm_bindings: pimm.ControlSystemEmitter[int]
+    pose: pimm.ControlSystemEmitter[ArmPose]
+    other_pose: pimm.ControlSystemReceiver[ArmPose]
+
+
+def connect_shared_space(world: pimm.World, devices: Iterable[object]) -> None:
+    """Send the pose of each arm in ``devices`` that has a ``SharedSpace`` to the other such arm. Raise ``ValueError``
+    where these arms are not one pair, with one arm that goes back."""
+    spaces = [
+        (arm, arm.shared_space)
+        for arm in devices
+        if isinstance(arm, PairedArm) and isinstance(arm.shared_space, SharedSpace)
+    ]
+    if not spaces:
+        return
+    if len(spaces) != 2:
+        raise ValueError(f'two arms share a work space, so two arms need a SharedSpace, not {len(spaces)}')
+    (one, space), (other, other_space) = spaces
+    if space.goes_back == other_space.goes_back:
+        raise ValueError('exactly one arm of a shared work space goes back: give goes_back=True to one SharedSpace')
+    world.connect(one.pose, other.other_pose)
+    world.connect(other.pose, one.other_pose)
 
 
 class HeldByOtherArm(TimeoutError):

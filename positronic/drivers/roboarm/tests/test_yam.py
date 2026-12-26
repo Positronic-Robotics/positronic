@@ -5570,15 +5570,11 @@ class _Idle(Policy):
             obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
 
 
-def _record_an_episode(
-    rig: Embodiment, root: Path, connect: Callable[[pimm.World], None] = lambda world: None
-) -> dict[str, Any]:
-    """Run one episode of ``_Idle`` on ``rig``, record it under ``root``, and return the statics it recorded.
-    ``connect`` makes the connections of the world that ``wire_embodiment`` does not make."""
+def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
+    """Run one episode of ``_Idle`` on ``rig``, record it under ``root``, and return the statics it recorded."""
     harness, policy = Harness(rig), _Idle()
     with pimm.World(virtual_time=True) as world:
         wire.wire_embodiment(world, harness, rig)
-        connect(world)
         perform = world.pair(harness.perform_task)
         done = world.pair(harness.done)
         loop = world.start([harness, *rig.control_systems])
@@ -5642,17 +5638,13 @@ def test_an_episode_records_the_count_of_the_other_arm_at_the_rate_of_the_state_
 ):
     mounts = {keys.LEFT_ARM: mount_pose([0.30, 0.305, 0.2935]), keys.RIGHT_ARM: mount_pose([0.30, -0.305, 0.2935])}
     # A tick of the virtual clock is 0.1 s, longer than the default ``silent_s``
-    left, right = arms = [
+    arms = [
         yam.Robot(side, base_pose=mount, shared_space=SharedSpace(goes_back=side == keys.RIGHT_ARM, silent_s=1.0))
         for side, mount in mounts.items()
     ]
 
-    def connect_poses(world: pimm.World) -> None:
-        world.connect(left.pose, right.other_pose)
-        world.connect(right.pose, left.other_pose)
-
     rig = embodiment_cfg.bimanual('yam_bimanual', dict(zip(mounts, arms, strict=True)), cameras={})
-    _record_an_episode(rig, tmp_path, connect_poses)
+    _record_an_episode(rig, tmp_path)
     episode = LocalDataset(tmp_path)[0]
     for side in mounts:
         counts = episode[f'robot_state.{side}.guard.other_arm_bindings']
