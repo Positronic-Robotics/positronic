@@ -375,8 +375,7 @@ class TrajectoryPlayer(Policy):
         the episode end cuts do not count.
         """
 
-        def __init__(self, runtime: Runtime) -> None:
-            self._runtime = runtime
+        def __init__(self) -> None:
             self._scheduled = 0
             self._sorted_late_ns: list[int] = []
             self._late_sum_ns = 0
@@ -446,8 +445,7 @@ class TrajectoryPlayer(Policy):
                 values[eval_keys.LATE_P90_MS] = self._percentile_of_sorted(self._sorted_late_ns, 0.9) / 1e6
                 values[eval_keys.LATE_MAX_MS] = self._sorted_late_ns[-1] / 1e6
                 values[eval_keys.GAP_MAX_MS] = self._gap_max_ns / 1e6
-            for name, value in values.items():
-                self._runtime.set_metadata(f'{eval_keys.SCHEDULE}.{name}', value)
+            telemetry.set_static(eval_keys.SCHEDULE, values)
 
         @staticmethod
         def _percentile_of_sorted(values: Sequence[int], fraction: float) -> float:
@@ -477,7 +475,7 @@ class TrajectoryPlayer(Policy):
         current_wp: TrajectoryPlayer._Waypoint | None = None
         inner_resume_at_ns = 0
         recovering = False
-        stats = self._Stats(runtime) if self._record_stats else None
+        stats = self._Stats() if self._record_stats else None
         obs = yield
         while True:
             now_ns = obs[OBS.TIME_NS]
@@ -784,7 +782,7 @@ class _PlanRecord:
         if chunk:
             self._steps = self._steps or len(chunk)
             values |= self._chunk_values(chunk, self._steps)
-        telemetry.record(PlanLog.NAME, values)
+        telemetry.append(PlanLog.NAME, values)
 
 
 class InferenceSchedule(Policy):
@@ -800,7 +798,7 @@ class InferenceSchedule(Policy):
     episode metadata; recovery intent is retained until a call can carry it.
     Replanning ignores predictions from earlier calls while letting those calls finish.
     Each accepted call carries a per-run ``call_id`` and unreported completions in ``call_timings``.
-    Each answer that a run reads records the series of ``policy_keys.PlanLog`` with ``telemetry.record``.
+    Each answer that a run reads records the series of ``policy_keys.PlanLog`` with ``telemetry.append``.
     """
 
     WIRE_NAME = 'inference_schedule'
@@ -927,7 +925,7 @@ class InferenceSchedule(Policy):
                         replan = False
                     except QueueFull:
                         skipped += 1
-                        runtime.set_metadata(policy_keys.SKIPPED_SAMPLES, skipped)
+                        telemetry.set_static(policy_keys.SKIPPED_SAMPLES, skipped)
                     timing.update_after_attempt(obs.get(self._obs_time_key), now_ns, pending=bool(calls))
                 if update is not None and now_ns >= update.end_ns:
                     update = Trajectory([], update.start_ns, update.fps, update.start_ns)

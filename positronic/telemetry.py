@@ -19,7 +19,7 @@ Storage is one set of files per process under ``<out_dir>/telemetry/``: ``<proce
 (OTLP/JSON-lines spans, whose resource block carries the process identity) and ``<process>.stats.jsonl`` (one
 machine-load sample per line). The env server writes its own set; nothing rides over the wire.
 
-For event series use ``record`` with a ``records_to`` sink. A ``scope`` names both series and spans.
+Use ``append`` for event series and ``set_static`` for the latest value. A ``scope`` names both and labels spans.
 For wall-clock profiling use ``with telemetry.span('reset'):`` or ``@telemetry.instrument(profile=...)``.
 Spans need no caller-side check: without an exporter or a ``timings_to`` sink they emit nothing.
 
@@ -48,7 +48,7 @@ from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, NamedTuple, ParamSpec, TypeVar, cast
+from typing import IO, TYPE_CHECKING, Any, NamedTuple, ParamSpec, Protocol, TypeVar, cast
 
 import pyarrow as pa
 from opentelemetry import trace as otel
@@ -317,7 +317,6 @@ def force_flush() -> None:
 
 ATTR_SCOPE = 'scope'
 _scope: ContextVar[str] = ContextVar('positronic_telemetry_scope', default='')
-_record_sink: ContextVar[Callable[[str, Any], None] | None] = ContextVar('positronic_record_sink', default=None)
 
 
 def _scoped_name(name: str) -> str:
@@ -327,7 +326,7 @@ def _scoped_name(name: str) -> str:
 
 @contextmanager
 def scope(name: str) -> Iterator[None]:
-    """Prefix series names and label spans with the dotted path of the current computation."""
+    """Prefix series and static names and label spans with the dotted path of the current computation."""
     token = _scope.set(_scoped_name(name))
     try:
         yield
@@ -335,21 +334,39 @@ def scope(name: str) -> Iterator[None]:
         _scope.reset(token)
 
 
+class Recorder(Protocol):
+    """Destination for scoped series and static values. Submitted workers may write concurrently."""
+
+    def append(self, name: str, value: Any) -> None: ...
+
+    def set_static(self, name: str, value: Any) -> None: ...
+
+
+_recorder: ContextVar[Recorder | None] = ContextVar('positronic_recorder', default=None)
+
+
 @contextmanager
-def records_to(sink: Callable[[str, Any], None] | None) -> Iterator[None]:
-    """Send records to ``sink`` in this context and its copies. ``None`` disables recording."""
-    token = _record_sink.set(sink)
+def records_to(recorder: Recorder | None) -> Iterator[None]:
+    """Send records to ``recorder`` in this context and its copies. ``None`` disables recording."""
+    token = _recorder.set(recorder)
     try:
         yield
     finally:
-        _record_sink.reset(token)
+        _recorder.reset(token)
 
 
-def record(name: str, value: Any) -> None:
-    """Append a value to a scoped series. Independent of profiling and inert without a sink."""
-    sink = _record_sink.get()
-    if sink is not None:
-        sink(_scoped_name(name), value)
+def append(name: str, value: Any) -> None:
+    """Append a value to a scoped series. Independent of profiling and inert without a recorder."""
+    recorder = _recorder.get()
+    if recorder is not None:
+        recorder.append(_scoped_name(name), value)
+
+
+def set_static(name: str, value: Any) -> None:
+    """Keep the latest scoped value without a timestamp. Do not mutate it after publishing."""
+    recorder = _recorder.get()
+    if recorder is not None:
+        recorder.set_static(_scoped_name(name), value)
 
 
 def push_anchor(anchor: Span) -> None:

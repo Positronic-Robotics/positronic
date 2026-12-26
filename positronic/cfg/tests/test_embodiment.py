@@ -398,6 +398,23 @@ def test_the_wiring_gives_each_yam_arm_the_pose_of_the_other_arm_where_they_shar
     assert links == ([(left.pose, right.other_pose), (right.pose, left.other_pose)] if keep_arms_apart else [])
 
 
+def test_the_config_of_a_yam_rig_lets_each_arm_slide_along_its_own_links(monkeypatch: pytest.MonkeyPatch):
+    slides: dict[str, bool] = {}
+
+    def robot(channel: str, *, slide_along_own_links: bool, **_: object) -> MagicMock:
+        slides[channel] = slide_along_own_links
+        return MagicMock()
+
+    monkeypatch.setattr(yam_driver, 'Robot', robot)
+    embodiment.yam_bimanual.override(cameras={}).instantiate()
+    roboarm.yam.override(channel='can2').instantiate()
+    assert slides == dict.fromkeys(('can0', 'can1', 'can2'), False)
+
+    embodiment.yam_bimanual.override(cameras={}, slide_along_own_links=True).instantiate()
+    roboarm.yam.override(channel='can2', slide_along_own_links=True).instantiate()
+    assert slides == dict.fromkeys(('can0', 'can1', 'can2'), True)
+
+
 def test_the_config_of_a_yam_rig_gives_each_arm_its_own_joint1_range(monkeypatch: pytest.MonkeyPatch):
     ranges: dict[str, tuple[float, float] | None] = {}
 
@@ -644,6 +661,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             slide_along_sides=False,
             slide_approach_per_s=None,
             keep_arms_apart=False,
+            slide_along_own_links=False,
             heat_limits=MagicMock(),
             joint1_range=dict.fromkeys(keys.BIMANUAL_ARMS),
             stream=MagicMock(),

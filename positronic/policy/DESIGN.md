@@ -299,8 +299,8 @@ its run directly.
 
 A processor reports metadata about its definition, and writes episode values with
 `runtime.set_metadata(name, value)`. Each write copies its input and replaces the named value.
-It appends values to series of the episode with `telemetry.record(name, value)`, as
-[Recording and logging](#recording-and-logging) says.
+For diagnostics, `telemetry.append(name, value)` appends to an episode series and `telemetry.set_static(name, value)`
+replaces a scoped static value. See [Recording and logging](#recording-and-logging).
 
 ### Remote policies
 
@@ -365,7 +365,7 @@ Writing is synchronous and may slow execution. An episode's answer waits for rec
 The harness stores episode metadata with the policy definition metadata before policy cleanup.
 
 A run, or a function that it submitted, appends a value to a series of the episode with
-`telemetry.record(name, value)`. The harness binds the episode log while running the policy. Without a
+`telemetry.append(name, value)`. The harness binds the episode log while running the policy. Without a
 recorder the call does nothing. A value is a number that fits 64 bits, a bool, a str, bytes, a numeric array
 of one dimension and one length per series, or a flat mapping of at most 64 such values, one series per key.
 The harness records the series as `policy.log.<name>`, with the timelines of a policy output, stamped at
@@ -377,12 +377,18 @@ time of its first step, the chunk length, and each numeric command value of the 
 its steps, made flat, with the step count of the first chunk of the run. An output name is not `log` and does not
 start with `log.`.
 
-The episode log is best effort. It queues a bounded number of bytes without waiting for the writer. A full queue
+Series are best effort. The episode log queues a bounded number of bytes without waiting for the writer. A full queue
 drops the new value. The harness moves the queued values into the recording on its control thread, for a bounded
 time in each pass of its loop, and moves the rest at the episode end. The log rejects a value of another type, such
 as an image, and a value that the recording refuses, such as an array of a new length. The static items
 `policy_log.dropped` and `policy_log.rejected` count both by series, and `policy_log.version` is the version of the
 names and timelines of the log. A value that a call records after the recording closed is lost.
+
+`telemetry.set_static(name, value)` replaces the value under that name without a timestamp or an event queue.
+Do not mutate a published value. The harness includes these values in `inference.policy`. When profiling
+without a dataset writer, the episode log ignores series but retains static values for the episode span.
+It takes the final snapshot before cleanup, so publish updates as the run progresses, not only in `finally`.
+Static telemetry does not declare requirements or pose frames.
 
 Profiling is independent of recording. Spans cover instrumented processor resumptions, codecs and
 submitted jobs, with parent-child links. A scope identifies the same computation across resumptions;
@@ -433,7 +439,8 @@ a step for each observation, or return its `PolicyEnd`.
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
 processors. The harness records each outermost output under `policy.<name>`, timestamped at the decision
 before commands are emitted. The `policy.` prefix is reserved for these outputs and the policy log in recordings.
-A value that only the episode reads goes to `telemetry.record`.
+For diagnostics that no processor reads, use `telemetry.append` for a timestamped series or
+`telemetry.set_static` for one value per episode.
 An output whose value is a mapping fails the step.
 Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
