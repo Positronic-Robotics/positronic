@@ -108,7 +108,7 @@ class MujocoSim(pimm.ControlSystem):
     time-master. Each stream has an independent rate (``*_fps``, ``None`` = every physics tick).
     """
 
-    _MOVE_TOL = 0.05  # radians; the position actuators hold the arm a few hundredths short of their ctrl
+    _MOVE_TOL = 0.05  # radians from the target at which a move counts as arrived
     _MOVE_TIMEOUT_S = 5.0  # sim seconds a move gets before it gives up on the arm reaching its target
 
     def __init__(

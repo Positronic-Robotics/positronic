@@ -14,7 +14,7 @@
     <default class="main_ph">
       <default class="panda_ph">
         <material shininess="0.25"/>
-        <joint range="-2.8973 2.8973" armature="0.1" damping="1"/>
+        <joint range="-2.8973 2.8973" armature="0.1" damping="1" actuatorgravcomp="true"/>
         <general ctrlrange="-2.8973 2.8973" forcerange="-100 100" biastype="affine" biasprm="0 -1"/>
         <default class="finger_ph">
           <joint type="slide" range="0 0.04"/>
@@ -183,19 +183,19 @@
         <geom class="visual_ph" material="off_white_ph" mesh="link0_10_ph"/>
         <geom class="visual_ph" material="white_ph" mesh="link0_11_ph"/>
         <geom class="collision_ph" mesh="link0_c_ph"/>
-        <body name="link1_ph" pos="0 0 0.333">
+        <body name="link1_ph" gravcomp="1" pos="0 0 0.333">
           <inertial pos="0.003875 0.002081 -0.04762" quat="0.711549 0.00634377 -0.0131124 0.702485" mass="4.97068" diaginertia="0.707137 0.703435 0.00852456"/>
           <joint name="joint1_ph" pos="0 0 0" axis="0 0 1" damping="40"/>
           <geom class="visual_ph" material="white_ph" mesh="link1_ph"/>
           <geom class="collision_ph" mesh="link1_c_ph"/>
           <site name="site_joint1_ph" pos="0 0 0"/>
-          <body name="link2_ph" quat="0.707107 -0.707107 0 0">
+          <body name="link2_ph" gravcomp="1" quat="0.707107 -0.707107 0 0">
             <inertial pos="-0.003141 -0.02872 0.003495" quat="-0.168175 0.828366 -0.122878 0.520027" mass="0.646926" diaginertia="0.0310326 0.0283001 0.00273425"/>
             <joint name="joint2_ph" pos="0 0 0" axis="0 0 1" range="-1.7628 1.7628" damping="40"/>
             <geom class="visual_ph" material="white_ph" mesh="link2_ph"/>
             <geom class="collision_ph" mesh="link2_c_ph"/>
             <site name="site_joint2_ph" pos="0 0 0"/>
-            <body name="link3_ph" pos="0 -0.316 0" quat="0.707107 0.707107 0 0">
+            <body name="link3_ph" gravcomp="1" pos="0 -0.316 0" quat="0.707107 0.707107 0 0">
               <inertial pos="0.027518 0.039252 -0.066502" quat="0.662769 -0.00678331 0.252053 0.705096" mass="3.2286" diaginertia="0.0415014 0.0414793 0.00124635"/>
               <joint name="joint3_ph" pos="0 0 0" axis="0 0 1" damping="40"/>
               <geom class="visual_ph" material="white_ph" mesh="link3_0_ph"/>
@@ -204,7 +204,7 @@
               <geom class="visual_ph" material="black_ph" mesh="link3_3_ph"/>
               <geom class="collision_ph" mesh="link3_c_ph"/>
               <site name="site_joint3_ph" pos="0 0 0"/>
-              <body name="link4_ph" pos="0.0825 0 0" quat="0.707107 0.707107 0 0">
+              <body name="link4_ph" gravcomp="1" pos="0.0825 0 0" quat="0.707107 0.707107 0 0">
                 <inertial pos="-0.05317 0.104419 0.027454" quat="0.65058 0.529822 -0.0962034 0.535518" mass="3.5879" diaginertia="0.0349596 0.0281483 0.0106201"/>
                 <joint name="joint4_ph" pos="0 0 0" axis="0 0 1" range="-3.0718 -0.0698" damping="40"/>
                 <geom class="visual_ph" material="white_ph" mesh="link4_0_ph"/>
@@ -213,7 +213,7 @@
                 <geom class="visual_ph" material="white_ph" mesh="link4_3_ph"/>
                 <geom class="collision_ph" mesh="link4_c_ph"/>
                 <site name="site_joint4_ph" pos="0 0 0"/>
-                <body name="link5_ph" pos="-0.0825 0.384 0" quat="0.707107 -0.707107 0 0">
+                <body name="link5_ph" gravcomp="1" pos="-0.0825 0.384 0" quat="0.707107 -0.707107 0 0">
                   <inertial pos="-0.011953 0.041065 -0.038437" quat="0.987313 -0.0121954 0.0719187 -0.141037" mass="1.22595" diaginertia="0.0367625 0.0288531 0.00803437"/>
                   <joint name="joint5_ph" pos="0 0 0" axis="0 0 1" damping="2"/>
                   <geom class="visual_ph" material="black_ph" mesh="link5_0_ph"/>
@@ -223,7 +223,7 @@
                   <geom class="collision_ph" mesh="link5_c1_ph"/>
                   <geom class="collision_ph" mesh="link5_c2_ph"/>
                   <site name="site_joint5_ph" pos="0 0 0"/>
-                  <body name="link6_ph" quat="0.707107 0.707107 0 0">
+                  <body name="link6_ph" gravcomp="1" quat="0.707107 0.707107 0 0">
                     <inertial pos="0.060149 -0.014117 -0.010517" quat="0.101075 0.59332 0.0287227 0.798079" mass="1.66656" diaginertia="0.00584276 0.00431037 0.00159787"/>
                     <joint name="joint6_ph" pos="0 0 0" axis="0 0 1" range="-0.0175 3.7525" damping="2"/>
                     <geom class="visual_ph" material="off_white_ph" mesh="link6_0_ph"/>
@@ -245,7 +245,7 @@
                     <geom class="visual_ph" material="white_ph" mesh="link6_16_ph"/>
                     <geom class="collision_ph" mesh="link6_c_ph"/>
                     <site name="site_joint6_ph" pos="0 0 0"/>
-                    <body name="link7_ph" pos="0.088 0 0" quat="0.707107 0.707107 0 0">
+                    <body name="link7_ph" gravcomp="1" pos="0.088 0 0" quat="0.707107 0.707107 0 0">
                       <inertial pos="0.010517 -0.004252 0.061597" quat="0.992939 -0.0762041 0.0733595 -0.0537067" mass="0.735522" diaginertia="0.0127345 0.0101055 0.00451803"/>
                       <joint name="joint7_ph" pos="0 0 0" axis="0 0 1" damping="2"/>
                       <geom class="visual_ph" material="white_ph" mesh="link7_0_ph"/>
@@ -260,7 +260,7 @@
                       <site name="site_joint7_ph" pos="0 0 0"/>
                       <site name="link8_ph" pos="0 0 0.107" group="4"/>
                       <site name="gripper_ph" pos="0 0 0.21065" group="4"/>
-                      <body name="hand_ph" pos="0 0 0.107" quat="0.92388 0 0 -0.382683">
+                      <body name="hand_ph" gravcomp="1" pos="0 0 0.107" quat="0.92388 0 0 -0.382683">
                         <inertial pos="-0.01 0 0.03" mass="0.73" diaginertia="0.001 0.0025 0.0017"/>
                         <geom class="visual_ph" material="off_white_ph" mesh="hand_0_ph"/>
                         <geom class="visual_ph" material="black_ph" mesh="hand_1_ph"/>
@@ -277,7 +277,7 @@
                         <camera name="handcam_right_ph" pos="0.05 0.05 0.01" quat="0 0.707105 0.707108 0" fovy="105"/>
                         <camera name="wrist_cam_ph" pos="-0.05 0.03 0.015" xyaxes="0 -1 0 -1 0 0.2" fovy="90"/>
                         <camera name="wrist_cam_upright_ph" pos="-0.05 0.03 0.015" xyaxes="0 1 0 1 0 -0.2" fovy="90"/>
-                        <body name="left_finger_ph" pos="0 0 0.0584">
+                        <body name="left_finger_ph" gravcomp="1" pos="0 0 0.0584">
                           <inertial pos="0 0 0" mass="0.015" diaginertia="2.375e-06 2.375e-06 7.5e-07"/>
                           <joint name="finger_joint1_ph" class="finger_ph" pos="0 0 0" axis="0 1 0" damping="10"/>
                           <geom class="visual_ph" material="off_white_ph" mesh="finger_0_ph"/>
@@ -288,7 +288,7 @@
                           <geom class="fingertip_pad_collision_3_ph" pos="0 0.0159 0.02835" quat="0.970143 0.242536 0 0"/>
                           <geom name="left_finger_pad_ph" class="fingertip_pad_collision_4_ph" pos="0 0.00758 0.04525"/>
                         </body>
-                        <body name="right_finger_ph" pos="0 0 0.0584" quat="0 0 0 1">
+                        <body name="right_finger_ph" gravcomp="1" pos="0 0 0.0584" quat="0 0 0 1">
                           <inertial pos="0 0 0" mass="0.015" diaginertia="2.375e-06 2.375e-06 7.5e-07"/>
                           <joint name="finger_joint2_ph" class="finger_ph" pos="0 0 0" axis="0 1 0" damping="10"/>
                           <geom class="visual_ph" material="off_white_ph" mesh="finger_0_ph"/>

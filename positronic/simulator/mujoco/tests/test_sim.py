@@ -546,3 +546,17 @@ def test_the_return_into_reach_ramps_the_joint_speed(pose_return):
 def test_the_return_into_reach_turns_the_grip_less_than_30_degrees(pose_return):
     turn = reach_return.largest_turn_rad([grip.rotation for grip in pose_return.grips])
     assert turn < reach_return.MAX_GRIP_TURN_RAD
+
+
+@pytest.mark.parametrize(
+    'offset', [(0.0, 0.0, 0.0), (0.0, 0.0, 0.01), (0.1, 0.0, -0.1)], ids=['rest', '10mm-up', 'forward-down']
+)
+def test_the_arm_holds_the_grip_at_the_pose_it_is_sent(offset: tuple[float, float, float]):
+    """The controller of the real arm cancels gravity, so the grip stays at the pose the arm is sent."""
+    with pimm.World(virtual_time=True) as world:
+        run = _Run(world)
+        target = geom.Transform3D(run.rest.translation + np.array(offset), run.rest.rotation)
+        run.commands.emit(roboarm_command.CartesianPosition(target))
+        drive_scheduler(run.scheduler, steps=_turns(run.sim, 2.0))
+
+    np.testing.assert_allclose(run.sim._ee_pose.translation, target.translation, atol=SAME_POINT_M)
