@@ -1,4 +1,5 @@
 import copy
+import ctypes
 import gc
 import logging
 import multiprocessing as mp
@@ -12,10 +13,11 @@ import threading
 import time
 import traceback
 from collections.abc import Callable, Generator, Iterator
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from multiprocessing.context import SpawnProcess
+from multiprocessing.synchronize import Event
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -2650,6 +2652,72 @@ def test_a_parent_killed_while_it_copies_a_frame_leaves_no_child_running(tmp_pat
     assert (tmp_path / SHUT_DOWN_FILE).exists()
 
 
+class DiesInACopy(ControlSystem):
+    """Sends and reads frames until SIGKILL ends its process inside ``copy_method`` of a frame."""
+
+    def __init__(self, copy_method: str):
+        self.copy_method = copy_method
+        self.sent = ControlSystemEmitter(self)
+        self.received = ControlSystemReceiver(self)
+
+    def run(self, should_stop: SignalReceiver[bool], clock: Clock) -> Iterator[Command]:
+        self.sent.emit(DummySMValue(1))
+        while self.received.read() is None:
+            yield Sleep(0.01)
+        with mock.patch.object(DummySMValue, self.copy_method, lambda *_: _kill_own_process(signal.SIGKILL)):
+            while True:
+                self.sent.emit(DummySMValue(1))
+                self.received.read()
+                yield Sleep(0.01)
+
+
+class UsesItsPipesInItsShutdown(ControlSystem):
+    shutdown_policy = ShutdownPolicy.WAIT_FOR_COMPLETION
+
+    def __init__(self, shut_down: Event):
+        self.shut_down = shut_down
+        self.sent = ControlSystemEmitter(self)
+        self.received = ControlSystemReceiver(self)
+
+    def run(self, should_stop: SignalReceiver[bool], clock: Clock) -> Iterator[Command]:
+        while not should_stop.value:
+            self.sent.emit(DummySMValue(1))
+            self.received.read()
+            yield Sleep(0.01)
+        self.sent.emit(DummySMValue(1))
+        self.received.read()
+        self.shut_down.set()
+
+
+def _run_a_world_whose_child_dies_in_a_copy(copy_method: str, shut_down: Event) -> None:
+    victim, sibling = DiesInACopy(copy_method), UsesItsPipesInItsShutdown(shut_down)
+    with pytest.raises(BackgroundProcessError) as raised, World() as world:
+        world.connect(victim.sent, sibling.received)
+        world.connect(sibling.sent, victim.received)
+        of_victim, of_sibling = world.pair(victim.sent), world.pair(sibling.sent)
+        world.start([], [victim, sibling])
+        while not world.should_stop:
+            of_victim.read()
+            of_sibling.read()
+            time.sleep(0.01)
+    assert raised.value.exitcode == -signal.SIGKILL
+
+
+@pytest.mark.parametrize('copy_method', ['set_to_buffer', 'read_from_buffer'])
+def test_a_child_killed_while_it_copies_a_frame_ends_the_world_and_its_siblings(copy_method: str):
+    ctx = mp.get_context('spawn')
+    shut_down = ctx.Event()
+    program = ctx.Process(target=_run_a_world_whose_child_dies_in_a_copy, args=(copy_method, shut_down))
+    program.start()
+    program.join(timeout=60)
+    if program.is_alive():
+        for process in [*psutil.Process(program.pid).children(recursive=True), program]:
+            process.kill()
+        program.join()
+    assert program.exitcode == 0
+    assert shut_down.is_set()
+
+
 @pytest.mark.skipif(not os.path.isdir('/proc'), reason='reads child state from /proc')
 def test_a_sigterm_to_the_process_group_still_runs_the_protected_child_shutdown(tmp_path):
     parent = subprocess.Popen([sys.executable, '-m', 'pimm.tests.sigterm_probe', str(tmp_path)], start_new_session=True)
@@ -2818,6 +2886,83 @@ def test_an_interrupted_wait_for_the_lock_leaves_it_to_the_siblings(monkeypatch:
     assert _two_children_hold_in_turn(lock)
 
 
+def _lock_of_live_parent() -> tuple[_PipeLock, _PipeLock]:
+    """The lock as the parent has it, and as each child has it."""
+    # The threads of a test stand for the children, so the parent of this process is the live parent.
+    of_parent = _PipeLock(mp.get_context('spawn'), os.getppid())
+    return of_parent, copy.copy(of_parent)
+
+
+def test_the_lock_that_a_dead_child_held_is_released_once_for_two_dead_children(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr('pimm.world._LONGEST_HOLD_S', 0.2)
+    lock_of_parent, lock = _lock_of_live_parent()
+    lock.__enter__()  # nothing releases it
+    with ThreadPoolExecutor() as watchers:
+        for release in [watchers.submit(lock_of_parent.release_for_dead_child) for _ in range(2)]:
+            release.result()
+    assert _two_children_hold_in_turn(lock)
+
+
+def test_the_death_of_a_child_leaves_the_lock_to_a_live_sibling_that_holds_it(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr('pimm.world._LONGEST_HOLD_S', 30.0)
+    lock_of_parent, lock = _lock_of_live_parent()
+    with ThreadPoolExecutor() as watchers:
+        with lock:
+            release = watchers.submit(lock_of_parent.release_for_dead_child)
+            with pytest.raises(TimeoutError):
+                release.result(timeout=0.3)
+        release.result()
+    assert _two_children_hold_in_turn(lock)
+
+
+def test_the_death_of_a_child_leaves_the_lock_to_the_parent_that_holds_it(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr('pimm.world._LONGEST_HOLD_S', 3.0)
+    lock_of_parent, lock = _lock_of_live_parent()
+    entered = _new_stop_flag()
+    lock._children.acquire()  # the child died before it took the lock of the pipe
+    with ThreadPoolExecutor() as others:
+        with lock_of_parent:
+            release = others.submit(lock_of_parent.release_for_dead_child)
+            others.submit(_set_under, lock, entered)
+            assert not _becomes_set_within(entered, 3.5)
+        release.result()
+    assert entered.is_set()
+
+
+def _get_killed_in_an_emit_after_the_stop(
+    emitter: SignalEmitter[DummySMValue], should_stop: SignalReceiver[bool], clock: Clock
+) -> Iterator[Command]:
+    emitter.emit(DummySMValue(1))
+    while not should_stop.value:
+        yield Sleep(0.01)
+    with mock.patch.object(DummySMValue, 'set_to_buffer', lambda *_: _kill_own_process(signal.SIGKILL)):
+        emitter.emit(DummySMValue(1))
+
+
+def test_a_child_killed_in_an_emit_after_the_stop_leaves_the_lock_free():
+    world = World()
+    with pytest.raises(BackgroundProcessError), world:
+        emitter, receiver = world.mp_pipes(transport=TransportMode.SHARED_MEMORY)
+        assert isinstance(receiver, MultiprocessReceiver)
+        world.start_in_subprocess(partial(_get_killed_in_an_emit_after_the_stop, emitter))
+        while receiver.read() is None and not world.should_stop:
+            time.sleep(0.01)
+    assert _two_children_hold_in_turn(copy.copy(world._pipe_locks[0]))
+
+
+def test_a_child_that_returned_leaves_the_lock_to_a_sibling_that_holds_it_long(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr('pimm.world._LONGEST_HOLD_S', 0.0)
+    with World() as world:
+        world.mp_pipes()
+        lock, entered = copy.copy(world._pipe_locks[0]), _new_stop_flag()
+        with ThreadPoolExecutor() as sibling, lock:
+            world.start([], Finisher(1))
+            world._exit_watchers[world.background_processes[0]].join(timeout=30)
+            sibling.submit(_set_under, lock, entered)
+            assert not _becomes_set_within(entered, 0.3)
+        assert entered.is_set()
+
+
 def _mark_started(marker, should_stop, clock) -> Iterator[Command]:
     marker.touch()
     yield Yield()
@@ -2829,7 +2974,9 @@ def _run_wrapper_in_a_child(tmp_path, parent_pid: int, *, stopped: bool = False)
     stop, marker = _StopFlag(ctx), tmp_path / 'started'
     if stopped:
         stop.set()
-    args = (partial(_mark_started, marker), stop, SystemClock(), 'probe', {}, ShutdownPolicy.BEST_EFFORT, parent_pid)
+    loop_ended = ctx.RawValue(ctypes.c_bool, False)
+    policy = ShutdownPolicy.BEST_EFFORT
+    args = (partial(_mark_started, marker), stop, SystemClock(), 'probe', {}, policy, parent_pid, loop_ended)
     child = ctx.Process(target=_bg_wrapper, args=args)
     child.start()
     child.join(timeout=30)
