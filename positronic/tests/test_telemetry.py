@@ -8,6 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import psutil
@@ -118,6 +119,22 @@ def test_scoped_spans_nest_without_an_episode_anchor(tmp_path):
     spans = _spans_by_name(telemetry.spans_path(tmp_path, HARNESS_PROCESS))
     assert spans['child'].parent_id == spans['parent'].span_id
     assert spans['outside'].parent_id is None
+
+
+def test_named_attributes_follow_the_nearest_matching_scope(tmp_path: Path):
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'named'):
+        with telemetry.span('call'):
+            with telemetry.span('call'), telemetry.span('intermediate'):
+                telemetry.set_span_attrs('call', inner=1)
+                telemetry.set_span_attrs('missing', ignored=1)
+            telemetry.set_span_attrs('call', outer=2)
+    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, HARNESS_PROCESS)))
+    [outer] = [s for s in spans if s.parent_id is None]
+    [inner] = [s for s in spans if s.parent_id == outer.span_id]
+    [intermediate] = [s for s in spans if s.name == 'intermediate']
+    assert outer.attrs == {'outer': 2}
+    assert inner.attrs == {'inner': 1}
+    assert intermediate.attrs == {}
 
 
 def test_timing_sink_without_exporter_reports_failures_and_restores_scope(monkeypatch):

@@ -13,6 +13,7 @@ from positronic.drivers import vendor_import
 from positronic.drivers.roboarm import BoxSide
 from positronic.drivers.roboarm import keys as roboarm_keys
 
+from ..arm_to_arm import ArmParts
 from ..guard import ArmGuard, Attachment, refuse_box_past_rest, shared_arm
 from ..models import YAM_PARK_JOINTS, bundled_yam_model
 from .arm_to_arm import ArmToArm, Claim, ProposalOutcome
@@ -78,9 +79,7 @@ class YamGuard(ArmGuard):
         with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
             import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-        pose = np.eye(4)
-        pose[:3, :3] = base_pose.rotation.as_rotation_matrix
-        pose[:3, 3] = base_pose.translation
+        pose = base_pose.as_matrix
         model = shared_arm(
             bundled_yam_model()[roboarm_keys.URDF],
             sk.arm_table(_ARM_TABLE),
@@ -233,3 +232,46 @@ class ArmToArmGuard:
         if self.space is not None:
             self.space.finish()
             self._send(self.space, self._clock.now())
+
+
+# The gripper for the arm-to-arm guard, in the axes of the flange: the ends of each capsule and its radius, in m. They
+# hold the meshes tighter than the gripper table, whose one capsule per finger reaches 2 cm past the finger. The finger
+# capsules hold both fingers at every opening.
+_HOUSING = (
+    ((0.0, 0.0336, -0.0494), (0.0, -0.0347, -0.0479), 0.0369),
+    ((0.0, 0.0, -0.0083), (0.0, 0.0, -0.0083), 0.0352),
+)
+_FINGERS = (
+    ((0.0004, -0.0458, -0.1163), (0.0, -0.0115, -0.1186), 0.0302),
+    ((-0.0189, 0.028, -0.0721), (-0.0167, -0.0473, -0.0763), 0.0318),
+    ((0.0138, -0.0152, -0.0841), (0.0174, -0.0561, -0.0784), 0.0273),
+    ((-0.0009, 0.0439, -0.1157), (-0.0001, 0.0142, -0.1188), 0.0312),
+    ((-0.0139, 0.0119, -0.0837), (-0.013, 0.0573, -0.0815), 0.0257),
+    ((0.0194, -0.0331, -0.0743), (0.0187, 0.0505, -0.0764), 0.0308),
+)
+
+
+def yam_parts(base_pose: geom.Transform3D, attachments: Sequence[Attachment]) -> ArmParts:
+    """The parts of a YAM arm at ``base_pose`` in the world frame, with its ``attachments``."""
+    with vendor_import('shared_kinematics', 'the arm-to-arm guard', hint=_HINT):
+        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+        from shared_kinematics.tables import (  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+            MountedCapsule,
+        )
+
+    arm, gripper = sk.arm_table(_ARM_TABLE), sk.gripper_table(_GRIPPER_TABLE)
+    capsules = [
+        MountedCapsule(name=f'{part}_{i}', a=a, b=b, radius=radius)
+        for part, rows in (('housing', _HOUSING), ('fingers', _FINGERS))
+        for i, (a, b, radius) in enumerate(rows)
+    ]
+    model = shared_arm(
+        bundled_yam_model()[roboarm_keys.URDF],
+        arm,
+        gripper.model_copy(update={'capsules': capsules}),
+        attachments,
+        clip_self_collision=False,
+        base_pose=base_pose.as_matrix,
+    )
+    first_finger = len(arm.capsules) + len(_HOUSING)
+    return ArmParts(model, range(first_finger, first_finger + len(_FINGERS)))

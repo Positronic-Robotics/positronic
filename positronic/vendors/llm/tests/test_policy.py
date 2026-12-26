@@ -30,7 +30,7 @@ from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
 from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import InferenceCharge
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, PolicyEnd, Step
+from positronic.policy.base import Obs, PolicyEnd, Sample, Step
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.tests.fakes import start_policy
 from positronic.vendors.llm.client import Endpoint
@@ -133,7 +133,10 @@ def test_history_keeps_the_frames_of_the_last_observations_and_reports_actual_po
         decisions = []
         for second in range(4):
             clock.advance_to_ns(second * 1_000_000_000)
-            decisions.append(complete(run, runtime, clock, observation()))
+            obs = observation()
+            for name in (keys.EE_POSE, keys.GRIP, keys.WRIST_IMAGE):
+                obs[name] = Sample(obs[name], clock.now_ns(), None)
+            decisions.append(complete(run, runtime, clock, obs))
         assert decisions[-1] is PolicyEnd.COMPLETE
         assert runtime.metadata_snapshot()[policy_keys.STOP_REASON] == 'done'
         assert runtime.metadata_snapshot()[policy_keys.HINDSIGHT] == 'Inspect the final image.'

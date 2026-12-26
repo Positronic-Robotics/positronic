@@ -1,6 +1,8 @@
 """How hard an arm presses a finger pad on a desk with ``ArmGuard.step``. The arm rests where the spring of its joints
 and a desk with no friction hold it."""
 
+import copy
+import dataclasses
 from dataclasses import dataclass
 
 import numpy as np
@@ -76,12 +78,9 @@ def _trossen() -> tuple[ArmGuard, TrossenKinematics, JointSpring, np.ndarray]:
     stiffness = np.array([128.0, 128.0, 128.0, 80.0, 40.0, 40.0])
     # The arm hangs under the joints sent, as with a gravity torque of 8, 6 and 2 Nm on joints 1 to 3
     spring = JointSpring(stiffness, sag=np.array([0.0, 8.0, -6.0, -2.0, 0.0, 0.0]) / stiffness)
-    return (
-        TrossenGuard(Guard(box=BOX, gripper_hulls=True)),
-        TrossenKinematics(),
-        spring,
-        np.array([0.0, 1.3, 1.3, -1.2, 0.0, 0.0]),
-    )
+    guard = TrossenGuard(Guard(box=BOX, gripper_hulls=True))
+    guard.set_joint_stiffness(stiffness)
+    return guard, TrossenKinematics(), spring, np.array([0.0, 1.3, 1.3, -1.2, 0.0, 0.0])
 
 
 @pytest.fixture(params=[_yam, _trossen], ids=['yam', 'trossen'])
@@ -149,6 +148,29 @@ def test_the_press_counts_at_the_opening_of_the_gripper_now_or_at_each_opening_a
     # The report is old, so the fingers can be open: the open pad presses at the joints read
     old = sk.GripperReport.FRESH_S
     assert lowest(step(old, spring), 1.0) > lowest(sent, 1.0) > lowest(step(old, None), 1.0)
+
+
+@pytest.mark.parametrize('pads_press', [False, True])
+def test_a_reference_that_presses_over_the_cap_rises_to_the_cap(arm: OverTheDesk, pads_press: bool):
+    pressed, guard = arm.pressed, copy.copy(arm.pressed.guard)
+    guard.let_pads_press(pads_press)
+    pressed.sent = pressed.sent + 0.7 * (arm.under - pressed.sent)
+    pressed.spring = dataclasses.replace(pressed.spring, stiffness=3 * pressed.spring.stiffness)
+    q, before = pressed.rest()
+    eased = guard.ease(pressed.sent, q, pressed.spring)
+    assert eased is not None
+    pressed.sent = eased
+    _, after = pressed.rest()
+    assert before > 2 * CAP
+    assert 0.9 * CAP < after < 1.01 * CAP
+    assert guard.report is not None and guard.report.bindings[BoxSide.DESK] == 1
+
+
+def test_a_reference_in_the_air_does_not_rise(arm: OverTheDesk):
+    pressed = arm.pressed
+    q, force = pressed.rest()
+    assert force == 0.0
+    assert pressed.guard.ease(pressed.sent, q, pressed.spring) is None
 
 
 def test_a_step_off_the_desk_stays_whole(arm: OverTheDesk):
