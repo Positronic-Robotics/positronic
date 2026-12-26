@@ -167,23 +167,21 @@ def test_with_no_box_two_arms_that_reach_into_the_middle_stay_apart(judge_model:
 
 
 @pytest.mark.parametrize('box', [True, False], ids=['box', 'no-box'])
-def test_the_state_counts_the_command_that_the_other_arm_holds_once(box: bool):
+def test_an_arm_counts_the_command_that_the_other_arm_holds_once(box: bool):
     """The right arm stands in the middle when the left arm reaches into it."""
     trace = pair_harness.run_pair(_into_the_middle(at_s=(1.5, 0.0)), guard=box, shared=True)
-    left, right = (arm.guard for arm in trace.traces)
-    assert left is not None and right is not None
-    assert (left.other_arm_bindings, right.other_arm_bindings) == (1, 0)
+    left, right = trace.other_arm_bindings
+    assert (left[-1], right[-1]) == (1, 0)
     for arm in trace.traces:
         assert arm.arm_meta is not None and arm.arm_meta[roboarm_keys.ARM_GAP] == 0.025
 
 
-def test_the_state_of_an_arm_with_no_shared_space_has_no_count_of_the_other_arm():
-    boxed = pair_harness.run_pair(_into_the_middle(duration_s=1.0), guard=True, shared=False)
-    free = pair_harness.run_pair(_into_the_middle(duration_s=1.0), guard=False)
-    for arm in boxed.traces:
-        assert arm.guard is not None and arm.guard.other_arm_bindings is None
+@pytest.mark.parametrize('box', [True, False], ids=['box', 'no-box'])
+def test_an_arm_with_no_shared_space_sends_no_count_of_the_other_arm(box: bool):
+    trace = pair_harness.run_pair(_into_the_middle(duration_s=1.0), guard=box, shared=False)
+    assert trace.other_arm_bindings == ([], [])
+    for arm in trace.traces:
         assert arm.arm_meta is not None and arm.arm_meta[roboarm_keys.ARM_GAP] is None
-    assert [arm.guard for arm in free.traces] == [None, None]
 
 
 @pytest.mark.parametrize('at_s', [(0.0, 0.0), (0.5, 0.0)], ids=['at-once', 'right-first'])
