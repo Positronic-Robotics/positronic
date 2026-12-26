@@ -11,7 +11,7 @@ import pytest
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ToolCallPart, UserPromptPart
 from pydantic_ai.usage import RequestUsage
 
-from positronic import keys
+from positronic import keys, telemetry
 from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import CartesianPosition, to_wire
@@ -19,6 +19,7 @@ from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, parse_ee_fr
 from positronic.offboard import server as offboard_server
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import PolicyEnd
+from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.processors import ChunkedSchedule, EndOnField, TrajectoryPlayer
 from positronic.utils import flatten_dict
 from positronic.vendors.llm import server
@@ -28,7 +29,6 @@ from positronic.vendors.llm.policy import Images, LLMPolicy, Tool
 from positronic.vendors.llm.server import LLMModel, deployment, serve
 from positronic.vendors.llm.tests.test_policy import (
     bimanual_observation,
-    complete,
     execution,
     finish,
     move,
@@ -224,6 +224,26 @@ def test_each_answer_states_the_usage_of_the_session_so_far_and_the_record_keeps
     assert session_record(tmp_path, 'a')[policy_keys.USAGE] == asdict(total)
 
 
+def test_interleaved_sessions_keep_their_own_records_and_restore_the_callers_recorder(model, make_model, tmp_path):
+    _, replies = model
+    first = RequestUsage(input_tokens=20)
+    second = RequestUsage(input_tokens=50)
+    replies.extend([replace(move(), usage=first), replace(finish(), usage=second), finish()])
+    llm_model = make_model()
+    outer = EpisodeLog()
+    with telemetry.records_to(outer), telemetry.scope('caller'):
+        llm_model(observation(), session_id='a')
+        llm_model(observation(), session_id='b')
+        assert llm_model.usage('a') == asdict(first)
+        assert llm_model.usage('b') == asdict(second)
+        llm_model(observation(), session_id='a')
+        telemetry.set_static('outside', 1)
+    assert outer.statics == {'caller.outside': 1}
+    for session, calls in [('a', [1, 2]), ('b', [1])]:
+        record = session_record(tmp_path, session)
+        assert [e['call'] for e in record[policy_keys.TRANSCRIPT] if e['event'] == 'request'] == calls
+
+
 def test_a_session_with_no_call_yet_states_no_usage(make_model):
     llm_model = make_model()
     assert llm_model.usage('a') is None
@@ -410,10 +430,10 @@ def comparable(messages) -> list:
 def test_a_served_session_sends_the_model_what_a_local_run_sends(model, make_model, monkeypatch):
     requests, replies = model
     replies.extend([move(0.01), finish()])
-    with execution(LLMPolicy(Endpoint('test'), Motion())) as (run, runtime, clock):
-        complete(run, runtime, clock, observation())
-        clock.advance_to_ns(1_000_000_000)
-        assert complete(run, runtime, clock, observation(x=0.01)) is PolicyEnd.COMPLETE
+    with execution(LLMPolicy(Endpoint('test'), Motion())) as episode:
+        episode.complete(observation())
+        episode.clock.advance_to_ns(1_000_000_000)
+        assert episode.complete(observation(x=0.01)) is PolicyEnd.COMPLETE
     local = [comparable(messages) for messages in requests]
     requests.clear()
     replies.extend([move(0.01), finish()])
