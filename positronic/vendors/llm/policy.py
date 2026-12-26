@@ -10,7 +10,7 @@ import io
 import itertools
 import json
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from typing import Annotated, Any, Literal, get_args
@@ -195,16 +195,12 @@ class _Observation:
 
 
 class Conversation:
-    """One episode's conversation with the model: prompts, tool replies, call budget, transcript and token usage.
+    """One episode's prompts, tool replies, call budget, transcript and token usage."""
 
-    ``set_metadata`` receives the episode values.
-    """
-
-    def __init__(self, policy: 'LLMPolicy', set_metadata: Callable[[str, Any], None]):
+    def __init__(self, policy: 'LLMPolicy'):
         self._policy = policy
-        self._set_metadata = set_metadata
         self._transcript: list[dict[str, Any]] = []
-        self._set_metadata(policy_keys.TRANSCRIPT, self._transcript)
+        telemetry.set_static(policy_keys.TRANSCRIPT, self._transcript)
         self._messages: list[ModelMessage] = []
         self._frames: list[list[int]] = []  # per observation, the indices of its frame messages
         self._anchor: int | None = None  # the newest frame message that holds stubs
@@ -218,8 +214,9 @@ class Conversation:
         self._targets: dict[str | None, Waypoint] = {}
 
     def _record(self, event: dict[str, Any]) -> None:
-        self._transcript.append(event)
-        self._set_metadata(policy_keys.TRANSCRIPT, self._transcript)
+        # A recorder may retain each published list. Share its events, but never extend the list in place.
+        self._transcript = [*self._transcript, event]
+        telemetry.set_static(policy_keys.TRANSCRIPT, self._transcript)
 
     def _initial(self) -> ModelRequest:
         arms = self._policy.arms
@@ -356,7 +353,7 @@ class Conversation:
             'text': [part.content for part in response.parts if isinstance(part, TextPart)],
         })
         self._usage.incr(response.usage)
-        self._set_metadata(policy_keys.USAGE, asdict(self._usage))
+        telemetry.set_static(policy_keys.USAGE, asdict(self._usage))
         self._messages.append(response)
         calls = [part for part in response.parts if isinstance(part, ToolCallPart)]
         try:
@@ -395,7 +392,7 @@ class Conversation:
         ``obs`` starts a new decision; a decision in progress keeps the observation it started with.
         """
         if self.budget_spent:
-            self._set_metadata(policy_keys.STOP_REASON, 'call_budget')
+            telemetry.set_static(policy_keys.STOP_REASON, 'call_budget')
             self._record({'event': 'budget_exhausted', 'calls': self._calls})
             self._record({
                 'event': 'accepted',
@@ -487,8 +484,8 @@ class Conversation:
                 'time_ns': time_ns,
                 policy_keys.STOP_REASON: call.tool_name,
             })
-            self._set_metadata(policy_keys.STOP_REASON, call.tool_name)
-            self._set_metadata(policy_keys.HINDSIGHT, data.hindsight)
+            telemetry.set_static(policy_keys.STOP_REASON, call.tool_name)
+            telemetry.set_static(policy_keys.HINDSIGHT, data.hindsight)
             return PolicyEnd.COMPLETE
         hands = {arm: _Hand.read(obs, arm) for arm in self._policy.arms}
         held = {arm: self._targets.get(arm, Waypoint.at(hand.pose, hand.grip)) for arm, hand in hands.items()}
@@ -631,8 +628,8 @@ class LLMPolicy(Policy):
     def run(self, runtime: Runtime) -> PolicyRun:
         with self.endpoint.open() as client:
             if client.api_key_fingerprint is not None:
-                runtime.set_metadata(policy_keys.API_KEY_FINGERPRINT, client.api_key_fingerprint)
-            conversation = Conversation(self, runtime.set_metadata)
+                telemetry.set_static(policy_keys.API_KEY_FINGERPRINT, client.api_key_fingerprint)
+            conversation = Conversation(self)
             unpack = UnpackSamples()
             obs = yield
             while True:

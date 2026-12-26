@@ -91,8 +91,9 @@ mutate it after publishing; publish a new value instead. Without a dataset write
 that keeps only static values and ignores series.
 
 `with telemetry.scope('base'):` prefixes series and static names and labels spans with a `scope` attribute. Nested scopes
-join with dots. Span names stay unchanged. Set `scope` on a generator's decorator rather than holding a context
-manager open across a yield:
+join with dots. `with telemetry.scope(None):` starts at the root, for example when a model server records a
+session under its own field names. Exiting restores the enclosing scope. Span names stay unchanged. Set `scope`
+on a generator's decorator rather than holding a context manager open across a yield:
 
 ```python
 @telemetry.instrument(profile=telemetry.Level.STEP, scope='model')

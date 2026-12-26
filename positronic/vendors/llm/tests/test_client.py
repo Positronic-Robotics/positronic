@@ -28,7 +28,7 @@ from positronic.policy import PolicyEnd
 from positronic.policy import keys as policy_keys
 from positronic.vendors.llm.client import ANTHROPIC_API_KEYS_ENV, Endpoint
 from positronic.vendors.llm.policy import llm
-from positronic.vendors.llm.tests.test_policy import complete, execution, finish, observation
+from positronic.vendors.llm.tests.test_policy import execution, finish, observation
 
 
 @pytest.mark.timeout(30)
@@ -111,11 +111,11 @@ def test_openai_compatible_endpoint_round_trip(monkeypatch):
     assert not clients
     policy = pickle.loads(ForkingPickler.dumps(policy))
     assert policy.meta() == metadata
-    with execution(policy) as (active, rt, clock):
-        assert not complete(active, rt, clock, observation()).commands
+    with execution(policy) as episode:
+        assert not episode.complete(observation()).commands
         assert len(clients) == 1 and not clients[0].is_closed
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
-        meta = policy.meta() | rt.metadata_snapshot()
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
+        meta = policy.meta() | episode.statics
         assert pickle.loads(ForkingPickler.dumps(policy)).meta() == metadata
     assert len(requests) == 2
     assert requests[0].url.host == 'endpoint-secret.invalid'
@@ -131,9 +131,9 @@ def test_openai_compatible_endpoint_round_trip(monkeypatch):
     assert 'endpoint-secret' not in recorded
     assert 'path-secret' not in recorded
     assert clients and all(client.is_closed for client in clients)
-    with execution(policy) as (active, rt, clock):
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
-        assert rt.metadata_snapshot()[policy_keys.STOP_REASON] == 'done'
+    with execution(policy) as episode:
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
+        assert episode.statics[policy_keys.STOP_REASON] == 'done'
         assert len(clients) == 2
     assert all(client.is_closed for client in clients)
     assert pickle.loads(ForkingPickler.dumps(policy)).meta() == metadata
@@ -287,8 +287,8 @@ def test_request_after_a_rejected_tool_call_keeps_the_cache_point_of_the_request
     finished = {'reason': 'finished', 'hindsight': 'check the image'}
     requests = serve(monkeypatch, [reply('move_path', {'waypoints': 'invalid'}), reply('done', finished)])
     monkeypatch.setenv(key, 'test-secret-do-not-record')
-    with execution(llm(model=f'{provider}:test-model', cache_breakpoints=True)) as (active, rt, clock):
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
+    with execution(llm(model=f'{provider}:test-model', cache_breakpoints=True)) as episode:
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
     first, retry = (json.loads(request.content) for request in requests)
     assert 'Rejected' in json.dumps(retry)
     assert marks(first)
@@ -306,10 +306,10 @@ def test_anthropic_request_sends_each_cache_point_with_the_configured_ttl_and_re
     monkeypatch.delenv(ANTHROPIC_API_KEYS_ENV, raising=False)
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'test-secret-do-not-record')
     policy = llm(model='anthropic:test-model', image_horizon=1, cache_ttl=cache_ttl)
-    with execution(policy) as (active, rt, clock):
+    with execution(policy) as episode:
         for second in range(1, 4):
-            clock.advance_to_ns(second * 1_000_000_000)
-            end = complete(active, rt, clock, observation())
+            episode.clock.advance_to_ns(second * 1_000_000_000)
+            end = episode.complete(observation())
         assert end is PolicyEnd.COMPLETE
     bodies = [json.loads(request.content) for request in requests]
     controls = [
@@ -333,9 +333,9 @@ def test_each_anthropic_episode_sends_a_key_from_the_pool_and_records_only_its_f
     policy = llm(model='anthropic:test-model')
     recorded = []
     for _ in pool:
-        with execution(policy) as (active, rt, clock):
-            assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
-            recorded.append(policy.meta() | rt.metadata_snapshot())
+        with execution(policy) as episode:
+            assert episode.complete(observation()) is PolicyEnd.COMPLETE
+            recorded.append(policy.meta() | episode.statics)
     sent = [request.headers['x-api-key'] for request in requests]
     assert sent == [pool[1], pool[0]]
     for key, meta in zip(sent, recorded, strict=True):
@@ -368,9 +368,9 @@ def test_anthropic_endpoint_without_a_pool_key_sends_its_own_key_and_records_no_
         model = AnthropicModel('test-model', provider=AnthropicProvider(api_key=own))
     else:
         monkeypatch.delenv(ANTHROPIC_API_KEYS_ENV, raising=False)
-    with execution(llm(model=model)) as (active, rt, clock):
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
-        assert policy_keys.API_KEY_FINGERPRINT not in rt.metadata_snapshot()
+    with execution(llm(model=model)) as episode:
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
+        assert policy_keys.API_KEY_FINGERPRINT not in episode.statics
     assert requests[0].headers['x-api-key'] == own
 
 
@@ -383,10 +383,10 @@ def test_run_records_compact_reply_and_usage(monkeypatch):
 
     monkeypatch.setattr(FunctionModel, 'base_url', property(lambda _: 'https://endpoint-secret.invalid/path-secret/v1'))
     policy = llm(model=FunctionModel(respond))
-    with execution(policy) as (active, rt, clock):
-        clock.advance_to_ns(1000)
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
-        meta = policy.meta() | rt.metadata_snapshot()
+    with execution(policy) as episode:
+        episode.clock.advance_to_ns(1000)
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
+        meta = policy.meta() | episode.statics
     recorded = json.dumps(meta)
     assert 'base_url' not in meta
     assert 'endpoint-secret' not in recorded
@@ -463,7 +463,7 @@ def test_config_accepts_a_configured_model_and_records_generation_settings():
 
     model = FunctionModel(respond, model_name='configured', settings={'temperature': 0.25})
     policy = llm(model=model, timeout=2, settings={'temperature': 0.5})
-    with execution(policy) as (active, rt, clock):
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
+    with execution(policy) as episode:
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
         assert policy.meta()[policy_keys.MODEL] == 'function:configured'
         assert policy.meta()['settings.temperature'] == 0.5
