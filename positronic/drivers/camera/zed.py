@@ -16,10 +16,12 @@ from positronic.drivers.camera import (
     CAPTURE_TIME,
     EYE_SIZE,
     HANDOFF_TIME,
+    RIGHT_CAMERA_MATRIX,
     CameraFrame,
     OpenMetaSource,
     StereoSource,
     ZedDriver,
+    scaled_camera_matrix,
 )
 from positronic.drivers.camera.device_open_lock import device_open_lock
 from positronic.drivers.camera.usb import UsbAddress, usb_address
@@ -180,8 +182,8 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         self._stereo_adapter: NumpySMAdapter | None = None
         self.stereo_on = pimm.DefaultingReceiver[bool](self, default=False)
 
-        # The `CAMERA_MATRIX` and the `BASELINE` that the SDK gives at each open of a stereo camera that sends the left
-        # or the right view
+        # The `CAMERA_MATRIX`, the `EYE_SIZE`, the `BASELINE` and the `RIGHT_CAMERA_MATRIX` that the SDK gives at each
+        # open of a stereo camera that sends the left or the right view
         self.open_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         # The `CAMERA_MATRIX` and the `EYE_SIZE` of the left eye of `stereo` that the SDK gives at each open of a stereo
         # camera
@@ -347,14 +349,15 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
             information = camera.get_camera_information()
             self._model = information.camera_model
             calibration = information.camera_configuration.calibration_parameters
-            if self._view_name != 'side_by_side':
-                lens = calibration.left_cam if self._view_name == 'left' else calibration.right_cam
-                self.open_meta.emit({
-                    CAMERA_MATRIX: self._camera_matrix(lens),
-                    BASELINE: calibration.get_camera_baseline(),
-                })
-            left = calibration.left_cam
+            left, right = calibration.left_cam, calibration.right_cam
             eye_size = [left.image_size.width, left.image_size.height]
+            if self._view_name != 'side_by_side':
+                self.open_meta.emit({
+                    CAMERA_MATRIX: self._camera_matrix(left if self._view_name == 'left' else right),
+                    EYE_SIZE: eye_size,
+                    BASELINE: calibration.get_camera_baseline(),
+                    RIGHT_CAMERA_MATRIX: self._right_camera_matrix(right),
+                })
             self.stereo_meta.emit({CAMERA_MATRIX: self._camera_matrix(left), EYE_SIZE: eye_size})
         self._error = None
         self._near_black_since = None
@@ -363,6 +366,13 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
     def _camera_matrix(lens: 'sl.CameraParameters') -> list[list[float]]:
         """The camera matrix of the rectified image of ``lens``, as the SDK calibrated it at this open."""
         return [[lens.fx, 0.0, lens.cx], [0.0, lens.fy, lens.cy], [0.0, 0.0, 1.0]]
+
+    def _right_camera_matrix(self, lens: 'sl.CameraParameters') -> list[list[float]] | None:
+        """The camera matrix of the right view of each frame, from the right ``lens``. None for no right view."""
+        if self._right_size is None:
+            return None
+        size = (lens.image_size.width, lens.image_size.height)
+        return scaled_camera_matrix(self._camera_matrix(lens), size, self._right_size).tolist()
 
     def _grab_until_not_torn(self, clock: pimm.Clock) -> GrabOutcome:
         outcome = self._grab_frame(clock)

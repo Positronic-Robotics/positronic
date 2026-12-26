@@ -19,7 +19,7 @@ from positronic.cfg.hardware import camera, gripper, roboarm
 from positronic.dataset.episode import _is_valid_static_value
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import CAMERAS, zed_uvc
+from positronic.drivers.camera import CAMERA_MATRIX, CAMERAS, EYE_SIZE, RIGHT_CAMERA_MATRIX, zed_uvc
 from positronic.drivers.camera.linux_video import LinuxVideo
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import (
@@ -132,16 +132,20 @@ ZED_FIXTURES = Path(zed_uvc.__file__).parent / 'tests' / 'fixtures'
 ZED_MINI_SERIAL, ZED_2I_SERIAL = 10000001, 20000001
 
 
-def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_model_serial_calibration_and_camera_matrix_of_each_camera(
-    monkeypatch, tmp_path
+def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_model_calibration_and_camera_matrices_of_each_camera(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
     monkeypatch.setenv(camera.FRANKA_ZED_DRIVER_ENV, 'uvc')
     monkeypatch.setenv(camera.FRANKA_WRIST_ZED_SERIAL_ENV, str(ZED_MINI_SERIAL))
     monkeypatch.setenv(camera.FRANKA_LEFT_ZED_SERIAL_ENV, str(ZED_2I_SERIAL))
     monkeypatch.setenv(camera.FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV, 'hd720,700.5,701.25,640.125,360.0625')
     monkeypatch.delenv(camera.FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV, raising=False)
+    monkeypatch.setenv(camera.FRANKA_ZED_RIGHT_VIEW_ENV, '1')
     monkeypatch.setattr(zed_uvc, 'calibration_file', lambda serial, directory: ZED_FIXTURES / f'SN{serial}.conf')
-    built = embodiment.droid.override(robot_arm=roboarm.franka_fake, gripper=gripper.robotiq_fake).instantiate()
+    monkeypatch.delenv(camera.FRANKA_ZED_DEPTH_MODE_ENV, raising=False)
+    cameras = {**camera.droid, keys.EXTERIOR_IMAGE: camera.droid_3cam[keys.EXTERIOR_IMAGE]}
+    droid = embodiment.droid.override(robot_arm=roboarm.franka_fake, gripper=gripper.robotiq_fake, cameras=cameras)
+    built = droid.instantiate()
     assert built.camera_meta_sources == {}
 
     with LocalDatasetWriter(tmp_path) as dataset, dataset.new_episode() as episode:
@@ -167,6 +171,10 @@ def test_an_episode_of_a_droid_with_the_uvc_driver_keeps_the_model_serial_calibr
     }
     assert wrist['camera_matrix'] == [[700.5, 0.0, 640.125], [0.0, 701.25, 360.0625], [0.0, 0.0, 1.0]]
     assert exterior['rectification']['camera'] == 'rectified'
+    assert (exterior[EYE_SIZE], exterior['right_size']) == ([1280, 720], [640, 360])
+    half = np.diag([0.5, 0.5, 1.0])
+    np.testing.assert_allclose(exterior[RIGHT_CAMERA_MATRIX], half @ np.array(exterior[CAMERA_MATRIX]))
+    assert (wrist['right_size'], wrist[RIGHT_CAMERA_MATRIX]) == (None, None)
 
 
 def test_loading_the_configs_imports_no_yam_code():

@@ -3,6 +3,7 @@ from enum import StrEnum
 from typing import Any
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 import pimm
 from pimm.shared_memory import NumpySMAdapter
@@ -20,10 +21,23 @@ FRAME_NUMBER = 'camera.frame_number'
 CAMERAS = 'cameras'
 # The 3x3 camera matrix of the image that a camera sends, in the meta of the camera.
 CAMERA_MATRIX = 'camera_matrix'
-# The (width, height) in pixels of one rectified eye of a stereo pair, in the `stereo_meta` of a `StereoSource`.
+# The (width, height) in pixels of the image that `CAMERA_MATRIX` is for: one rectified eye of a stereo camera. It is in
+# the meta of the camera and in the `stereo_meta` of a `StereoSource`.
 EYE_SIZE = 'eye_size'
 # The distance between the two lenses of a stereo camera in metres, in the meta of the camera.
 BASELINE = 'baseline'
+# The 3x3 camera matrix of the `keys.RIGHT_VIEW` of a stereo camera at its `right_size`, in the meta of the camera. None
+# where the camera sends no right view.
+RIGHT_CAMERA_MATRIX = 'right_camera_matrix'
+
+
+def scaled_camera_matrix(camera_matrix: ArrayLike, size: tuple[int, int], scaled_size: tuple[int, int]) -> np.ndarray:
+    """The camera matrix of an image of ``size``, a width and a height, scaled to ``scaled_size``.
+
+    Pixel (u, v) of the scaled image is pixel (u / s, v / t) of the image, where s and t are the scales of the width
+    and of the height. The image of `cv2.resize` has another grid.
+    """
+    return np.diag([scaled_size[0] / size[0], scaled_size[1] / size[1], 1.0]) @ np.asarray(camera_matrix)
 
 
 def cameras_entry(cameras: Mapping[str, Any]) -> dict[str, Any]:
