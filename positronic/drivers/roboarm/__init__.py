@@ -55,8 +55,8 @@ class BoxSide(StrEnum):
 
 @dataclass(frozen=True)
 class GuardReport:
-    """What the guard of an arm reports while the arm holds a workspace box or keeps clear of another arm. Counts and
-    depths run from the time that the box was set. With no box, each count and depth of the box is 0."""
+    """What the guard of an arm reports while the arm holds a workspace box. Counts and depths run from the time
+    that the box was set."""
 
     # Per side, the commands that the box kept the arm short of at that side. A command counts once at a side, whether
     # the IK, the clip of the target or a brake held it there.
@@ -67,9 +67,6 @@ class GuardReport:
     deepest: dict[BoxSide, float]
     # The joint target of the last move after the guard; None before the first move.
     committed_target: np.ndarray | None
-    # The commands that the other arm of a shared work space held this arm short of, since the driver opened the arm. An
-    # arm that hears nothing from the other arm counts here too. None for an arm that keeps clear of no other arm.
-    other_arm_bindings: int | None = None
 
 
 @dataclass(frozen=True)

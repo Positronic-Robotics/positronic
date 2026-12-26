@@ -37,6 +37,7 @@ from positronic.drivers.roboarm import MotorTemperatures, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm import yam as yam_package
 from positronic.drivers.roboarm.arm_state import SixJointState
+from positronic.drivers.roboarm.arm_to_arm import SharedSpace
 from positronic.drivers.roboarm.guard import Attachment
 from positronic.drivers.roboarm.ik import ee_frames, run_to_end
 from positronic.drivers.roboarm.mjcf_kinematics import FOLLOW_STEPS, IK_POS_TOL
@@ -5629,6 +5630,33 @@ def test_an_episode_records_the_setpoint_of_each_arm_at_the_rate_of_its_state(ch
         np.testing.assert_allclose(joints[-1][0], RAISED)  # an idle episode holds the start pose
         assert grip[-1][0] == OPEN
         assert not from_servo[-1][0]  # an idle episode streams no world pose
+
+
+@NEEDS_SHARED_KINEMATICS
+def test_an_episode_records_the_count_of_the_other_arm_at_the_rate_of_the_state_of_each_arm(
+    chains: dict[str, yam._FakeYam], tmp_path: Path
+):
+    mounts = {keys.LEFT_ARM: mount_pose([0.30, 0.305, 0.2935]), keys.RIGHT_ARM: mount_pose([0.30, -0.305, 0.2935])}
+    # A tick of the virtual clock is 0.1 s, longer than the default ``silent_s``
+    arms = [
+        yam.Robot(side, base_pose=mount, shared_space=SharedSpace(goes_back=side == keys.RIGHT_ARM, silent_s=1.0))
+        for side, mount in mounts.items()
+    ]
+
+    rig = embodiment_cfg.bimanual('yam_bimanual', dict(zip(mounts, arms, strict=True)), cameras={})
+    _record_an_episode(rig, tmp_path)
+    episode = LocalDataset(tmp_path)[0]
+    for side in mounts:
+        counts = episode[f'robot_state.{side}.guard.other_arm_bindings']
+        assert len(counts) == len(episode[keys.arm_signal(keys.JOINTS, side)]) > 1
+        assert counts[-1][0] == 0  # nothing holds an arm of an idle episode
+
+
+def test_an_episode_of_two_arms_with_no_shared_space_records_no_count_of_the_other_arm(
+    chains: dict[str, yam._FakeYam], tmp_path: Path
+):
+    _record_an_episode(embodiment_cfg.yam_bimanual.override(cameras={}).instantiate(), tmp_path)
+    assert not [name for name in LocalDataset(tmp_path)[0].signals if 'other_arm' in name]
 
 
 def _all_at(chains: dict[str, yam._FakeYam], joints: np.ndarray) -> bool:

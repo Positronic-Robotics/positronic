@@ -94,6 +94,7 @@ def test_worker_span_keeps_parent_after_processor_yields(executors, tmp_path):
             return 42
 
     class Submit(Policy):
+        @telemetry.instrument(profile=telemetry.Level.STEP)
         def run(self, runtime):
             yield
             answer = runtime.submit(work)
@@ -103,7 +104,8 @@ def test_worker_span_keeps_parent_after_processor_yields(executors, tmp_path):
             return PolicyEnd.COMPLETE
 
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'async-stack'):
-        run = runtime.start(Submit())
+        run = Submit().run(runtime)
+        next(run)
         try:
             assert run.send({}) == Step({}, 1)
             release.set()
@@ -811,18 +813,19 @@ def test_closing_an_execution_leaves_other_executions_usable(executors):
         assert answer.result() == 42
 
 
-def test_a_submitted_function_records_through_an_execution_runtime_into_the_episode_log():
+def test_a_submitted_function_inherits_the_recording_scope():
     stamps = iter(range(1, 100))
     log = EpisodeLog(lambda: Time(world=next(stamps)))
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE, log=log)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         execution = ExecutionRuntime(runtime)
         try:
-            execution.record('plan', 1)
-            answer = execution.submit(lambda: execution.record('call', {'id': 2}))
+            with telemetry.records_to(log.put), telemetry.scope('base'):
+                telemetry.record('plan', 1)
+                answer = execution.submit(telemetry.record, 'call', {'id': 2})
             assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
             answer.result()
         finally:
             execution.close()
     written = []
     log.drain(lambda series, value, time: written.append((series, value, time['world'])))
-    assert written == [('plan', 1, 1), ('call.id', 2, 2)]
+    assert written == [('base.plan', 1, 1), ('base.call.id', 2, 2)]

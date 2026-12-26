@@ -9,6 +9,7 @@ from typing import Any
 
 from attr import evolve
 
+from positronic import telemetry
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
@@ -75,7 +76,7 @@ PickRule = Callable[[Mapping[str, Step]], str | Mix]
 
 
 class _SourceRuntime(ExecutionRuntime):
-    """Keep one source's metadata and log series under its name and expose its declared pose frames and needs."""
+    """Keep one source's metadata under its name and expose its declared pose frames and needs."""
 
     def __init__(self, runtime: Runtime, name: str, meta: dict[str, Any]):
         super().__init__(runtime)
@@ -91,12 +92,10 @@ class _SourceRuntime(ExecutionRuntime):
             self.needs = joined_needs(self.needs, Needs.model_validate(value))
         super().set_metadata(f'{self._name}.{name}', value)
 
-    def record(self, name: str, value: Any) -> None:
-        super().record(f'{self._name}.{name}', value)
-
     def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step | PolicyEnd:
         try:
-            step = run.send(OverlayMapping(obs, remove=withheld) if withheld else obs)
+            with telemetry.scope(self._name):
+                step = run.send(OverlayMapping(obs, remove=withheld) if withheld else obs)
         except StopIteration as end:
             return policy_end(end)
         if step is None:
@@ -173,7 +172,10 @@ class Selector(Policy):
             frames: dict[str, EEFrame] = {}
             for name, source in self._sources.items():
                 child = workers.enter_context(closing(_SourceRuntime(runtime, name, source.policy.meta())))
-                run = runs.enter_context(closing(child.start(source.policy)))
+                with telemetry.scope(name):
+                    run = source.policy.run(child)
+                    next(run)
+                runs.callback(telemetry.scope(name)(run.close))
                 children[name] = (child, run)
                 frames = merge_compatible(frames, child.frames, EE_FRAMES)
             if frames:
@@ -315,6 +317,7 @@ class Selector(Policy):
                 values |= control.shadow_values(name, step.commands)
         return values
 
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime) -> PolicyRun:
         with self._runs(runtime) as started:
             owner: str | None = None

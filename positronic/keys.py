@@ -15,12 +15,11 @@ JOINT_VEL_SUFFIX = '.dq'
 EE_POSE_SUFFIX = '.ee_pose'
 EE_WRENCH_SUFFIX = '.ee_wrench'
 # The report of an arm's guard: the bindings and the deepest pass per side, in the order of ``BoxSide``, the
-# bindings of the self-collision check, the committed joint target, and the bindings at the other arm of a pair.
+# bindings of the self-collision check, and the committed joint target.
 GUARD_BINDINGS_SUFFIX = '.guard.bindings'
 GUARD_SELF_BINDINGS_SUFFIX = '.guard.self_bindings'
 GUARD_DEEPEST_SUFFIX = '.guard.deepest'
 GUARD_COMMITTED_TARGET_SUFFIX = '.guard.committed_target'
-GUARD_OTHER_ARM_BINDINGS_SUFFIX = '.guard.other_arm_bindings'
 # The report of an arm's joint range brake, per joint: the control ticks that it slowed the reference, the targets
 # that it clamped, and the distance to the nearer limit of the range.
 JOINT_BRAKE_TICKS_SUFFIX = '.joint_brake.braked_ticks'
@@ -139,6 +138,8 @@ JOINT_VEL = f'{ROBOT_STATE}{JOINT_VEL_SUFFIX}'
 EE_POSE = f'{ROBOT_STATE}{EE_POSE_SUFFIX}'
 EE_WRENCH = f'{ROBOT_STATE}{EE_WRENCH_SUFFIX}'
 ROBOT_STATUS = f'{ROBOT_STATE}{STATUS_SUFFIX}'
+# How many commands the other arm of a shared work space held an arm short of. The arm sends it beside its state.
+GUARD_OTHER_ARM_BINDINGS = f'{ROBOT_STATE}.guard.other_arm_bindings'
 GRIP = 'grip'
 # The embodiment an observation came from, so a multi-embodiment policy can tell which robot it is driving.
 DESCRIPTOR = 'descriptor'

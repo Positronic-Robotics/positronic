@@ -19,7 +19,8 @@ Storage is one set of files per process under ``<out_dir>/telemetry/``: ``<proce
 (OTLP/JSON-lines spans, whose resource block carries the process identity) and ``<process>.stats.jsonl`` (one
 machine-load sample per line). The env server writes its own set; nothing rides over the wire.
 
-Instrumented code sees one seam: ``from positronic import telemetry`` then ``with telemetry.span('reset'):``.
+For event series use ``record`` with a ``records_to`` sink. A ``scope`` names both series and spans.
+For wall-clock profiling use ``with telemetry.span('reset'):`` or ``@telemetry.instrument(profile=...)``.
 Spans need no caller-side check: without an exporter or a ``timings_to`` sink they emit nothing.
 
 Each span has a ``Level``, and a bound process records the spans at or below its active level. A span above it
@@ -33,6 +34,7 @@ recording run warns.
 
 import enum
 import functools
+import inspect
 import io
 import json
 import logging
@@ -46,10 +48,10 @@ from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, NamedTuple
+from typing import IO, TYPE_CHECKING, Any, NamedTuple, ParamSpec, TypeVar, cast
 
 import pyarrow as pa
-from opentelemetry import trace
+from opentelemetry import trace as otel
 from opentelemetry.context import Context
 from opentelemetry.trace import Span
 
@@ -155,9 +157,9 @@ _anchors: ContextVar[tuple[Span, ...]] = ContextVar('positronic_telemetry_anchor
 _active_spans: ContextVar[tuple[tuple[str, Span], ...]] = ContextVar('positronic_active_spans', default=())
 
 
-# The unbound fallback is a PRIVATE no-op, never ``trace.get_tracer``: a host application embedding this code
+# The unbound fallback is a PRIVATE no-op, never ``otel.get_tracer``: a host application embedding this code
 # may have configured OTel's global provider, and an untimed run must not export spans through it.
-_NOOP_TRACER = trace.NoOpTracer()
+_NOOP_TRACER = otel.NoOpTracer()
 
 # The load of a Tegra integrated GPU (a Jetson), in tenths of a percent, at its path on an Orin. Other Jetson models
 # put the file elsewhere, so `StatsSampler` takes the path as an argument.
@@ -168,7 +170,7 @@ TEGRA_GPU_LOAD_PATH = Path('/sys/devices/platform/gpu.0/load')
 _NVML_VALUE_NOT_AVAILABLE = 2**64 - 1
 
 
-def _tracer() -> trace.Tracer:
+def _tracer() -> otel.Tracer:
     """The bound provider's tracer while a run is timed, else a private no-op tracer."""
     return _provider.get_tracer(_SCOPE) if _provider is not None else _NOOP_TRACER
 
@@ -313,6 +315,43 @@ def force_flush() -> None:
         _provider.force_flush()
 
 
+ATTR_SCOPE = 'scope'
+_scope: ContextVar[str] = ContextVar('positronic_telemetry_scope', default='')
+_record_sink: ContextVar[Callable[[str, Any], None] | None] = ContextVar('positronic_record_sink', default=None)
+
+
+def _scoped_name(name: str) -> str:
+    parent = _scope.get()
+    return f'{parent}.{name}' if parent else name
+
+
+@contextmanager
+def scope(name: str) -> Iterator[None]:
+    """Prefix series names and label spans with the dotted path of the current computation."""
+    token = _scope.set(_scoped_name(name))
+    try:
+        yield
+    finally:
+        _scope.reset(token)
+
+
+@contextmanager
+def records_to(sink: Callable[[str, Any], None] | None) -> Iterator[None]:
+    """Send records to ``sink`` in this context and its copies. ``None`` disables recording."""
+    token = _record_sink.set(sink)
+    try:
+        yield
+    finally:
+        _record_sink.reset(token)
+
+
+def record(name: str, value: Any) -> None:
+    """Append a value to a scoped series. Independent of profiling and inert without a sink."""
+    sink = _record_sink.get()
+    if sink is not None:
+        sink(_scoped_name(name), value)
+
+
 def push_anchor(anchor: Span) -> None:
     """Make ``anchor`` the innermost anchor: spans opened outside it from now on parent to it."""
     _anchors.set((*_anchors.get(), anchor))
@@ -331,7 +370,7 @@ def _anchor_context() -> Any:
     foreign trace, and under parent-based sampling an unsampled one silences the whole sidecar.
     """
     anchors = _anchors.get()
-    return trace.set_span_in_context(anchors[-1]) if anchors else Context()
+    return otel.set_span_in_context(anchors[-1]) if anchors else Context()
 
 
 def _anchor_parent() -> Any:
@@ -341,18 +380,25 @@ def _anchor_parent() -> Any:
     if not anchors and not active:
         return _anchor_context()
     parent = anchors[-1] if anchors else active[-1][1]
-    current = trace.get_current_span().get_span_context()
+    current = otel.get_current_span().get_span_context()
     if current.is_valid and current.trace_id == parent.get_span_context().trace_id:
         return None
     return _anchor_context()
+
+
+def _span_attrs(attrs: dict[str, Any]) -> dict[str, Any]:
+    encoded = _encode_attrs(attrs)
+    if prefix := _scope.get():
+        encoded[ATTR_SCOPE] = prefix
+    return encoded
 
 
 def start_span(name: str, level: Level = Level.CALL, /, **attrs: Any) -> Span:
     """Start a span its caller holds and ends itself, without entering it as the OTel-current span. A no-op
     while unbound, or above the active level, returns an invalid span the caller ends harmlessly."""
     if level > _level:
-        return trace.INVALID_SPAN
-    return _tracer().start_span(name, context=_anchor_context(), attributes=_encode_attrs(attrs))
+        return otel.INVALID_SPAN
+    return _tracer().start_span(name, context=_anchor_context(), attributes=_span_attrs(attrs))
 
 
 def set_attrs(span: Span, **attrs: Any) -> None:
@@ -363,7 +409,7 @@ def set_attrs(span: Span, **attrs: Any) -> None:
 
 
 def set_span_attrs(name: str, /, **attrs: Any) -> None:
-    """Stamp the nearest enclosing ``span`` or ``traced`` scope named ``name``, if present."""
+    """Stamp the nearest enclosing ``span`` or ``instrument`` scope named ``name``, if present."""
     for scope, span in reversed(_active_spans.get()):
         if scope == name:
             set_attrs(span, **attrs)
@@ -390,7 +436,7 @@ def timings_to(sink: Callable[[str, int, int], None]) -> Iterator[None]:
 
 
 # What ``span`` returns for a span that records nothing. One shared object, so an inert span allocates nothing.
-_INERT_SPAN: AbstractContextManager[Span] = nullcontext(trace.INVALID_SPAN)
+_INERT_SPAN: AbstractContextManager[Span] = nullcontext(otel.INVALID_SPAN)
 
 
 def span(name: str, level: Level = Level.CALL, /, **attrs: Any) -> AbstractContextManager[Span]:
@@ -406,9 +452,7 @@ def _recorded_span(name: str, attrs: dict[str, Any]) -> Iterator[Span]:
     sink = _timing_sink.get()
     started = time.time_ns() if sink is not None else 0
     try:
-        with _tracer().start_as_current_span(
-            name, context=_anchor_parent(), attributes=_encode_attrs(attrs)
-        ) as current:
+        with _tracer().start_as_current_span(name, context=_anchor_parent(), attributes=_span_attrs(attrs)) as current:
             token = _active_spans.set((*_active_spans.get(), (name, current)))
             try:
                 yield current
@@ -425,20 +469,90 @@ def component_name(component: object) -> str:
     return re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', name).lower()
 
 
-def traced(name: str, level: Level = Level.CALL, /, **attrs: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
-    """Decorator form of ``span``, timing the whole function call."""
+P = ParamSpec('P')
+R = TypeVar('R')
 
-    def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
+
+def _scope_or_null(prefix: str | None) -> AbstractContextManager[None]:
+    return scope(prefix) if prefix is not None else nullcontext()
+
+
+def _instrumented_generator(
+    run: Generator[Any, Any, Any], prefix: str | None, name: str, profile: Level | None, attrs: dict[str, Any]
+) -> Generator[Any, Any, Any]:
+    """Scope every entry, timing only the resumptions after the initial yield."""
+    try:
+        with _scope_or_null(prefix):
+            try:
+                result = next(run)
+            except StopIteration as end:
+                return end.value
+        while True:
+            try:
+                value = yield result
+            except GeneratorExit:
+                raise
+            except BaseException as exc:
+                resume = functools.partial(run.throw, exc)
+            else:
+                resume = functools.partial(run.send, value)
+            timing = span(name, profile, **attrs) if profile is not None else nullcontext()
+            with _scope_or_null(prefix), timing:
+                try:
+                    result = resume()
+                except StopIteration as end:
+                    return end.value
+    finally:
+        with _scope_or_null(prefix):
+            run.close()
+
+
+def _trace_name(func: Callable[..., Any]) -> str | None:
+    """An instance method needs its receiver, which is not yet available at decoration time."""
+    if inspect.ismethod(func):
+        return component_name(func.__self__)
+    if inspect.isfunction(func) and next(iter(inspect.signature(func).parameters), None) == 'self':
+        return None
+    if inspect.isfunction(func) or inspect.isbuiltin(func):
+        return func.__name__
+    return component_name(func)
+
+
+def instrument(
+    *, profile: Level | None = None, scope: str | None = None, name: str | None = None, **attrs: Any
+) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Independently scope records and profile calls, or resumptions of a generator function.
+
+    ``scope`` is the local name under the caller's scope. ``profile`` enables spans at the given level;
+    their name defaults to the concrete component for instance methods and the function name otherwise.
+    A regular function returning a generator is a factory: only the function call is instrumented.
+    """
+
+    def decorator(func: Callable[P, R]) -> Callable[P, R]:
+        fixed_name = _trace_name(func) if name is None else name
+        generator = inspect.isgeneratorfunction(func)
+
         @functools.wraps(func)
-        def wrapper(*args: Any, **kwargs: Any) -> Any:
-            if not enabled(level):
+        def wrapper(*args: P.args, **kwargs: P.kwargs) -> R:
+            level = profile if profile is not None and enabled(profile) else None
+            if scope is None and level is None:
                 return func(*args, **kwargs)
-            with _recorded_span(name, attrs):
+            span_name = fixed_name if fixed_name is not None else component_name(args[0] if args else kwargs['self'])
+            if generator:
+                run = cast(Generator[Any, Any, Any], func(*args, **kwargs))
+                return cast(R, _instrumented_generator(run, scope, span_name, level, attrs))
+            timing = _recorded_span(span_name, attrs) if level is not None else nullcontext()
+            with _scope_or_null(scope), timing:
                 return func(*args, **kwargs)
 
         return wrapper
 
     return decorator
+
+
+def traced(name: str, level: Level = Level.CALL, /, **attrs: Any) -> Callable[[Callable[P, R]], Callable[P, R]]:
+    """Profile a callable with an explicit span name."""
+    return instrument(profile=level, name=name, **attrs)
 
 
 def record_span(name: str, start_ns: int, end_ns: int, level: Level = Level.CALL, /, **attrs: Any) -> None:
@@ -449,9 +563,7 @@ def record_span(name: str, start_ns: int, end_ns: int, level: Level = Level.CALL
     sink = _timing_sink.get()
     if sink is not None:
         sink(name, start_ns, end_ns)
-    recorded = _tracer().start_span(
-        name, context=_anchor_parent(), start_time=start_ns, attributes=_encode_attrs(attrs)
-    )
+    recorded = _tracer().start_span(name, context=_anchor_parent(), start_time=start_ns, attributes=_span_attrs(attrs))
     recorded.end(end_time=end_ns)
 
 

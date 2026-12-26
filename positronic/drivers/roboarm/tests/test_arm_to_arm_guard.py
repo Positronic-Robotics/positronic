@@ -331,6 +331,7 @@ class _Device(pimm.ControlSystem):
         self.shared_space = None if goes_back is None else SharedSpace(goes_back)
         self.pose = pimm.ControlSystemEmitter[ArmPose](self)
         self.other_pose = pimm.ControlSystemReceiver[ArmPose](self)
+        self.other_arm_bindings = pimm.ControlSystemEmitter[int](self)
 
     def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
         yield pimm.Sleep(0.01)

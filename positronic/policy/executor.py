@@ -18,7 +18,6 @@ from typing import Any, ParamSpec, TypeVar
 from positronic import telemetry, telemetry_keys
 from positronic.eval import InferenceCharge
 from positronic.policy.base import Answer, NotAnswered, QueueFull, Runtime
-from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.keys import OBS
 from positronic.utils import check_positive_int
 
@@ -202,9 +201,6 @@ class ExecutionRuntime(Runtime):
     def set_metadata(self, name: str, value: Any) -> None:
         self._runtime.set_metadata(name, value)
 
-    def record(self, name: str, value: Any) -> None:
-        self._runtime.record(name, value)
-
     def has_ready_answers(self) -> bool:
         return self._runtime.has_ready_answers()
 
@@ -264,8 +260,7 @@ class Executor(Runtime):
 
     ``max_in_flight`` bounds local calls until their results are read or cancelled calls finish.
     Each ``ExecutionRuntime`` owns an independent limit and workers; every answer participates in
-    this runtime's timing, completion delivery and shutdown. ``log`` queues what the runs record; with no log, a
-    record keeps nothing.
+    this runtime's timing, completion delivery and shutdown.
     """
 
     def __init__(
@@ -276,7 +271,6 @@ class Executor(Runtime):
         charge: InferenceCharge,
         max_real_time_factor: float | None = None,
         max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
-        log: EpisodeLog | None = None,
     ) -> None:
         self._clock = clock
         self._simulated = simulated
@@ -288,14 +282,9 @@ class Executor(Runtime):
         self._execution = ExecutionRuntime(self, max_in_flight=max_in_flight)
         self._answers: set[_UnchargedAnswer[Any]] = set()
         self._metadata: dict[str, Any] = {}
-        self._log = log
 
     def set_metadata(self, name: str, value: Any) -> None:
         self._metadata[name] = deepcopy(value)
-
-    def record(self, name: str, value: Any) -> None:
-        if self._log is not None:
-            self._log.put(name, value)
 
     def metadata_snapshot(self) -> dict[str, Any]:
         """Return an independent copy of the episode metadata."""
