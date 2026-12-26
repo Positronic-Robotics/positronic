@@ -77,6 +77,9 @@ ATTACHMENTS = 'attachments'
 SLIDE_ALONG_SIDES = 'slide_along_sides'
 # The most speed at which a part of an arm that slides nears a side, in 1/s of its distance to the side.
 SLIDE_APPROACH_PER_S = 'slide_approach_per_s'
+# Whether two parts of an arm at the limit of their clearance take only the part of a move toward each other, so that
+# the arm goes on along its own link, else they stop the whole move.
+SLIDE_ALONG_OWN_LINKS = 'slide_along_own_links'
 # The lowest and the highest angle in radians that an arm lets a target of joint 1 have, where the user set them.
 JOINT1_RANGE = 'joint1_range'
 # Whether an arm's guard holds the gripper at a side by the hulls of its meshes, else by its capsules.

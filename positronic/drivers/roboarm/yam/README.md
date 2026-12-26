@@ -147,8 +147,13 @@ target under the desk by some centimeters on the way, with each value.
 
 The arm refuses a box whose `side_rule` is `toward_part` while `slide_along_sides` is False.
 
-The arm meta states `slide_along_sides`, False for an arm that runs no guard. With True, it also states
-`slide_approach_per_s`.
+The guard also keeps the links, the gripper and the attachments of the arm clear of each other
+(`clip_self_collision`). Two such parts at the limit of their clearance stop the whole move, also a move along the own
+link. With `slide_along_own_links`, they take only the part of the move toward each other, so the arm goes on along its
+link or away from it. It is off by default, and it needs `slide_along_sides`.
+
+The arm meta states `slide_along_sides` and `slide_along_own_links`, each False for an arm that runs no guard. With
+`slide_along_sides`, it also states `slide_approach_per_s`.
 
 ## The range of joint 1
 

@@ -389,6 +389,7 @@ yambox_compensation = yam_compensation.override(
     clip_self_collision=True,
     slide_along_sides=False,
     slide_approach_per_s=None,
+    slide_along_own_links=False,
     heat_limits=yam_heat_limits,
     joint1_range=None,
 )
@@ -410,6 +411,7 @@ def yam(
     clip_self_collision: bool,
     slide_along_sides: bool,
     slide_approach_per_s: float | None,
+    slide_along_own_links: bool,
     heat_limits: 'HeatLimits',
     joint1_range: tuple[float, float] | None,
 ):
@@ -433,6 +435,7 @@ def yam(
         clip_self_collision=clip_self_collision,
         slide_along_sides=slide_along_sides,
         slide_approach_per_s=slide_approach_per_s,
+        slide_along_own_links=slide_along_own_links,
         heat_limits=heat_limits,
         joint1_range=joint1_range,
     )
