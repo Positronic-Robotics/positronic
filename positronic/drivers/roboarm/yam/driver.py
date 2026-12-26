@@ -51,7 +51,7 @@ from ..guard import Attachment, JointSpring, SetpointRest, gripper_report, refus
 from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
 from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
 from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
-from ..motion import Motion, travel_s
+from ..motion import Motion, StepRange, travel_s, turned_step_range
 from ..obstacles import NO_OBSTACLES, Obstacles
 from ..pose_follow import PoseFollow
 from ..servo import Servo
@@ -442,18 +442,6 @@ class _SettleReading(NamedTuple):
     on_goal: bool
 
 
-# The least and the most turn of each joint in a step with no bounds
-_ANY_STEP = np.full(len(YAM_JOINT_NAMES), -np.inf), np.full(len(YAM_JOINT_NAMES), np.inf)
-
-
-def _slide_range(asked: np.ndarray, bounds: 'sk.StepBounds | None') -> tuple[np.ndarray, np.ndarray]:
-    """The least and the most turn of each joint in a step that slides in place of ``asked``: inside ``bounds``, or
-    between rest and ``asked``."""
-    if bounds is None:
-        return _ANY_STEP
-    return np.minimum(np.minimum(bounds.least, asked), 0.0), np.maximum(np.maximum(bounds.most, asked), 0.0)
-
-
 class _Arm(DriverRun[command.CommandType]):
     """Control and report one YAM arm and its gripper for a driver run."""
 
@@ -710,18 +698,17 @@ class _Arm(DriverRun[command.CommandType]):
         if self._arm_to_arm is None:
             return joints
 
-        asked = joints
+        start = read if sent is None else sent
+        within = turned_step_range(joints - start, start, self._joint_range, bounds)
 
         def checked(cut: np.ndarray) -> np.ndarray:
-            """``cut`` as the other checks of the arm let it through. A joint that the other arm turns stays inside
-            ``bounds``, or between rest and the step to ``asked``."""
+            """``cut`` as the other checks of the arm let it through."""
             if sent is None:
                 return cut
-            cut = sent + self._kept_clear(sent, cut - sent, _slide_range(asked - sent, bounds))
+            cut = sent + self._kept_clear(sent, cut - sent, within)
             return cut if self._guard is None else self._boxed(obs, sent, cut, open_width, bounds)
 
-        start = read if sent is None else sent
-        return self._arm_to_arm.step(start, read, joints, checked, shutting_down=self._shutting_down)
+        return self._arm_to_arm.step(start, read, joints, within, checked, shutting_down=self._shutting_down)
 
     def _boxed(
         self,
@@ -821,19 +808,14 @@ class _Arm(DriverRun[command.CommandType]):
             raise RuntimeError('the arm keeps clear of the obstacles at the joints it reads; read them first')
         return self._reading[_JOINT_POS]
 
-    def _kept_clear(
-        self, sent: np.ndarray, step: np.ndarray, within: tuple[np.ndarray, np.ndarray] = _ANY_STEP
-    ) -> np.ndarray:
+    def _kept_clear(self, sent: np.ndarray, step: np.ndarray, within: StepRange | None = None) -> np.ndarray:
         """The joint step nearest to ``step`` from ``sent`` that keeps each point of the arm clear of the obstacles: it
         moves toward an obstacle no faster than ``approach_rate_per_s`` times its gap. It turns no joint farther than
-        ``step`` turns its farthest one, and it leaves the joint range only as far as ``step`` does. Each joint of it
-        turns between the least and the most of ``within``."""
-        step = np.clip(step, *within)
+        ``step`` turns its farthest one, and each joint stays inside ``within``: by default the ``turned_step_range`` of
+        ``step``."""
         if self._obstacle_check is None:
             return step
-        lower, upper = self._joint_range
-        low = np.maximum(np.minimum(lower, sent + np.minimum(step, 0.0)) - sent, within[0])
-        high = np.minimum(np.maximum(upper, sent + np.maximum(step, 0.0)) - sent, within[1])
+        low, high = turned_step_range(step, sent, self._joint_range, None) if within is None else within
         rate = self._obstacles.approach_rate_per_s * self._since_sent()
         return self._obstacle_check.clear_step(sent, self._read_joints(), step, rate, low, high, True)
 

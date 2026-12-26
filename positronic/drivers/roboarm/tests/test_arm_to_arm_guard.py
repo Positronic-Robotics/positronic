@@ -32,6 +32,7 @@ STEP_RAD = 0.01  # how far a joint of a test arm turns in one tick
 ROUNDING_M = 2e-4
 CAMERA = Attachment('camera', 'wrist', 'link5', (0.02, 0.0, 0.075), (0.05, 0.0, 0.075), 0.03)
 MOUNTS = (geom.Transform3D(np.array([0.0, 0.3, 0.0])), geom.Transform3D(np.array([0.0, -0.3, 0.0])))
+ANY_STEP = np.full(6, -np.inf), np.full(6, np.inf)
 HOME = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
 # The left arm stands here in the way of a right arm that turns to ``INTO_MIDDLE[1]``
 IN_THE_WAY = np.array([-0.7, 1.2, 1.0, 0.0, 0.0, 0.0])
@@ -68,13 +69,14 @@ class _Arm:
         self.shutting_down = False
         self.sag = np.zeros(6)
         self.checked: Callable[[np.ndarray], np.ndarray] = lambda joints: joints
+        self.within = ANY_STEP
 
     def tick(self) -> None:
         away = self.guard.way_out(self.sent)
         move = (self.target if away is None else away) - self.sent
         joints = self.checked(self.sent + move * min(1.0, self.step_rad / max(np.max(np.abs(move)), 1e-12)))
         self.sent = self.guard.step(
-            self.sent, self.sent + self.sag, joints, self.checked, shutting_down=self.shutting_down
+            self.sent, self.sent + self.sag, joints, self.within, self.checked, shutting_down=self.shutting_down
         )
         self.came.append(self.sent)
 
@@ -520,6 +522,23 @@ def test_a_way_back_that_another_check_blocks_ends_and_the_arm_waits():
     assert longest * TICK_S < 1.0
 
 
+def test_a_step_that_the_other_arm_turns_stays_inside_its_range():
+    """Without a range, the slide along the left arm turns joints 4 to 6 of the right arm too."""
+    turns = []
+    for still in (False, True):
+        arms = _Pair(IN_THE_WAY)
+        right = arms.arms[1]
+        right.target = INTO_MIDDLE[1]
+        if still:
+            most = np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
+            right.within = -most, most
+        arms.run(3.0)
+        assert arms.nearest().gap_m >= GAP_M - ROUNDING_M
+        turns.append(np.max(np.abs(np.array(right.came)[:, 3:])))
+    assert turns[0] > 1e-3
+    assert turns[1] == 0.0
+
+
 def test_a_cut_step_that_the_other_checks_do_not_let_through_holds_the_arm():
     """The slide along the other arm goes through the other checks too: here they let through only the whole step."""
     arms = _Pair(IN_THE_WAY)
@@ -535,7 +554,9 @@ def test_a_cut_step_that_the_other_checks_do_not_let_through_holds_the_arm():
         cuts.append(joints)
         return whole
 
-    np.testing.assert_array_equal(right.guard.step(stopped, stopped, whole, refuse, shutting_down=False), stopped)
+    np.testing.assert_array_equal(
+        right.guard.step(stopped, stopped, whole, ANY_STEP, refuse, shutting_down=False), stopped
+    )
     assert cuts
 
 
@@ -563,6 +584,6 @@ def test_a_step_takes_a_small_part_of_a_control_tick():
     took = []
     for _ in range(200):
         started = time.process_time()
-        right.guard.step(right.sent, right.sent, right.sent + STEP_RAD, lambda joints: joints, shutting_down=False)
+        right.guard.step(right.sent, right.sent, right.sent + STEP_RAD, ANY_STEP, right.checked, shutting_down=False)
         took.append(time.process_time() - started)
     assert np.median(took) < TICK_S / 4

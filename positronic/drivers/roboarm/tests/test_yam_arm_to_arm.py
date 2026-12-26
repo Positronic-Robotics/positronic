@@ -225,6 +225,17 @@ def test_a_step_that_the_other_arm_turns_keeps_the_motion_limits_of_each_joint()
         assert np.all(gained <= accel * dt[1:] + 1e-9)
 
 
+def test_a_blocking_move_that_the_other_arm_turns_stays_in_the_joint_range(monkeypatch: pytest.MonkeyPatch):
+    """The range of joint 4 ends beside the straight wrist of the move, and there is no box."""
+    limits = harness.CHAIN_LIMITS.copy()
+    limits[3] = [-0.16, 0.16]
+    monkeypatch.setattr(harness, 'CHAIN_LIMITS', limits)
+    case = _into_the_middle(harness.Kind.BLOCKING, duration_s=9.0)
+    trace = pair_harness.run_pair(case, guard=True, clear_boxes=True)
+    for arm in trace.traces:
+        assert np.max(np.abs(arm.sent[:, 3])) <= 0.01 + 1e-9
+
+
 def test_a_blocking_move_beside_a_silent_arm_answers_a_device_fault_and_does_not_move():
     """The process of the right arm stops before the left arm asks for a blocking move."""
     link = pair_harness.LinkFaults(stop_at_s=0.2, stopped_arm=1)

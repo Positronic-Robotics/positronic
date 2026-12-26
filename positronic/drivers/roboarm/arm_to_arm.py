@@ -17,6 +17,7 @@ import numpy as np
 
 import pimm
 from pimm.logging import LogEvery
+from positronic.drivers.roboarm.motion import StepRange
 
 if TYPE_CHECKING:
     import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
@@ -253,15 +254,18 @@ class ArmToArmGuard:
         sent: np.ndarray,
         read: np.ndarray,
         joints: np.ndarray,
+        within: StepRange,
         checked: Callable[[np.ndarray], np.ndarray],
         *,
         shutting_down: bool,
     ) -> np.ndarray:
         """The joints to send in place of ``joints``, from the joints ``sent`` last and the joints ``read``. The other
-        arm gets the pose of the arm there. ``checked`` gives joints that the other checks of the arm let through: a
-        cut step goes through them again. An arm that is ``shutting_down`` parks also past an arm that is silent."""
+        arm gets the pose of the arm there. A step that the other arm turns stays inside ``within``, the
+        ``turned_step_range`` of the step to ``joints``. ``checked`` gives joints that the other checks of the arm let
+        through: a cut step goes through them again. An arm that is ``shutting_down`` parks also past an arm that is
+        silent."""
         silent = self.silent
-        admitted = sent if silent and not shutting_down else self._admitted(sent, read, joints, checked)
+        admitted = sent if silent and not shutting_down else self._admitted(sent, read, joints, within, checked)
         now = self._clock.now()
         wanted = np.max(np.abs(joints - sent))
         self.holding = bool(wanted > self._STEP_RAD and np.max(np.abs(admitted - sent)) < wanted / 2)
@@ -274,7 +278,12 @@ class ArmToArmGuard:
         return admitted
 
     def _admitted(
-        self, sent: np.ndarray, read: np.ndarray, joints: np.ndarray, checked: Callable[[np.ndarray], np.ndarray]
+        self,
+        sent: np.ndarray,
+        read: np.ndarray,
+        joints: np.ndarray,
+        within: StepRange,
+        checked: Callable[[np.ndarray], np.ndarray],
     ) -> np.ndarray:
         if self._pose is None:
             return joints
@@ -285,7 +294,7 @@ class ArmToArmGuard:
                 return joints
             # A slide turns joints that the step did not turn; no joint goes farther than the farthest one of the step
             most, farthest = np.max(np.abs(step)), np.max(np.abs(clear))
-            joints = checked(sent + clear * min(1.0, most / max(farthest, 1e-12)))
+            joints = checked(sent + np.clip(clear * min(1.0, most / max(farthest, 1e-12)), *within))
         return sent
 
     def _report_hold(self, silent: bool) -> None:
