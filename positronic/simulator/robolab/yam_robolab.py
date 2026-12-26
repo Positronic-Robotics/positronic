@@ -79,7 +79,7 @@ def _paint(stage: Any, roots: list[Any], name: str, rgb: tuple[float, float, flo
     for prim in (prim for root in roots for prim in Usd.PrimRange(root)):
         if prim.IsInstanceProxy() or not prim.IsA(UsdGeom.Imageable) or prim.GetName() in (_ARM_LOOK, _CASE_LOOK):
             continue
-        if prim.IsInstance() or prim.IsA(UsdGeom.Mesh) or prim.GetName() == 'visuals':
+        if prim.IsInstance() or prim.IsA(UsdGeom.Gprim) or prim.GetName() == 'visuals':
             UsdShade.MaterialBindingAPI.Apply(prim).Bind(
                 material, bindingStrength=UsdShade.Tokens.strongerThanDescendants
             )
@@ -224,13 +224,15 @@ def convert(out_dir: Path, station: spec.Station) -> tuple[Path, Path]:
     """The robot USD and the stand USD of ``station``, written into ``out_dir``.
 
     The fixed joints stay, so the ``gripper`` links keep prims of their own. The mesh colliders become convex hulls.
-    A station with a look paints every robot visual its ``arm_rgb``, and each wrist case the case colour. The finger
-    colliders get the friction of ``station.fingers``.
+    A station with a look paints every robot visual its ``arm_rgb``, and each wrist case the case colour. Without a
+    look, the robot and the stand show ``spec.PLAIN_RGB`` on Isaac Sim 6, as they do unpainted on Isaac Sim 5. The
+    finger colliders get the friction of ``station.fingers``.
     """
     urdf = out_dir / 'yam_bimanual.urdf'
     urdf.write_text(spec.bimanual_urdf(station))
     stand = out_dir / 'yam_stand.usda'
-    stand.write_text(spec.stand_usda(station))
+    plain = ISAACLAB_USES_XYZW and station.look is None
+    stand.write_text(spec.stand_usda(station, spec.PLAIN_RGB) if plain else spec.stand_usda(station))
     converter = UrdfConverter(
         UrdfConverterCfg(
             asset_path=str(urdf),
@@ -251,6 +253,9 @@ def convert(out_dir: Path, station: spec.Station) -> tuple[Path, Path]:
     _make_mimic_rigid(Usd.Stage.Open(converter.usd_path))
     if station.look is not None:
         _paint_robot(Usd.Stage.Open(converter.usd_path), station.look, station.wrist_case)
+    elif plain:
+        stage = Usd.Stage.Open(converter.usd_path)
+        _paint(stage, [stage.GetDefaultPrim()], _ARM_LOOK, spec.PLAIN_RGB)
     _bind_finger_friction(Usd.Stage.Open(converter.usd_path), station.fingers)
     return Path(converter.usd_path), stand
 

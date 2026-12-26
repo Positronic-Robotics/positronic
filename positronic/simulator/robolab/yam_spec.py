@@ -210,6 +210,12 @@ CAMERAS = {
 }
 
 
+# How Isaac Sim 5 shows the robot and the stand of a station without a look: its URDF import drops the CAD colours of
+# i2rt's URDF (lime, blue, purple), and its renderer the stand's display colour. Isaac Sim 6 shows both, and the rig's
+# arms are white and black, so there the station paints them this neutral white.
+PLAIN_RGB = (0.8, 0.8, 0.8)
+
+
 @dataclass(frozen=True)
 class Look:
     """How a station's scene is lit and how its arms show, in place of RoboLab's sphere light and home office.
@@ -312,7 +318,7 @@ class Station:
     camera_size: tuple[int, int]  # width, height in pixels
     physics_dt: float  # s
     decimation: int  # physics steps per action
-    look: Look | None  # None keeps RoboLab's sphere light, home office background and the URDF import's colours
+    look: Look | None  # None keeps RoboLab's sphere light and home office background, and shows the arms ``PLAIN_RGB``
     fingers: Fingers
     wrist_case: WristCase | None
 
@@ -594,8 +600,9 @@ def bimanual_urdf(station: Station, source: Path = I2RT_URDF) -> str:
     return '<?xml version="1.0"?>\n' + ET.tostring(robot, encoding='unicode') + '\n'
 
 
-def stand_usda(station: Station) -> str:
-    """The robot stand of ``station`` as a USD layer: a static box with a collider, in the robot frame."""
+def stand_usda(station: Station, rgb: tuple[float, float, float] = (0.35, 0.35, 0.38)) -> str:
+    """The robot stand of ``station`` as a USD layer: a static box of display colour ``rgb`` with a collider, in the
+    robot frame."""
     (x0, x1), (y0, y1), (z0, z1) = station.stand
     visibility = '' if station.stand_visible else '\n        token visibility = "invisible"'
     center = ', '.join(_fmt([(x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2]).split())
@@ -614,7 +621,7 @@ def Xform "yam_stand"
     )
     {{
         double size = 1{visibility}
-        color3f[] primvars:displayColor = [(0.35, 0.35, 0.38)]
+        color3f[] primvars:displayColor = [({', '.join(str(c) for c in rgb)})]
         double3 xformOp:translate = ({center})
         float3 xformOp:scale = ({scale})
         uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
