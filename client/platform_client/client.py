@@ -370,6 +370,7 @@ class PlatformClient:
         prefix: str | None = None,
         after: str | None = None,
         limit: int | None = None,
+        partial: bool = False,
     ) -> ArtifactListResponse:
         """One page of the objects a finished submission wrote, in key order.
 
@@ -378,8 +379,13 @@ class PlatformClient:
         submission short of finished is refused `bad_request`. `eval` picks one eval of a submission of several;
         None lists the records of its first eval. An eval the submission does not run is refused `bad_request`. A
         platform that sends no `evals` on a view ignores `eval`.
+
+        `partial` also lists a rig plan that runs, or that waits for its labels: the recordings of its episodes so far.
+        `complete` of a page says whether the run had ended.
         """
-        query = SubmissionArtifactsQuery(id=submission_id, eval=eval, prefix=prefix, after=after, limit=limit)
+        query = SubmissionArtifactsQuery(
+            id=submission_id, eval=eval, prefix=prefix, after=after, limit=limit, partial=partial
+        )
         return self._get(routes.SUBMISSIONS_ARTIFACTS, ArtifactListResponse, query=query)
 
     def get_report(self, submission_id: SubmissionId, version: ReportVersionId) -> str:
