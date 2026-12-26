@@ -63,6 +63,8 @@ def _make_mimic_rigid(stage: Any) -> None:
 
 _ARM_LOOK = 'look_arm'
 _CASE_LOOK = 'look_case'
+_DARK_LOOK = 'look_dark'
+_LOOKS = (_ARM_LOOK, _CASE_LOOK, _DARK_LOOK)
 
 
 def _paint(stage: Any, roots: list[Any], name: str, rgb: tuple[float, float, float]) -> None:
@@ -77,7 +79,7 @@ def _paint(stage: Any, roots: list[Any], name: str, rgb: tuple[float, float, flo
     shader.CreateInput('diffuseColor', Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(*rgb))
     material.CreateSurfaceOutput().ConnectToSource(shader.ConnectableAPI(), 'surface')
     for prim in (prim for root in roots for prim in Usd.PrimRange(root)):
-        if prim.IsInstanceProxy() or not prim.IsA(UsdGeom.Imageable) or prim.GetName() in (_ARM_LOOK, _CASE_LOOK):
+        if prim.IsInstanceProxy() or not prim.IsA(UsdGeom.Imageable) or prim.GetName() in _LOOKS:
             continue
         if prim.IsInstance() or prim.IsA(UsdGeom.Gprim) or prim.GetName() == 'visuals':
             UsdShade.MaterialBindingAPI.Apply(prim).Bind(
@@ -92,10 +94,23 @@ def _paint_robot(stage: Any, look: spec.Look, case: spec.WristCase | None) -> No
     _paint(stage, [root], _ARM_LOOK, look.arm_rgb)
     if case is not None:
         links = {spec.case_link(side) for side in spec.SIDES}
-        cases = [prim for prim in Usd.PrimRange(root) if prim.GetName() in links]
-        if {prim.GetName() for prim in cases} != links:
-            raise RuntimeError(f'the robot USD lacks the wrist case links {sorted(links)}')
-        _paint(stage, cases, _CASE_LOOK, case.rgb)
+        _paint(stage, _links(root, links), _CASE_LOOK, case.rgb)
+
+
+def _paint_plain(stage: Any) -> None:
+    """Paint the robot as the rig's: ``spec.DARK_LINKS`` of each arm black, the rest white."""
+    root = stage.GetDefaultPrim()
+    _paint(stage, [root], _ARM_LOOK, spec.PLAIN_RGB)
+    _paint(
+        stage, _links(root, {f'{s}_{link}' for s in spec.SIDES for link in spec.DARK_LINKS}), _DARK_LOOK, spec.DARK_RGB
+    )
+
+
+def _links(root: Any, names: set[str]) -> list[Any]:
+    prims = [prim for prim in Usd.PrimRange(root) if prim.GetName() in names]
+    if missing := names - {prim.GetName() for prim in prims}:
+        raise RuntimeError(f'the robot USD lacks the links {sorted(missing)}')
+    return prims
 
 
 def _collider_edges(prim: Any, cache: Any) -> tuple[float, ...]:
@@ -225,8 +240,8 @@ def convert(out_dir: Path, station: spec.Station) -> tuple[Path, Path]:
 
     The fixed joints stay, so the ``gripper`` links keep prims of their own. The mesh colliders become convex hulls.
     A station with a look paints every robot visual its ``arm_rgb``, and each wrist case the case colour. Without a
-    look, the robot and the stand show ``spec.PLAIN_RGB`` on Isaac Sim 6, as they do unpainted on Isaac Sim 5. The
-    finger colliders get the friction of ``station.fingers``.
+    look, Isaac Sim 6 paints the robot in the rig's white and black, and Isaac Sim 5 shows it near white. The finger
+    colliders get the friction of ``station.fingers``.
     """
     urdf = out_dir / 'yam_bimanual.urdf'
     urdf.write_text(spec.bimanual_urdf(station))
@@ -254,8 +269,7 @@ def convert(out_dir: Path, station: spec.Station) -> tuple[Path, Path]:
     if station.look is not None:
         _paint_robot(Usd.Stage.Open(converter.usd_path), station.look, station.wrist_case)
     elif plain:
-        stage = Usd.Stage.Open(converter.usd_path)
-        _paint(stage, [stage.GetDefaultPrim()], _ARM_LOOK, spec.PLAIN_RGB)
+        _paint_plain(Usd.Stage.Open(converter.usd_path))
     _bind_finger_friction(Usd.Stage.Open(converter.usd_path), station.fingers)
     return Path(converter.usd_path), stand
 

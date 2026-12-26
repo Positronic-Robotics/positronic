@@ -210,10 +210,13 @@ CAMERAS = {
 }
 
 
-# How Isaac Sim 5 shows the robot and the stand of a station without a look: its URDF import drops the CAD colours of
-# i2rt's URDF (lime, blue, purple), and its renderer the stand's display colour. Isaac Sim 6 shows both, and the rig's
-# arms are white and black, so there the station paints them this neutral white.
+# The robot and the stand of a station without a look. Isaac Sim 5 shows them near white: its URDF import drops the CAD
+# colours of i2rt's URDF (lime, blue, purple), and its renderer the stand's display colour. Isaac Sim 6 shows both, so
+# there the station paints them as the rig's cameras see them: the two arm tubes and the stand white, and
+# ``DARK_LINKS`` black.
 PLAIN_RGB = (0.8, 0.8, 0.8)
+DARK_RGB = (0.03, 0.03, 0.03)
+DARK_LINKS = ('base', 'link1', 'link4', 'link5', 'link6', 'tip_left', 'tip_right')
 
 
 @dataclass(frozen=True)
@@ -318,7 +321,7 @@ class Station:
     camera_size: tuple[int, int]  # width, height in pixels
     physics_dt: float  # s
     decimation: int  # physics steps per action
-    look: Look | None  # None keeps RoboLab's sphere light and home office background, and shows the arms ``PLAIN_RGB``
+    look: Look | None  # None keeps RoboLab's sphere light and home office background, and shows the plain arms
     fingers: Fingers
     wrist_case: WristCase | None
 
