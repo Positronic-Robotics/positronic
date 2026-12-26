@@ -314,6 +314,7 @@ class Rig:
         base_pose=None,
         driver: yam.Robot | None = None,
         attachments: tuple[Attachment, ...] = (),
+        joint1_range: tuple[float, float] | None = None,
     ):
         if obstacles.boxes:
             pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
@@ -359,6 +360,7 @@ class Rig:
             obstacles=obstacles,
             attachments=attachments,
             base_pose=base_pose,
+            joint1_range=joint1_range,
         )
         self.clock = MockClock()
         self.driver.commands._bind(ports['commands'])
@@ -3507,6 +3509,79 @@ def test_a_blocking_move_past_the_joint_range_answers_once_the_arm_rests_at_the_
     assert at_limit is not None and rig.clock.now() - at_limit <= yam.MOVE_SETTLE.settle_timeout_s
     assert _asked(rig)[-1][JOINT3] == pytest.approx(limit)
     assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
+
+
+JOINT1_LIMIT = 1.9
+TURNED_IN = RAISED + np.array([2.4, 0.0, 0.0, 0.0, 0.0, 0.0])  # joint 1 past the limit, inside the range of the chain
+
+
+@pytest.fixture
+def limited() -> Generator[Rig, None, None]:
+    """A rig whose joint 1 stops at ``JOINT1_LIMIT`` to one side and at the range of the chain to the other."""
+    rig = Rig(park_after_idle_s=60.0, joint1_range=(-3.0, JOINT1_LIMIT))
+    yield rig
+    rig.loop.close()
+
+
+@pytest.mark.parametrize('servo_on', [False, True], ids=['stream', 'servo'])
+def test_a_streamed_target_past_the_joint1_range_stops_joint_1_at_its_limit(limited: Rig, servo_on: bool):
+    limited.servo_on.push(servo_on)
+    limited.raise_arm()
+    sent = len(limited.vendor.targets)
+    past = TURNED_IN + np.array([0.0, 0.0, 0.0, 0.3, 0.0, 0.0])
+    limited.commands.push(command.JointPosition(past))
+    limited.tick(6.0)
+
+    asked = _asked(limited)[sent:]
+    assert np.max(asked[:, 0]) <= JOINT1_LIMIT + 1e-9
+    np.testing.assert_allclose(asked[-1], [JOINT1_LIMIT, *past[1:]], atol=1e-3)
+
+
+def test_joint_1_reaches_the_range_of_the_chain_on_the_side_that_a_joint1_range_leaves_wide(limited: Rig):
+    limited.raise_arm()
+    limited.commands.push(command.JointPosition(RAISED - np.array([3.0, 0.0, 0.0, 0.0, 0.0, 0.0])))
+    limited.tick(6.0)
+    assert _asked(limited)[-1][0] == pytest.approx(I2RT_YAM_RANGES[0, 0])
+
+
+def test_a_blocking_move_past_the_joint1_range_ends_bounded_at_the_limit(world: pimm.World, limited: Rig):
+    limited.raise_arm()
+    answer = _sync_caller(world, limited)(command.JointPosition(TURNED_IN))
+    _until_answered(limited, answer)
+
+    assert answer.result() is MoveStatus.BOUNDED
+    assert _asked(limited)[-1][0] == pytest.approx(JOINT1_LIMIT)
+
+
+@pytest.mark.parametrize('servo_on', [False, True], ids=['stream', 'servo'])
+def test_an_arm_past_its_joint1_range_comes_back_with_no_jump(world: pimm.World, limited: Rig, servo_on: bool):
+    limited.servo_on.push(servo_on)
+    limited.vendor._pos[:6] = TURNED_IN
+    limited.ready()
+    limited.tick(1.0)
+    np.testing.assert_allclose(_asked(limited)[-1], TURNED_IN, atol=0.005)  # the open holds it where it lies
+
+    _until_answered(limited, _readier(world, limited)(None))
+
+    asked = _asked(limited)[:, 0]
+    assert np.max(np.abs(np.diff(asked))) <= MAX_JOINT_SPEED / yam._CONTROL_HZ * 1.05
+    assert np.max(asked) <= TURNED_IN[0] + 0.005
+    np.testing.assert_allclose(limited.vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
+
+
+@pytest.mark.parametrize(
+    'limits', [(0.1, 2.0), (-2.0, -0.1), (0.0, 2.0), (-2.0, 0.0), (2.0, -2.0), (float('nan'), 1.0)]
+)
+def test_a_joint1_range_that_leaves_out_the_start_or_the_parking_pose_is_rejected(limits: tuple[float, float]):
+    with pytest.raises(ValueError, match='joint1_range'):
+        yam.Robot(joint1_range=limits)
+
+
+def test_the_arm_meta_carries_the_joint1_range_only_where_it_is_set(rig: Rig, limited: Rig):
+    rig.ready()
+    limited.ready()
+    assert roboarm_keys.JOINT1_RANGE not in _last(rig.arm_metas)
+    assert _last(limited.arm_metas)[roboarm_keys.JOINT1_RANGE] == [-3.0, JOINT1_LIMIT]
 
 
 @pytest.mark.parametrize('bad', [np.inf, -np.inf, np.nan])
@@ -7252,9 +7327,11 @@ BELOW_TOUCH_EFFORT_NM = -0.9 * DEFAULT_GRASP.touch_effort_nm
 CLOSING_DQ = -DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD
 
 
-def _target(grasp: Grasp, now: float, q: float, dq: float, request: float, effort: float) -> float:
+def _target(
+    grasp: Grasp, now: float, q: float, dq: float, request: float, effort: float, damping: float = 0.0
+) -> float:
     """The target of ``grasp`` for a request that closes the gripper."""
-    target = grasp.target(now, q, dq, request, effort, GRIPPER_KP, 0.0, HOLD_NM)
+    target = grasp.target(now, q, dq, request, effort, GRIPPER_KP, damping, HOLD_NM)
     assert target is not None, 'the request does not close the gripper'
     return target
 
@@ -7307,6 +7384,18 @@ def test_a_closing_effort_in_the_launch_does_not_read_as_a_touch():
     after_launch = (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
     assert _asked_nm(grasp, after_launch, 1.1 * TOUCHING_EFFORT_NM) > HOLD_NM + 1e-9
     assert _touch(grasp, after_launch + GripperMotors.STEP_S) == pytest.approx(HOLD_NM)
+
+
+def test_a_hold_lets_a_motor_close_on_at_speed_and_caps_it_at_the_reading_that_shows_it_stopped():
+    """An object that slips out lets the fingers close on until they meet the next object."""
+    grasp, now = _held_grasp()
+    closing = []
+    for dq in [CLOSING_DQ] * 100 + [0.0] * 100:
+        now += GripperMotors.STEP_S
+        target = _target(grasp, now, OBJECT_AT_RAD, dq, 0.0, -HOLD_NM, damping=-GRIPPER_KD * dq)
+        closing.append(-GRIPPER_KP * (target - OBJECT_AT_RAD))
+    assert closing[99] == pytest.approx(HOLD_NM - GRIPPER_KD * CLOSING_DQ, rel=0.02)
+    assert max(closing[100:]) <= HOLD_NM + 1e-9
 
 
 def _after_a_launch() -> tuple[Grasp, float]:
@@ -7425,6 +7514,50 @@ def test_a_request_that_closes_in_steps_passes_the_hold_no_more_after_a_launch_t
     assert max(closing[pressed:]) <= HOLD_NM + 1e-9
 
 
+def _grip_of_a_late_motor(requests: list[float], step_s: float) -> np.ndarray:
+    """The closing torque of a gripper motor at each command, one per ``step_s`` and per request. The motor starts near
+    an object and follows the default grasp under ``SQUEEZE_CAP_N``."""
+    # Fitted to a real gripper: the torque comes 8 ms late and the speed in a reply 4 ms, each as a first-order lag. A
+    # command uses the reply before the last one. The object gives way by 0.1 rad per Nm.
+    torque_lag_s, speed_lag_s, inertia, friction_nm, object_nm_per_rad = 0.008, 0.004, 1.7e-3, 0.07, 10.0
+    loop_s, cap_nm = GripperMotors.LOOP_S, _gripper_torque_nm(SQUEEZE_CAP_N)
+    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    q, dq, reported_dq, torque = OBJECT_AT_RAD + 0.3, 0.0, 0.0, 0.0
+    replies, closing = [(q, dq, torque)] * 2, []
+    for i, request in enumerate(requests):
+        seen_q, seen_dq, effort = replies[-2]
+        target = grasp.target(i * step_s, seen_q, seen_dq, request, effort, GRIPPER_KP, -GRIPPER_KD * seen_dq, cap_nm)
+        assert target is not None, 'the request does not close the gripper'
+        replies.append((q, reported_dq, torque))
+        closing.append(-torque)
+        for _ in range(round(step_s / loop_s)):
+            torque += (GRIPPER_KP * (target - q) - GRIPPER_KD * dq - torque) * loop_s / torque_lag_s
+            push = torque + object_nm_per_rad * max(0.0, OBJECT_AT_RAD - q)
+            stopping = push + dq * inertia / loop_s  # the friction that stops the motor in this step
+            dq += (push - np.clip(stopping, -friction_nm, friction_nm)) * loop_s / inertia
+            reported_dq += (dq - reported_dq) * loop_s / speed_lag_s
+            q += dq * loop_s
+    return np.array(closing)
+
+
+@pytest.mark.parametrize('step_s', [1 / 140, *RIG_STEP_S])
+def test_a_hold_settles_at_the_hold_force_on_a_motor_whose_torque_comes_late(step_s: float):
+    grip = _grip_of_a_late_motor([0.0] * round(2.0 / step_s), step_s)
+    settled = grip[-round(0.5 / step_s) :]
+    np.testing.assert_allclose(settled, _gripper_torque_nm(SQUEEZE_CAP_N), rtol=0.02)
+
+
+def test_a_request_that_closes_further_in_a_hold_brings_the_hold_force_back_in_a_few_commands():
+    commands, hold_nm = 200, _gripper_torque_nm(SQUEEZE_CAP_N)
+    eased = OBJECT_AT_RAD - 0.06  # the soft object then takes about 60 % of the hold force
+    requests = [0.0] * commands + [eased] * commands + [0.0] * commands
+    held, less, again = np.split(_grip_of_a_late_motor(requests, step_s=0.005), 3)
+    assert held[-1] == pytest.approx(hold_nm, rel=0.02)
+    assert less[-1] < 0.7 * hold_nm
+    assert np.min(again[3:]) > 0.8 * hold_nm
+    assert again[-1] == pytest.approx(hold_nm, rel=0.02)
+
+
 @pytest.mark.parametrize('stand_speed_rad_s', [DEFAULT_GRASP.stand_speed_rad_s, 0.0])
 def test_a_launch_against_the_friction_of_a_motor_that_never_moved_reads_no_touch(stand_speed_rad_s: float):
     """A first request too small to move the motor gives a rest, so the full close after it starts a new launch."""
@@ -7473,7 +7606,15 @@ def test_an_opened_gripper_closes_again_on_nothing_near_the_default_close_rate(m
 
 @pytest.mark.parametrize(
     'field',
-    ['close_rate_per_s', 'touch_effort_nm', 'launch_s', 'open_margin_rad', 'stand_speed_rad_s', 'pressing_share'],
+    [
+        'close_rate_per_s',
+        'touch_effort_nm',
+        'launch_s',
+        'open_margin_rad',
+        'stand_speed_rad_s',
+        'pressing_share',
+        'damping_lag_s',
+    ],
 )
 @pytest.mark.parametrize('value', [-1.0, math.nan, math.inf])
 def test_a_grasp_tuning_value_that_is_negative_or_not_finite_is_refused(field, value):
@@ -7481,7 +7622,7 @@ def test_a_grasp_tuning_value_that_is_negative_or_not_finite_is_refused(field, v
         GraspTuning(**{field: value})
 
 
-@pytest.mark.parametrize('field', ['close_rate_per_s', 'touch_effort_nm', 'pressing_share'])
+@pytest.mark.parametrize('field', ['close_rate_per_s', 'touch_effort_nm', 'pressing_share', 'damping_lag_s'])
 def test_a_grasp_tuning_value_that_must_be_positive_is_refused_at_zero(field: str):
     with pytest.raises(ValueError, match=field):
         GraspTuning(**{field: 0.0})
