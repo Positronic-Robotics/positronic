@@ -10579,8 +10579,8 @@ requires-dist = [
     { name = "scipy" },
     { name = "sentencepiece", marker = "extra == 'molmoact2'" },
     { name = "shared-kinematics", marker = "extra == 'franka'", specifier = ">=0.1.13" },
-    { name = "shared-kinematics", marker = "extra == 'trossen'", specifier = ">=0.1.14" },
-    { name = "shared-kinematics", marker = "extra == 'yam'", specifier = ">=0.1.14" },
+    { name = "shared-kinematics", marker = "extra == 'trossen'", specifier = ">=0.1.16" },
+    { name = "shared-kinematics", marker = "extra == 'yam'", specifier = ">=0.1.16" },
     { name = "starlette", specifier = ">=1.0.0" },
     { name = "timm", marker = "extra == 'lerobot-0-3-3'" },
     { name = "torch", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'lerobot'", index = "https://download.pytorch.org/whl/cu128" },
@@ -10619,7 +10619,7 @@ dev = [
     { name = "pytest-xdist" },
     { name = "rerun-sdk", extras = ["notebook"] },
     { name = "ruff" },
-    { name = "shared-kinematics", specifier = ">=0.1.14" },
+    { name = "shared-kinematics", specifier = ">=0.1.16" },
 ]
 
 [[package]]
@@ -12752,27 +12752,27 @@ wheels = [
 
 [[package]]
 name = "shared-kinematics"
-version = "0.1.15"
+version = "0.1.16"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-yam' or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-lerobot-0-3-3') or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-lerobot-0-7') or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-molmoact2') or (extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-lerobot-0-7') or (extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-molmoact2') or (extra == 'extra-10-positronic-lerobot-0-7' and extra == 'extra-10-positronic-molmoact2')" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-lerobot' or extra == 'extra-10-positronic-lerobot-0-3-3' or extra == 'extra-10-positronic-lerobot-0-7' or extra == 'extra-10-positronic-molmoact2' or extra != 'extra-10-positronic-yam'" },
     { name = "pydantic" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/b9/a7/41c26fc1abc4b3eb65b453d7364671d1e67cf0ebe94e0499136227c5d755/shared_kinematics-0.1.15.tar.gz", hash = "sha256:99d4f61d0a8dd84e264f572d51d29743a0cdeb2b2bdcc9d620e6fc610979751f", size = 3190987, upload-time = "2026-12-24T20:41:42.119Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c0/be/30ed2699ba8e36fe2755e55d5e1b4b9704c08878bb7143dc1ccf2e6c308a/shared_kinematics-0.1.16.tar.gz", hash = "sha256:4d1fc019620e4ddede6df84d26ef2803d73f4635f2086af35445a462374cec65", size = 3197267, upload-time = "2026-12-26T07:19:11.661Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/40/c4/7e70368eb4c519b6093d8d56c12c1bbeff134856edaff3d60696a28794d1/shared_kinematics-0.1.15-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:88a2fddd75d2be57dc96bc5a3f6124ffc938e1785ab02032555495c80e9b44ea", size = 710329, upload-time = "2026-12-24T20:41:24.051Z" },
-    { url = "https://files.pythonhosted.org/packages/07/82/c2089dce2e93a8cfba31bbdc612d1d81f21ecefeaa6f7fb0d59b96df6e42/shared_kinematics-0.1.15-cp311-cp311-macosx_11_0_x86_64.whl", hash = "sha256:728931e336b024bffc4d69e9e723a9958145a986d83838c37b994882ec8448fb", size = 779987, upload-time = "2026-12-24T20:41:25.514Z" },
-    { url = "https://files.pythonhosted.org/packages/08/23/cfcf29d86e73621bc7c05325ae710480886e5972ac0e07a413e3f57e1908/shared_kinematics-0.1.15-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:6cae79c0ba7a146a11f57dd2484e4a3bb028275e69f10a50ebc58c91b261d7fa", size = 800893, upload-time = "2026-12-24T20:41:27.146Z" },
-    { url = "https://files.pythonhosted.org/packages/5f/53/476d987c75a0cc09e227daf88d82c49f2fee6ca45065e6f5b487c1cfa5dd/shared_kinematics-0.1.15-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:d70b17de0678c9cdbf3c73450f9b369e810ca33e797b05dc497f7689a65611c6", size = 868906, upload-time = "2026-12-24T20:41:28.523Z" },
-    { url = "https://files.pythonhosted.org/packages/7e/fa/dcd3c5bb866ab11cbc7835792aca44029b881eb9067f339ece89ca477d6c/shared_kinematics-0.1.15-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:1b2c4873310d942d1ededbad42be3ab12f94c3c5c6d4ec9d871fe77f3d5ed734", size = 712359, upload-time = "2026-12-24T20:41:29.95Z" },
-    { url = "https://files.pythonhosted.org/packages/e6/dc/a5abddd1ce5f8410e7a2b6e99caf45156309def6bf26eb7a165770f0ad93/shared_kinematics-0.1.15-cp312-cp312-macosx_11_0_x86_64.whl", hash = "sha256:660f207382c81cb4a0a172a145375dac7c406fe1aa4ee86e651f0ea0f91fc1f3", size = 787936, upload-time = "2026-12-24T20:41:31.352Z" },
-    { url = "https://files.pythonhosted.org/packages/bb/f5/b910a61bcc6d56ea97bbaf8c5de0bd99f48201803fd19d5273bf22289aea/shared_kinematics-0.1.15-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:2c9dfe74d1378d8267b2c9d6a098026aadac63189dfc64d774a6fd5b76f959c3", size = 810859, upload-time = "2026-12-24T20:41:33.218Z" },
-    { url = "https://files.pythonhosted.org/packages/1e/a6/a11986655868c78cfeb052064b2fd4773b1d9165bf3f69f6ba60e0b8751d/shared_kinematics-0.1.15-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4cef5d5fb9a1e12521d03bed01dc7158f3f85204f345cc80f67506c5d9a2c3f1", size = 875266, upload-time = "2026-12-24T20:41:34.552Z" },
-    { url = "https://files.pythonhosted.org/packages/ad/76/70f81b754216740fdf8193102d200d5b200ead6053bd60f1147996101aa1/shared_kinematics-0.1.15-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:8ffb45b0558f9e505bc42797e5bef886f24d4b53a48dec3c7fbc5fac9a51e7b4", size = 712398, upload-time = "2026-12-24T20:41:35.823Z" },
-    { url = "https://files.pythonhosted.org/packages/03/8c/03b90d6836f94c2fedb74755e1900cbd08809fb1a5bcb2bdf0f399e3ba66/shared_kinematics-0.1.15-cp313-cp313-macosx_11_0_x86_64.whl", hash = "sha256:2acbbbd3b8227e2774f38ed22504c36175a286ac585654d85a894c7668f19647", size = 788048, upload-time = "2026-12-24T20:41:37.534Z" },
-    { url = "https://files.pythonhosted.org/packages/c9/d3/20539ea4a8a1d137cbd7ead060ff5cd463bedaffb39e3d01e172057f474a/shared_kinematics-0.1.15-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:038127721cdc205ccc00d1f4dc4f33b118211db93cf3457d552ff2b2f624e402", size = 810916, upload-time = "2026-12-24T20:41:38.92Z" },
-    { url = "https://files.pythonhosted.org/packages/72/7b/29c15a133d90eec257fad54cf7bf60102597233569775d8c3553db55275f/shared_kinematics-0.1.15-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:4b5ca60151cbc856141af96a39f6f62b9e7b15487e19993dcf828c5f7a97c123", size = 875315, upload-time = "2026-12-24T20:41:40.313Z" },
+    { url = "https://files.pythonhosted.org/packages/55/ad/ae68ed65f1167077b9039b8e5274828eb3f99dd54f57ab46357f7d28e7ec/shared_kinematics-0.1.16-cp311-cp311-macosx_11_0_arm64.whl", hash = "sha256:3e0527e93458c6c0dc07daa7103f8683add6c280dede85001707af5b1481e2e6", size = 712990, upload-time = "2026-12-26T07:18:55.552Z" },
+    { url = "https://files.pythonhosted.org/packages/29/d2/d68edac0bc6d747e394dcfa80352062b7994bc370f8cc327f55e46eec673/shared_kinematics-0.1.16-cp311-cp311-macosx_11_0_x86_64.whl", hash = "sha256:d1c10b01aceb3ca8614772d41eae37abdf288e704f7e1bda2e72f0d12a611913", size = 781594, upload-time = "2026-12-26T07:18:57.032Z" },
+    { url = "https://files.pythonhosted.org/packages/24/72/e3db198e44ea2aac0b28edef50ba7e8178b74737b5f7696aeac706a241ef/shared_kinematics-0.1.16-cp311-cp311-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:6804e2c4866766d89d391392819ac3dbc1e59383f4f01c2b03a825d61cb1be24", size = 803767, upload-time = "2026-12-26T07:18:58.347Z" },
+    { url = "https://files.pythonhosted.org/packages/3c/8f/cdbb901786e204bf5e2919bba31dc512c9836b4250f88b96e71293463d51/shared_kinematics-0.1.16-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:bec4161abf6b43fe0b516b6636e1e9e45f6223a789b01052ddbc42ccceea3f96", size = 872379, upload-time = "2026-12-26T07:18:59.742Z" },
+    { url = "https://files.pythonhosted.org/packages/10/1b/a840f6f285089e30727524c198b6d14a49c7fd44dcc6b846bb1bb946be0d/shared_kinematics-0.1.16-cp312-cp312-macosx_11_0_arm64.whl", hash = "sha256:3c1cb8d0b08d011002f9180b79579f08509b08b5e876e4955dc8b6cd631f4cae", size = 715424, upload-time = "2026-12-26T07:19:00.866Z" },
+    { url = "https://files.pythonhosted.org/packages/63/be/b8e8652158e918575331b75a0a3c1b9f5967a28f4b7057b9b395df42f60a/shared_kinematics-0.1.16-cp312-cp312-macosx_11_0_x86_64.whl", hash = "sha256:5a732ddaa164911e56246c81f7215e55529cf145f7fda19e98047c249a426385", size = 789892, upload-time = "2026-12-26T07:19:02.25Z" },
+    { url = "https://files.pythonhosted.org/packages/7a/aa/9123cc78b5c93238c1a427db2853a7cb4c65e6be9b6b603a3dfb0e4661e9/shared_kinematics-0.1.16-cp312-cp312-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:61a0721ef8ff7724aedfafd0687ede2cb2187a5c4b6eb8a3853431fbe185becb", size = 812553, upload-time = "2026-12-26T07:19:03.501Z" },
+    { url = "https://files.pythonhosted.org/packages/79/e2/9d39c29efbe771e021a00ec247a884742297349c6d2e02cf7abf40c41e99/shared_kinematics-0.1.16-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:75b0435b8e5a6c6c3abfc829975814dc9188a50b3480f9874cedb577fd7a192c", size = 878521, upload-time = "2026-12-26T07:19:04.916Z" },
+    { url = "https://files.pythonhosted.org/packages/7e/20/4c13a3b9fc969d75ae5e1fdd39cae6f87781a2c00ca60521cb32cca83a3a/shared_kinematics-0.1.16-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:44fc61e46fa3a13957c069ccd235b2dedec93b637a566ea1c16e9d9d2c02826c", size = 715414, upload-time = "2026-12-26T07:19:06.303Z" },
+    { url = "https://files.pythonhosted.org/packages/05/97/a36dcb9948bc82e85e82a277a947a900a45632e4010ff5cdf4e00c2f719d/shared_kinematics-0.1.16-cp313-cp313-macosx_11_0_x86_64.whl", hash = "sha256:5d071dd9a896e5bfc81f6cd9d8b73777c0d1a278465db239c1f3cdf092f82060", size = 790039, upload-time = "2026-12-26T07:19:07.778Z" },
+    { url = "https://files.pythonhosted.org/packages/10/89/0e48ad4305690bc359e03c483cc9ac0320397851661a481c05d3cb864142/shared_kinematics-0.1.16-cp313-cp313-manylinux_2_27_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:5b9d22a76e2c4c47298a121ad68e05a9b6e040c846cd0bb4ff6e06c3d7709b88", size = 812510, upload-time = "2026-12-26T07:19:09.085Z" },
+    { url = "https://files.pythonhosted.org/packages/d7/30/9e1a0b291b946a5a18293b8ae940873a7b46806a8c8281e2c548e489b1ae/shared_kinematics-0.1.16-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:bca74d66429fa226b6b632be5666ee87d23ff12f038fe63a42bac40e48663923", size = 878665, upload-time = "2026-12-26T07:19:10.373Z" },
 ]
 
 [[package]]

@@ -713,6 +713,59 @@ def test_the_arm_meta_records_whether_the_arm_slides_along_the_sides_of_its_box(
     assert _last_arm_meta(run).get(roboarm_keys.SLIDE_APPROACH_PER_S) == (4.0 if slide else None)
 
 
+@pytest.mark.parametrize('kind', [harness.Kind.JOINTS, harness.Kind.BLOCKING])
+def test_a_gripper_at_the_base_of_the_arm_moves_on_along_it_only_with_the_slide_along_own_links(kind: harness.Kind):
+    with_a_turn = command.JointPosition(INTO_THE_BASE.positions + np.array([-0.6, 0.0, 0.0, 0.0, 0.0, 0.0]))
+    steps = (harness.Step(0.0, kind, INTO_THE_BASE), harness.Step(8.0, kind, with_a_turn))
+    case = harness.Case(0, steps, harness.Faults(), duration_s=16.0)
+    stops, slides = (
+        harness.run_case(
+            case, base_pose=harness.RIGHT_MOUNT, box=BOX, slide_along_sides=True, slide_along_own_links=slide
+        )
+        for slide in (False, True)
+    )
+    assert abs(_at_the_end(stops)[0]) < 0.05
+    assert _at_the_end(slides)[0] < -0.5
+    assert slides.guard is not None and slides.guard.self_bindings == 2
+    guard = YamGuard(BOX, harness.RIGHT_MOUNT)
+    assert not [q for q in _streamed_joints(slides)[1] if guard.blocks(q)]
+
+
+@pytest.mark.parametrize('seed', range(CASES))
+def test_with_the_slide_along_own_links_no_random_case_sends_the_arm_past_a_side(seed: int, judge_model: MenagerieYam):
+    trace = harness.run_case(
+        harness.random_case(seed),
+        base_pose=harness.RIGHT_MOUNT,
+        box=BOX,
+        slide_along_sides=True,
+        slide_along_own_links=True,
+    )
+    passes = harness.sent_passes(trace, judge_model)
+    assert not passes, passes[0]
+
+
+def test_a_slide_along_own_links_needs_the_slide_along_sides():
+    with pytest.raises(ValueError, match='slide_along_sides'):
+        YamGuard(BOX, harness.RIGHT_MOUNT, slide_along_own_links=True)
+
+
+@pytest.mark.parametrize('presses', [True, False])
+def test_the_slide_along_own_links_holds_whether_or_not_the_pads_press(presses: bool):
+    guard = YamGuard(PRESS_BOX, harness.RIGHT_MOUNT, slide_along_sides=True, slide_along_own_links=True)
+    guard.let_pads_press(presses)
+    assert guard._guard.params.self_slides
+
+
+@pytest.mark.parametrize('settings', [{}, {'slide_along_own_links': True}], ids=['default', 'on'])
+def test_the_arm_meta_records_whether_the_arm_slides_along_its_own_links(settings: dict[str, bool]):
+    with pimm.World() as world:
+        run = _at_rest(world, slide_along_sides=True, **settings)
+        no_guard = _last_arm_meta(run)[roboarm_keys.SLIDE_ALONG_OWN_LINKS]
+        run.set_bounds(BOX).result()
+        guarded = _last_arm_meta(run)[roboarm_keys.SLIDE_ALONG_OWN_LINKS]
+    assert (no_guard, guarded) == (False, bool(settings))
+
+
 def _stream(run: harness._Run, cmd: command.CommandType, seconds: float, rate_hz: float = 30.0) -> None:
     for _ in range(round(seconds * rate_hz)):
         run.commands.push(cmd)

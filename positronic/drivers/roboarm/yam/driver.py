@@ -582,6 +582,7 @@ class _Arm(DriverRun[command.CommandType]):
             roboarm_keys.HEAT_LIMITS: asdict(self._stops.limits),
             roboarm_keys.CLIP_SELF_COLLISION: self._guard is not None and self._guard.clip_self_collision,
             roboarm_keys.SLIDE_ALONG_SIDES: self._guard is not None and self._guard.slide_along_sides,
+            roboarm_keys.SLIDE_ALONG_OWN_LINKS: self._guard is not None and self._guard.slide_along_own_links,
         }
         if self._guard is not None and self._guard.slide_along_sides:
             meta[roboarm_keys.SLIDE_APPROACH_PER_S] = self._guard.slide_approach_per_s
@@ -1576,6 +1577,7 @@ class Robot(ParkingArm):
             self._clip_self_collision,
             self._slide_along_sides,
             self._slide_approach_per_s,
+            self._slide_along_own_links,
         )
 
     def __init__(
@@ -1599,6 +1601,7 @@ class Robot(ParkingArm):
         clip_self_collision: bool = True,
         slide_along_sides: bool = False,
         slide_approach_per_s: float | None = None,
+        slide_along_own_links: bool = False,
         shared_space: SharedSpace | None = None,
         heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
         connect: Callable = _connect,
@@ -1651,6 +1654,10 @@ class Robot(ParkingArm):
             times its distance to the side. A higher rate takes the fingers to the desk sooner, and an arm that follows
             its command late touches the desk harder. None is ``guard.SLIDE_APPROACH_PER_S``. The meta of
             an arm that slides carries it.
+        :param slide_along_own_links: Two parts of the arm that ``clip_self_collision`` keeps clear of each other take,
+            at their limit, only the part of a move toward each other, so the arm goes on along its own link or away
+            from it. False stops the whole move there. True needs ``slide_along_sides``. The arm meta carries it, False
+            with no guard.
         :param shared_space: How the arm shares its work space with one other arm, which ``claim`` and
             ``other_claim`` connect to. None runs no arm-to-arm guard. It needs ``shared_kinematics``, as a box does.
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
@@ -1693,6 +1700,7 @@ class Robot(ParkingArm):
         self._guard_box = (box or yam_box([])) if guarded else None
         self._clip_self_collision = clip_self_collision
         self._slide_along_sides, self._slide_approach_per_s = slide_along_sides, slide_approach_per_s
+        self._slide_along_own_links = slide_along_own_links
         if self._guard_box is not None:  # refuses a bad box or attachment here, not in the background process
             self._guard_with(self._guard_box)
         self._guard: YamGuard | None = None  # the guard of the run, which `run` builds and set_bounds calls change

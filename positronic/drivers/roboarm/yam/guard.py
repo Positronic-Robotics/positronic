@@ -57,9 +57,12 @@ class YamGuard(ArmGuard):
     ``attachments`` join the box, the self pairs and the claims. Each pad stops at each side until ``let_pads_press``.
     With ``slide_along_sides``, a side of each box takes only the part of a move toward it, so the arm goes on along it,
     and a part nears a side at most at ``slide_approach_per_s`` times its distance to the side; None is
-    ``SLIDE_APPROACH_PER_S``.
+    ``SLIDE_APPROACH_PER_S``. With ``slide_along_own_links``, a self pair at its limit also takes only the part of a
+    move toward it. It needs ``slide_along_sides``, whose step keeps the joint bounds and the obstacles of a turned
+    move.
     A side whose name is not a ``BoxSide``, a box that the arm at ``YAM_PARK_JOINTS`` is past, or without
-    ``slide_along_sides`` a box whose ``side_rule`` is ``toward_part``, raises ValueError.
+    ``slide_along_sides`` a box whose ``side_rule`` is ``toward_part`` or ``slide_along_own_links``, raises
+    ValueError.
     """
 
     # The claims sweep with fewer capsules than the checks of one arm
@@ -74,8 +77,11 @@ class YamGuard(ArmGuard):
         clip_self_collision: bool = True,
         slide_along_sides: bool = False,
         slide_approach_per_s: float | None = None,
+        slide_along_own_links: bool = False,
     ):
         super().__init__()
+        if slide_along_own_links and not slide_along_sides:
+            raise ValueError('slide_along_own_links needs slide_along_sides; set both on the arm')
         with vendor_import('shared_kinematics', 'the YAM guard', hint=_HINT):
             import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
@@ -90,6 +96,7 @@ class YamGuard(ArmGuard):
         )
         self.clip_self_collision, self.slide_along_sides = clip_self_collision, slide_along_sides
         self.slide_approach_per_s = SLIDE_APPROACH_PER_S if slide_approach_per_s is None else slide_approach_per_s
+        self.slide_along_own_links = slide_along_own_links
         self._model, self._pose = model, pose
         self._sweeps = sk.guard(
             model, None, sk.GuardParams(swept_spacing=self._CLAIM_SPACING_M, max_swept_samples=self._CLAIM_SAMPLES)
@@ -109,7 +116,7 @@ class YamGuard(ArmGuard):
         params = None
         if self.slide_along_sides:
             box = box.model_copy(update={'side_rule': 'toward_part'})
-            params = sk.GuardParams(approach_gain=self.slide_approach_per_s)
+            params = sk.GuardParams(approach_gain=self.slide_approach_per_s, self_slides=self.slide_along_own_links)
         guard = sk.guard(self._model, box, params)
         refuse_box_past_rest(guard, YAM_PARK_JOINTS)
         self.take(guard, box, self._pose)

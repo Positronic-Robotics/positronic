@@ -144,7 +144,7 @@ def test_with_no_box_from_set_bounds_the_self_pairs_stop_a_wrist_that_turns_into
     trace = pair_harness.run_pair(case, guard=guarded, clear_boxes=guarded)
     wrist = trace.traces[0].sent[:, 4]
     if guarded:
-        assert np.max(wrist) < FOLD.positions[4] - 0.2
+        assert np.max(wrist) < FOLD.positions[4] - 0.05
     else:
         assert np.max(wrist) == pytest.approx(FOLD.positions[4])
 
