@@ -750,10 +750,23 @@ def test_a_slide_along_own_links_needs_the_slide_along_sides():
 
 
 @pytest.mark.parametrize('presses', [True, False])
-def test_the_slide_along_own_links_holds_whether_or_not_the_pads_press(presses: bool):
-    guard = YamGuard(PRESS_BOX, harness.RIGHT_MOUNT, slide_along_sides=True, slide_along_own_links=True)
-    guard.let_pads_press(presses)
-    assert guard._guard.params.self_slides
+def test_the_arm_slides_along_its_own_links_whether_or_not_the_pads_press(presses: bool):
+    turned = INTO_THE_BASE.positions + np.array([-0.6, 0.0, 0.0, 0.0, 0.0, 0.0])
+    ends = []
+    for slide in (False, True):
+        guard = YamGuard(PRESS_BOX, harness.RIGHT_MOUNT, slide_along_sides=True, slide_along_own_links=slide)
+        guard.let_pads_press(presses)
+        sent = np.array([0.0, 1.047, 1.047, 0.0, 0.0, 0.0])
+        for target in (INTO_THE_BASE.positions, turned):
+            for _ in range(400):
+                step = target - sent
+                near = sent + step * min(1.0, 0.01 / np.max(np.abs(step)))
+                sent = guard.step(sent, sent, near, 0.01, spring=None)
+                assert not guard.blocks(sent)
+        ends.append(sent[0])
+    stops, slides = ends
+    assert stops == pytest.approx(0.0, abs=0.01)
+    assert slides == pytest.approx(turned[0], abs=0.02)
 
 
 @pytest.mark.parametrize('settings', [{}, {'slide_along_own_links': True}], ids=['default', 'on'])
