@@ -1,4 +1,5 @@
 import enum
+import math
 from dataclasses import dataclass
 from statistics import fmean
 
@@ -15,9 +16,11 @@ class GraspTuning:
     when its closing torque would pass the force cap. A ``stand_speed_rad_s`` of 0 reads no such touch. A launch can
     start after the target rested at the request. Once the motor closed faster than ``stand_speed_rad_s`` in this close,
     a mean closing effort of such a launch above ``pressing_share`` of its torque cap also shows a touch, when the
-    closing torque would pass the force cap.
+    closing torque would pass the force cap. After a touch, the force cap follows the damping torque of the motor
+    through a low pass with the time constant ``damping_lag_s``.
 
-    The defaults are measured on one arm, except ``stand_speed_rad_s``, and ``pressing_share``, measured on two.
+    The defaults are measured on one arm, except ``stand_speed_rad_s``, ``pressing_share``, measured on two, and
+    ``damping_lag_s``, chosen in a simulation.
     """
 
     close_rate_per_s: float = 2.0  # full strokes per second; the motor then meets an object at about 10 rad/s
@@ -28,6 +31,7 @@ class GraspTuning:
     # In the mean of a launch, a motor that presses an object reports the cap, and a free motor reports its friction:
     # about 0.1 Nm, under a cap of 0.6 Nm.
     pressing_share: float = 2 / 3
+    damping_lag_s: float = 0.02  # a shake at 30 Hz passes this low pass at a quarter of its size
 
     def __post_init__(self) -> None:
         check_finite_positive(self.close_rate_per_s, 'close_rate_per_s')
@@ -36,6 +40,7 @@ class GraspTuning:
         check_finite_nonnegative(self.open_margin_rad, 'open_margin_rad')
         check_finite_nonnegative(self.stand_speed_rad_s, 'stand_speed_rad_s')
         check_finite_positive(self.pressing_share, 'pressing_share')
+        check_finite_positive(self.damping_lag_s, 'damping_lag_s')
 
 
 DEFAULT_GRASP = GraspTuning()
@@ -83,6 +88,7 @@ class Grasp:
         self._rest_at: float | None = None
         self._moved = False
         self._launch_efforts: list[float] | None = None  # the new readings of a launch after a rest; None before one
+        self._slow_damping = 0.0  # feedforward_and_damping through the low pass, since the touch
 
     def target(
         self,
@@ -98,8 +104,9 @@ class Grasp:
         """The target to send for ``request`` at time ``now``, with the motor at ``q`` and speed ``dq``, and its last
         ``effort``. None while the request does not close the gripper.
 
-        After a touch, the grasp caps the closing torque at ``hold_nm``; None sets no cap. In a launch, and while the
-        target rests before a touch, it caps it at the touch effort and at ``hold_nm``.
+        After a touch, the grasp caps the closing torque at ``hold_nm``; None sets no cap. The damping of a motor that
+        moves open can add to that torque for about ``damping_lag_s``. In a launch, and while the target rests before a
+        touch, the grasp caps the closing torque at the touch effort and at ``hold_nm``.
         """
         closing_sign, tuning = self._closing_sign, self._tuning
         margin = 0.0 if self._phase is _Phase.NOT_CLOSING else tuning.open_margin_rad
@@ -141,11 +148,22 @@ class Grasp:
             # Before the motor moved in this close, its friction under the launch cap can hold it.
             stalled = held != target and self._moved and (stands or pressed)
             if not launching and (stalled or self._pushes >= self._TOUCH_READINGS):
-                self._phase = _Phase.HELD
+                self._phase, self._slow_damping = _Phase.HELD, feedforward_and_damping
         if self._phase is _Phase.HELD:
-            target = held
+            target = capped_target(
+                closing_sign, q, target, kp, self._follow_damping(now, feedforward_and_damping), hold_nm
+            )
         elif launching or self._rest_at is not None:
             target = capped_target(closing_sign, q, target, kp, feedforward_and_damping, launch_cap_nm)
         self._steps = (self._steps[1], closing_sign * (target - self._sent))
         self._sent, self._sent_at = target, now
         return target
+
+    def _follow_damping(self, now: float, feedforward_and_damping: float) -> float:
+        """Move the slow damping to the reading ``feedforward_and_damping``, and return the damping for the hold cap."""
+        passed = 1 - math.exp((self._sent_at - now) / self._tuning.damping_lag_s)
+        self._slow_damping += passed * (feedforward_and_damping - self._slow_damping)
+        # The motor acts on a target late, so a cap at the last speed reading feeds a shake. That reading still limits
+        # a motor that closes or stands: the slow damping alone lets a motor that stops press past the cap.
+        slow, last = self._closing_sign * self._slow_damping, self._closing_sign * feedforward_and_damping
+        return self._closing_sign * max(slow, min(last, 0.0))
