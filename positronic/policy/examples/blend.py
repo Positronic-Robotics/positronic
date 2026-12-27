@@ -38,8 +38,9 @@ def doubt(base: Step) -> float:
 def play(weight: float | Callable[[Step], float], base: Scripted, manager: Scripted) -> list[Step | None]:
     blend = Blend(base, manager, weight=weight)
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
-        with closing(runtime.start(blend)) as run:
-            steps = [run.send(runtime.start_tick(None)) for _ in range(3)]
+        with closing(blend.run(runtime)) as run:
+            next(run)
+            steps = [run.send(runtime.start_tick()) for _ in range(3)]
     for step in steps:
         assert step is not None
         record = [step.outputs[name] for name in (CONTROL_SOURCE, CONTROL_USES, CONTROL_WEIGHT)]

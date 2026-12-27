@@ -59,6 +59,7 @@ help:
 	@echo "  make build-serve-<name>  Build a serving image: $(SERVE_IMAGES)"
 	@echo "  make build-serve-galaxea  Build the private Galaxea serving image (needs HF_TOKEN)"
 	@echo "  make build-serve-abc-dit  Build the private ABC-DiT serving image for yambox"
+	@echo "  make build-serve-ora  Build the private Ora serving image for two YAM arms"
 	@echo "  make build-openpi-base  Build positro/openpi-base from the openpi fork at OPENPI_REF"
 	@echo "  make build-molmospaces  Build the public MolmoSpaces eval image"
 	@echo "  make build           Build training, openpi and groot images"
@@ -183,6 +184,13 @@ push-serve-galaxea: $(if $(filter $(NEBIUS_REGISTRY_HOST)/%,$(GALAXEA_REPO)),neb
 ABC_DIT_REPO ?= $(NEBIUS_REGISTRY)/abc-dit-yam
 $(eval $(call SERVE_IMAGE,abc-dit,$(ABC_DIT_REPO)))
 push-serve-abc-dit: $(if $(filter $(NEBIUS_REGISTRY_HOST)/%,$(ABC_DIT_REPO)),nebius-login)
+
+# Ora goes to the private registry, built and pushed by hand. It is not in SERVE_IMAGES. ORA_KERNELS is a directory of
+# the GPU kernels that an earlier start compiled (Dockerfile.serve-ora).
+ORA_REPO ?= $(NEBIUS_REGISTRY)/ora-yam
+SERVE_BUILD_FLAGS_ora := $(if $(ORA_KERNELS),--build-context kernels=$(ORA_KERNELS))
+$(eval $(call SERVE_IMAGE,ora,$(ORA_REPO)))
+push-serve-ora: $(if $(filter $(NEBIUS_REGISTRY_HOST)/%,$(ORA_REPO)),nebius-login)
 
 build: build-training build-openpi build-groot build-dreamzero build-robolab
 

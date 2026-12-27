@@ -10,12 +10,13 @@ import numpy as np
 from positronic_model_server.spec import ARGS, NAME, VERSION, component, sequence
 
 from positronic import keys as obs_keys
+from positronic import telemetry
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Get
 from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.drivers.roboarm import RobotStatus
 from positronic.policy import keys as policy_keys
 from positronic.policy import training
-from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
+from positronic.policy.base import Obs, Policy, PolicyRun, Processor, Runtime, Step
 from positronic.policy.codecs import (
     ACTION,
     TASK_FIELD,
@@ -26,6 +27,7 @@ from positronic.policy.codecs import (
     SplitActionChunk,
     StateObservationCodec,
     TransformImages,
+    UnpackSamples,
 )
 from positronic.policy.codecs.base import CommandsPathCodec
 from positronic.policy.codecs.image import image_observation
@@ -43,6 +45,11 @@ from positronic.utils.lazy import OverlayMapping
 
 BIMANUAL_JOINTS_ACTION = 'bimanual_joints_action'
 BIMANUAL_CARTESIAN_ACTION = 'bimanual_cartesian_action'
+
+
+def value_only_stack(stack: Processor) -> Processor:
+    """Published v2 and v3 client stacks consume signal values, not timestamped samples."""
+    return Sequential(UnpackSamples(), stack)
 
 
 class _PackedArmActionsV1(CommandsPathCodec):
@@ -103,6 +110,7 @@ class PauseOnUnavailable(Policy):
             RobotStatus(value) is RobotStatus.AVAILABLE for name, value in obs.items() if obs_keys.is_robot_status(name)
         )
 
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         obs = yield
         while True:
@@ -277,6 +285,7 @@ class RTCScheduleV1(Policy):
             RTCSchedule(fps, call_after_sec, ConstantDuration()),
         )
 
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, infer: Callable[[Obs], Any]) -> PolicyRun:
         duration = self._latency_estimate.run()
         measured: float | None = None

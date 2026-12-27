@@ -8,7 +8,8 @@ Describe a local stack without creating episode state::
     from positronic.policy.sequential import Sequential
 
     definition = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=20))
-    episode = runtime.start(definition, infer)
+    episode = definition.run(runtime, infer)
+    next(episode)
     step = episode.send(obs)
 """
 
@@ -22,21 +23,22 @@ from functools import partial
 from math import inf
 from statistics import fmean
 from sys import maxsize
-from typing import Any, Self
+from typing import Any, Self, TypeVar
 
 import numpy as np
 from attr import asdict, dataclass, evolve
 from positronic_model_server.serialization import check_int_range
 from positronic_model_server.spec import ARGS, NAME, VERSION
 
-from positronic import keys
+from positronic import keys, telemetry, telemetry_keys
 from positronic.dataset.serializers import Serializers, expand_suffixed
 from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
+from positronic.policy.codecs import UnpackSamples
 from positronic.policy.episode_log import ARRAY_KINDS
-from positronic.policy.executor import check_synchronous_inference
+from positronic.policy.executor import _episode_executor, check_synchronous_inference
 from positronic.policy.keys import ACTION_FPS, END, OBS, PlanLog
 from positronic.utils import check_finite_nonnegative, check_finite_positive
 from positronic.utils.lazy import LazyDict, OverlayMapping
@@ -53,6 +55,7 @@ class EndOnField(Policy):
     WIRE_NAME = 'end_on_field'
     WIRE_VERSION = 1
 
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         obs = yield
         while True:
@@ -72,6 +75,27 @@ class EndOnField(Policy):
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
 
 
+T = TypeVar('T')
+
+
+def _timed_inference(
+    runtime: Runtime, infer: Callable[[Obs], T], sample_ns: int, span_name: str = telemetry_keys.SPAN_POLICY_SUBMIT
+) -> Callable[[Obs], T]:
+    """Stamp the call at entry, so the age includes time spent waiting for a worker."""
+    if not telemetry.enabled():
+        return infer
+    executor = _episode_executor(runtime)
+    if executor is None:
+        return infer
+
+    def call(obs: Obs) -> T:
+        age_ms = (executor._clock() - sample_ns) / 1e6
+        telemetry.set_span_attrs(span_name, **{telemetry_keys.ATTR_SAMPLE_AGE_MS: age_ms})
+        return infer(obs)
+
+    return call
+
+
 class HoldLatestCommands(Policy):
     """Poll for one set of commands at a time and emit it until the next reply replaces it.
 
@@ -88,9 +112,11 @@ class HoldLatestCommands(Policy):
         self._period_ns = max(1, round(1e9 / fps))
         self._synchronous = synchronous
 
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
         if self._synchronous:
             check_synchronous_inference(runtime)
+        span_name = telemetry.component_name(self) if self._synchronous else telemetry_keys.SPAN_POLICY_SUBMIT
         latest: Commands = {}
         pending: Answer[Sequence[Commands]] | None = None
         obs = yield
@@ -104,10 +130,11 @@ class HoldLatestCommands(Policy):
                 if now_ns >= next_poll_ns:
                     if pending is None and END not in latest:
                         request = OverlayMapping(obs, remove=OBS.TIME_KEYS)
+                        call = _timed_inference(runtime, infer, obs.get(policy_keys.OBS_TIME_NS, now_ns), span_name)
                         if self._synchronous:
-                            (latest,) = infer(request)
+                            (latest,) = call(request)
                         else:
-                            pending = runtime.submit(infer, request)
+                            pending = runtime.submit(call, request)
                     next_poll_ns = now_ns + self._period_ns
                 obs = yield Step(latest, next_poll_ns)
         finally:
@@ -348,8 +375,7 @@ class TrajectoryPlayer(Policy):
         the episode end cuts do not count.
         """
 
-        def __init__(self, runtime: Runtime) -> None:
-            self._runtime = runtime
+        def __init__(self) -> None:
             self._scheduled = 0
             self._sorted_late_ns: list[int] = []
             self._late_sum_ns = 0
@@ -419,8 +445,7 @@ class TrajectoryPlayer(Policy):
                 values[eval_keys.LATE_P90_MS] = self._percentile_of_sorted(self._sorted_late_ns, 0.9) / 1e6
                 values[eval_keys.LATE_MAX_MS] = self._sorted_late_ns[-1] / 1e6
                 values[eval_keys.GAP_MAX_MS] = self._gap_max_ns / 1e6
-            for name, value in values.items():
-                self._runtime.set_metadata(f'{eval_keys.SCHEDULE}.{name}', value)
+            telemetry.set_static(eval_keys.SCHEDULE, values)
 
         @staticmethod
         def _percentile_of_sorted(values: Sequence[int], fraction: float) -> float:
@@ -443,17 +468,19 @@ class TrajectoryPlayer(Policy):
             obs, add=LazyDict({}, {self._plan_key: partial(self._remaining_plan, tuple(plan), current, now_ns)})
         )
 
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
+        unpack = UnpackSamples()
         plan: deque[TrajectoryPlayer._Waypoint] = deque()
         current_wp: TrajectoryPlayer._Waypoint | None = None
         inner_resume_at_ns = 0
         recovering = False
-        stats = self._Stats(runtime) if self._record_stats else None
+        stats = self._Stats() if self._record_stats else None
         obs = yield
         while True:
             now_ns = obs[OBS.TIME_NS]
             planned = None
-            if not recovering and self._need_recover(obs):
+            if not recovering and self._need_recover(unpack.encode(obs)):
                 plan.clear()
                 current_wp = None
                 inner_resume_at_ns = now_ns
@@ -521,13 +548,13 @@ class Periodic(Policy):
         self._fps = fps
         self._obs_time_key = obs_time_key
 
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
         obs = yield
         origin_ns = next_sample_ns = obs[OBS.TIME_NS]
         period_ns = (1 / self._fps) * 1e9
         next_index = 0
         sample: Obs = {}
-        sample_observed_ns: int | None = None
         while True:
             now_ns = obs[OBS.TIME_NS]
             sampling = now_ns >= next_sample_ns
@@ -535,7 +562,6 @@ class Periodic(Policy):
                 index = max(next_index, int((now_ns - origin_ns) / period_ns))
                 sampled = OverlayMapping(obs, remove=(*OBS.TIME_KEYS, policy_keys.REPLAN_NOW))
                 sample = {**deepcopy(dict(sampled)), policy_keys.SAMPLE_INDEX: index, self._obs_time_key: now_ns}
-                sample_observed_ns = runtime.observed_ns
                 next_index = index + 1
                 next_sample_ns = origin_ns + round(next_index * period_ns)
             step = Step({}, next_sample_ns)
@@ -544,14 +570,10 @@ class Periodic(Policy):
                 if policy_keys.REPLAN_NOW in obs:
                     current[policy_keys.REPLAN_NOW] = obs[policy_keys.REPLAN_NOW]
                 inner_obs = OverlayMapping(sample, add=current)
-                step_observed_ns = runtime.observed_ns
-                runtime.observed_ns = sample_observed_ns
                 try:
                     result = inner.send(inner_obs)
                 except StopIteration as end:
                     return end.value
-                finally:
-                    runtime.observed_ns = step_observed_ns
                 if result is None:
                     raise TypeError('Periodic requires its inner run to yield a Step')
                 resume_at_ns = (
@@ -711,8 +733,7 @@ class _PlanRecord:
     rows.
     """
 
-    def __init__(self, runtime: Runtime):
-        self._runtime = runtime
+    def __init__(self) -> None:
         self._steps: int | None = None
 
     @staticmethod
@@ -761,7 +782,7 @@ class _PlanRecord:
         if chunk:
             self._steps = self._steps or len(chunk)
             values |= self._chunk_values(chunk, self._steps)
-        self._runtime.record(PlanLog.NAME, values)
+        telemetry.append(PlanLog.NAME, values)
 
 
 class InferenceSchedule(Policy):
@@ -777,7 +798,7 @@ class InferenceSchedule(Policy):
     episode metadata; recovery intent is retained until a call can carry it.
     Replanning ignores predictions from earlier calls while letting those calls finish.
     Each accepted call carries a per-run ``call_id`` and unreported completions in ``call_timings``.
-    Each answer that a run reads records the series of ``policy_keys.PlanLog`` with ``runtime.record``.
+    Each answer that a run reads records the series of ``policy_keys.PlanLog`` with ``telemetry.append``.
     """
 
     WIRE_NAME = 'inference_schedule'
@@ -843,9 +864,10 @@ class InferenceSchedule(Policy):
                 add={policy_keys.CALL_ID: self.next_call_id, policy_keys.CALL_TIMINGS: self._timings},
                 remove=OBS.TIME_KEYS,
             )
+            call = _timed_inference(self._runtime, infer, observation_time_ns)
             self._pending.append(
                 self._PendingCall(
-                    answer=self._runtime.submit(infer, obs),
+                    answer=self._runtime.submit(call, obs),
                     observation_time_ns=observation_time_ns,
                     call_id=self.next_call_id,
                 )
@@ -864,11 +886,12 @@ class InferenceSchedule(Policy):
             for call in self._pending:
                 call.answer.cancel()
 
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands] | None]) -> PolicyRun:
         duration = self._latency_estimate.run()
         timing = self._request_timing.run()
         calls = self._CallQueue(runtime)
-        record_plan = _PlanRecord(runtime)
+        record_plan = _PlanRecord()
         first_valid_call_id = 0
         previous: Trajectory | None = None
         skipped = 0
@@ -902,7 +925,7 @@ class InferenceSchedule(Policy):
                         replan = False
                     except QueueFull:
                         skipped += 1
-                        runtime.set_metadata(policy_keys.SKIPPED_SAMPLES, skipped)
+                        telemetry.set_static(policy_keys.SKIPPED_SAMPLES, skipped)
                     timing.update_after_attempt(obs.get(self._obs_time_key), now_ns, pending=bool(calls))
                 if update is not None and now_ns >= update.end_ns:
                     update = Trajectory([], update.start_ns, update.fps, update.start_ns)

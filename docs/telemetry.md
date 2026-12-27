@@ -54,7 +54,7 @@ Each span has a level, and a process records the spans at or below its active le
 | Level | Records | Rate on a real robot |
 |---|---|---|
 | `call` | the pass, each episode, reset and policy call, with their spans: `eval.pass`, `episode`, `reset`, `policy.submit`, `policy.prepare`, `policy.encode` of a call, `policy.infer`, `wire.send`, `wire.recv`, the `record.io` that opens and closes the episode's writer | a few spans per policy call |
-| `step` | also the spans of each control step: `harness.step`, one `<processor>` span per processor per step, `record.io` of each append at a step, `step.record_wait_ms` of the samples between steps, `driver.command`, the client `env.step` and `materialize` | hundreds of spans per second |
+| `step` | also the spans of each control step: `harness.step`, one `<processor>` span per traced resumption, `record.io` of each append at a step, `step.record_wait_ms` of the samples between steps, `driver.command`, the client `env.step` and `materialize` | hundreds of spans per second |
 
 `POSITRONIC_TELEMETRY_LEVEL` names the level, `call` or `step`, and each process that a run spawns inherits it.
 Unset, `--timing` records at `step`, because the report reads the step spans. The sidecar that a recording run
@@ -63,18 +63,48 @@ interpreter lock, so the step spans add latency to the control loop. A profiling
 `POSITRONIC_TELEMETRY_LEVEL=step`. A name that is not a level stops the run.
 
 A span above the level returns one shared inert span: the helper builds no attributes and queues nothing for
-export. Instrumented code gives a span that opens once per control step, or more often, the level `telemetry.Level.STEP`, the
-second positional argument of each helper;
-every other span takes the default, `CALL`. A span at `call` that opens inside an unrecorded step span parents to
+export. Spans that open once per control step or more often use `telemetry.Level.STEP`. Other spans take the
+default, `CALL`. A span at `call` that opens inside an unrecorded step span parents to
 the innermost anchor, for example the episode. The env server of a simulation writes its own file with its own
 writer, and it records every span at both levels.
 
-The recording stack is not a default dependency: it ships in the `telemetry` extra
+Built-in processors decorate `run` with `@telemetry.instrument(profile=telemetry.Level.STEP)`. Custom processors can
+opt in with the same decorator. Each `send` or `throw` gets a span named for the concrete processor class.
+Priming and time suspended at a yield are excluded.
+
+The span exporter is not a default dependency: it ships in the `telemetry` extra
 (`uv sync --extra telemetry`, or `pip install positronic[telemetry]`), which the dev dependency group pulls in,
 so a checkout has it. `--timing` raises without it and names the extra. A recording run without it warns and
 records no spans, because a run delivers episodes and the sidecar is not one. The RoboLab image ships the repo
 and resolves its dependencies at run time, so a timed eval inside it names the extra on the invocation itself:
 `uv run --extra telemetry positronic eval run … --timing`.
+
+## Scopes and recording
+
+`telemetry.records_to(recorder)` binds one destination for `telemetry.append(name, value)` and
+`telemetry.set_static(name, value)`. Both operations use the current scope and do nothing without a recorder.
+Submitted calls inherit the scope and recorder at submission.
+
+The [harness](../positronic/policy/DESIGN.md#recording-and-logging) binds an `EpisodeLog`. `append` adds a
+timestamped sample to a series. `set_static` keeps the latest value without a timestamp or a copy. Do not
+mutate it after publishing; publish a new value instead. Without a dataset writer, profiling uses a log
+that keeps only static values and ignores series.
+
+`with telemetry.scope('base'):` prefixes series and static names and labels spans with a `scope` attribute. Nested scopes
+join with dots. `with telemetry.scope(None):` starts at the root, for example when a model server records a
+session under its own field names. Exiting restores the enclosing scope. Span names stay unchanged. Set `scope`
+on a generator's decorator rather than holding a context manager open across a yield:
+
+```python
+@telemetry.instrument(profile=telemetry.Level.STEP, scope='model')
+def predict(obs):
+    prediction = model(obs)
+    telemetry.append('confidence', prediction.confidence)
+    return prediction
+```
+
+Under `base`, each call appends to `base.model.confidence` and its `predict` span carries `scope=base.model`.
+Omit `profile` to keep just the scope. Omit `scope` to profile without adding a prefix.
 
 ## File layout
 
@@ -110,14 +140,14 @@ The span names are the contract:
 | Span | Parent | Attributes | Measures |
 |---|---|---|---|
 | `eval.pass` | root | `run.id`, policy name | one eval sweep (its wall is `W_pass`) |
-| `episode` | `eval.pass` | `episode.index` + the trial's flat `params` keys; `inference.policy.*`, the scalar fields of the policy's recorded metadata, at start and again before the policy cleanup; at end `episode.steps`, `episode.virtual_s`, `episode.steps_late_ge_<N>ms`, `episode.encodes`, `episode.encodes_gt_<N>ms`, `episode.encodes_sum_ms`, `episode.frame_reads`, `episode.frame_reads_wait_ge_<N>ms`, `episode.frame_reads_wait_sum_ms`, `episode.frames_driver_timed`, `episode.frames_driver_ge_<N>ms`, `episode.frames_driver_sum_ms`, `episode.waypoints.hold_sum_ms`, `episode.waypoints.hold_max_ms` | one rollout's wall |
+| `episode` | `eval.pass` | `episode.index` + the trial's flat `params` keys; `inference.policy.*`, the scalar fields of the policy's recorded metadata, at start and again before the policy cleanup; at end `episode.steps`, `episode.virtual_s`, `episode.steps_late_ge_<N>ms`, `episode.encodes`, `episode.encodes_gt_<N>ms`, `episode.encodes_sum_ms`, `episode.frame_reads`, `episode.frame_reads_wait_ge_<N>ms`, `episode.frame_reads_wait_sum_ms`, `episode.frames_driver_timed`, `episode.frames_driver_ge_<N>ms`, `episode.frames_driver_sum_ms` | one rollout's wall |
 | `reset` | `episode` | — | scene reset (the harness readying the rig + the producer publishing what it drew) |
 | `env.step` | `episode` | — | the client-observed env step (materialisation included) |
 | `materialize` | `env.step` | — | client-side observation assembly (shared-memory image alloc + camera copies) |
 | `record.io` | `episode` | — | the recorder's serialize + append, at a step and at the open and close of the recording. A sample between two steps records no span: the next `harness.step` carries its time as `step.record_wait_ms` |
-| `harness.step` | `episode` | `step.late_ms`, `step.observe_ms`, `step.policy_ms`, `step.emit_ms`, `step.read_ms.<signal>`, `step.convert_ms.<signal>`, `step.frame_wait_ms.<signal>`, `step.frame_driver_ms.<signal>`, `step.gc_wait_ms`, `step.gc_ms`, `step.gc_generation`, `step.record_wait_ms` | one harness step: it reads the observations, calls the policy and emits the commands |
+| `harness.step` | `episode` | `step.late_ms`, `step.observe_ms`, `step.policy_ms`, `step.emit_ms`, `step.read_ms.<signal>`, `step.convert_ms.<signal>`, `step.signal_age_ms.<field>`, `step.frame_wait_ms.<signal>`, `step.frame_driver_ms.<signal>`, `step.gc_wait_ms`, `step.gc_ms`, `step.gc_generation`, `step.record_wait_ms` | one harness step: it reads the observations, calls the policy and emits the commands |
 | `<processor>` (the class name in snake case) | `harness.step`, or the processor that calls it | — | one call of one processor in the policy stack |
-| `policy.submit` | the processor span that submits the call | `obs.age_ms`; `charged_ms` in a sim that charges server time | one call on a worker thread |
+| `policy.submit` | the processor span that submits the call | `inference.sample_age_ms` for scheduled inference; `charged_ms` in a sim that charges server time | one call on a worker thread |
 | `policy.infer` | a processor span | `served.<name>` from the answer's `timing`; `wire.uplink_ms`, `wire.downlink_ms`, `wire.network_ms`; `wire.sent_alone` | one real inference round-trip, client-side image compression excluded (a scheduler replay gets none) |
 | `wire.send` | `policy.infer` | `wire.bytes`; `wire.new_connection`; on the first send of a connection, `wire.endpoint` (the URL that the client dialed) and `wire.connect_ms` (the time of that dial) | the send of one request |
 | `wire.recv` | `policy.infer` | — | the wait for one answer, from the end of its send |
@@ -151,6 +181,8 @@ A `harness.step` span holds the durations of one step in milliseconds, and one c
 - `step.observe_ms`: the time to read all observations. `step.read_ms.<signal>` is one receiver's read.
   `step.convert_ms.<signal>` is the serializer and the copy of a new message, and is absent when no new
   message arrived.
+- `step.signal_age_ms.<field>`: time from emission to the decision for each observation field with a known
+  emission time. Fields from one delivery share a timestamp. Reusing the delivery increases its age.
 - `step.frame_wait_ms.<signal>` and `step.frame_driver_ms.<signal>`: the two parts of the age of a camera frame
   when the step reads it. Their sum is the age of the frame. `step.frame_wait_ms` is the time from the driver's
   hand-off (the frame's `emitted` time) to the read, on the clock of the policy runtime. The step records it again
@@ -193,8 +225,9 @@ uv run python -c "import sys,numpy as np;from positronic import telemetry as t, 
 
 ### Reading holds and observation age
 
-The `episode` span carries `episode.waypoints.hold_sum_ms` and `episode.waypoints.hold_max_ms` when a
-`TrajectoryPlayer` plays the trajectories of the policy. A hold is the time from the end of the plan to the first
+The `episode` span and dataset use the same `inference.policy.eval.schedule.*` names for `TrajectoryPlayer`
+statistics, including `hold_sum_ms` and `hold_max_ms`. The timing report also reads legacy spans with the
+`episode.waypoints.*` prefix. A hold is the time from the end of the plan to the first
 command of the next chunk. During a hold the arm keeps its last target. The wait for the first chunk does not
 count, and a hold that the episode end cuts does not count. The hold share of a rollout is
 `hold_sum_ms / 1000 / episode.virtual_s`.
@@ -204,16 +237,18 @@ The `charged_ms` of a `policy.submit` span is the episode time that the call cos
 submission to completion for a server that reports none. The span's duration also holds the wait at the server, and
 `charged_ms` does not.
 
-The `obs.age_ms` of a `policy.submit` span is the time from the emission of a camera frame to the start of the
-call. The frame is the newest frame of each camera that the harness reads, and with several cameras the oldest of
-them. A remote deployment puts each of these cameras on the wire, and the server drops the cameras that its model does
-not use. So a slow camera that the model does not use still sets the age. A camera that a local codec drops before
-inference also sets the age.
-The harness reads both times on the policy runtime clock. On a real rig it is the monotonic clock of the host.
-In a simulation it is the world clock, so the age is simulated time and excludes the wall time of the simulator.
-The age uses the capture time in `Runtime.observed_ns` when the call is submitted. The harness sets it for each
-step. When `Periodic` reuses a sample on an answer wake-up, it also reuses its capture time. An observation with
-no camera gives no value.
+For dashboards using `obs.age_ms`, separate stale sensor data from delays inside the policy:
+
+- On `harness.step`, compare `step.signal_age_ms.<field>` across signals at the same decision. This measures
+  what the policy received, not which fields the model used.
+- On `policy.submit`, `inference.sample_age_ms` measures time from selection of the observation to the start
+  of scheduled inference, including sample reuse and worker queueing. Without a separate sampling time,
+  selection is the decision that issued the request. Synchronous `HoldLatestCommands` reports this on its
+  processor span at `step` level. Unrelated worker calls have no sample age.
+
+Both use the episode clock: host monotonic time on a rig and world time in simulation. Neither includes
+camera capture-to-emission latency. A call can reuse an earlier decision's sample, so do not add the ages
+from the submitting step and call unless that step selected the sample.
 
 ### Reading late steps and slow encodes
 

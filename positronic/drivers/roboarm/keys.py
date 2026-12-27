@@ -71,11 +71,18 @@ MAX_GRIPPER_POINT_SPEED = 'max_gripper_point_speed'
 # Whether an arm's guard stops each joint move before two parts of the arm come too close, and the parts fixed to the
 # arm that its guard checks, each a dumped ``guard.Attachment``.
 CLIP_SELF_COLLISION = 'clip_self_collision'
+# The gap in m that an arm's guard keeps to each part of the other arm of a pair. None keeps no gap.
+ARM_GAP = 'arm_gap'
 ATTACHMENTS = 'attachments'
 # Whether a side of the box of an arm's guard takes only the part of a move toward it, so that the arm goes on along the
 # side, else it stops or slows the whole move.
 SLIDE_ALONG_SIDES = 'slide_along_sides'
 # The most speed at which a part of an arm that slides nears a side, in 1/s of its distance to the side.
 SLIDE_APPROACH_PER_S = 'slide_approach_per_s'
+# Whether two parts of an arm at the limit of their clearance take only the part of a move toward each other, so that
+# the arm goes on along its own link, else they stop the whole move.
+SLIDE_ALONG_OWN_LINKS = 'slide_along_own_links'
+# The lowest and the highest angle in radians that an arm lets a target of joint 1 have, where the user set them.
+JOINT1_RANGE = 'joint1_range'
 # Whether an arm's guard holds the gripper at a side by the hulls of its meshes, else by its capsules.
 GRIPPER_HULLS = 'gripper_hulls'

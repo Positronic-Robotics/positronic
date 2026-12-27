@@ -157,7 +157,7 @@ One algorithm may drive several robots at once.
   together with the time it wants to be called next.
 - Several runs of the same definition can exist independently, each remembering
   its own episode.
-- The runtime starts a run and prepares it to receive input. Each resumption
+- The caller primes a run to receive its first input. Each resumption
   supplies an input and gets an output back.
 - The framework receives a complete policy definition, creates one runtime per
   episode, and starts the policy. The definition resolves its own dependencies;
@@ -194,10 +194,11 @@ the run processes an observation and returns control to the framework.
   counts as a timeout, and an env's own end in the same framework iteration
   ends the episode in its place. A run around another run returns what that
   run returned.
-- Observations contain the latest available sensor values, task, and rig descriptor.
-  They form a read-only snapshot: later sensor updates must not change an earlier
-  input. `obs[OBS.TIME_NS]` and `obs[OBS.TICK]` give the decision's episode time and
-  zero-based tick, even for an older `Periodic` sample. Neither goes to the model.
+- Each observation is a read-only snapshot of the latest sensor values, task and rig descriptor.
+  Sensor values carry their emission and receipt times on the episode clock when known.
+  Later updates must not change an earlier snapshot.
+- `obs[OBS.TIME_NS]` and `obs[OBS.TICK]` give the decision's episode time and zero-based tick,
+  even for an older `Periodic` sample. Neither goes to the model.
 - Returned commands are emitted towards the robot driver immediately.
 - Observations and commands are named channels. A channel value can be
   of any type, structured or unstructured (a robot command, an image).
@@ -230,7 +231,7 @@ real latency.
 - Submitted functions must not mutate the run's episode state. Their inputs
   must also remain unchanged until the call finishes. The framework does not
   enforce this restriction; callers must copy buffers they need to reuse.
-- A submitted function may call `runtime.record` but no other runtime method.
+- Submitted functions inherit the telemetry context but must not call runtime methods.
 - Submission returns an answer handle. The run can check it without waiting
   when it next has control. Reading a result before it is available on the
   episode clock raises an error.
@@ -298,8 +299,8 @@ its run directly.
 
 A processor reports metadata about its definition, and writes episode values with
 `runtime.set_metadata(name, value)`. Each write copies its input and replaces the named value.
-It appends values to series of the episode with `runtime.record(name, value)`, as
-[Recording and logging](#recording-and-logging) says.
+For diagnostics, `telemetry.append(name, value)` appends to an episode series and `telemetry.set_static(name, value)`
+replaces a scoped static value. See [Recording and logging](#recording-and-logging).
 
 ### Remote policies
 
@@ -364,9 +365,10 @@ Writing is synchronous and may slow execution. An episode's answer waits for rec
 The harness stores episode metadata with the policy definition metadata before policy cleanup.
 
 A run, or a function that it submitted, appends a value to a series of the episode with
-`runtime.record(name, value)`. The call returns at once on any thread. A value is a number, a bool, a str, bytes, a
-numeric array of one dimension and one length per series, or a flat mapping of those, which makes one series for
-each key. The harness records the series as `policy.log.<name>`, with the timelines of a policy output, stamped at
+`telemetry.append(name, value)`. The harness binds the episode log while running the policy. Without a
+recorder the call does nothing. A value is a number that fits 64 bits, a bool, a str, bytes, a numeric array
+of one dimension and one length per series, or a flat mapping of at most 64 such values, one series per key.
+The harness records the series as `policy.log.<name>`, with the timelines of a policy output, stamped at
 the call. A selector source adds its name: `policy.log.<source>.<name>`. A component names its series by its role,
 and records its own values. `RemotePolicy` and `RoboarenaPolicy` record each call under `call.`: its timing, the
 answer as the wire carried it, and a digest of the request ([call records](../offboard/README.md#call-records)).
@@ -375,16 +377,22 @@ time of its first step, the chunk length, and each numeric command value of the 
 its steps, made flat, with the step count of the first chunk of the run. An output name is not `log` and does not
 start with `log.`.
 
-The log is best effort, and it adds no failure path. The runtime queues a bounded number of bytes, and a full queue
+Series are best effort. The episode log queues a bounded number of bytes without waiting for the writer. A full queue
 drops the new value. The harness moves the queued values into the recording on its control thread, for a bounded
 time in each pass of its loop, and moves the rest at the episode end. The log rejects a value of another type, such
 as an image, and a value that the recording refuses, such as an array of a new length. The static items
 `policy_log.dropped` and `policy_log.rejected` count both by series, and `policy_log.version` is the version of the
 names and timelines of the log. A value that a call records after the recording closed is lost.
 
-Timing is part of logging: framework spans cover processor resumptions, codecs,
-and submitted jobs, with parent-child links. The outermost processor span times
-the whole policy call; suspended generators keep no span open. Background jobs
+`telemetry.set_static(name, value)` replaces the value under that name without a timestamp or an event queue.
+Do not mutate a published value. The harness includes these values in `inference.policy`. When profiling
+without a dataset writer, the episode log ignores series but retains static values for the episode span.
+It takes the final snapshot before cleanup, so publish updates as the run progresses, not only in `finally`.
+Static telemetry does not declare requirements or pose frames.
+
+Profiling is independent of recording. Spans cover instrumented processor resumptions, codecs and
+submitted jobs, with parent-child links. A scope identifies the same computation across resumptions;
+each resumption gets a separate span. Suspended generators keep no span open. Background jobs
 remain children of the call that submitted them. These are wall-clock timings,
 independent of simulation charging. Parent durations include synchronous children
 and should not be added to them.
@@ -423,7 +431,7 @@ ProcessorRun = TypeAliasType(
 PolicyRun = ProcessorRun[Obs, Step, PolicyEnd]
 ```
 
-The runtime primes a generator to its first yield, which must be `None`.
+The caller primes a generator with `next(run)`.
 After that, sending an input returns its next output. A policy run must yield
 a step for each observation, or return its `PolicyEnd`.
 
@@ -431,7 +439,8 @@ a step for each observation, or return its `PolicyEnd`.
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
 processors. The harness records each outermost output under `policy.<name>`, timestamped at the decision
 before commands are emitted. The `policy.` prefix is reserved for these outputs and the policy log in recordings.
-A value that only the episode reads goes to `runtime.record`.
+For diagnostics that no processor reads, use `telemetry.append` for a timestamped series or
+`telemetry.set_static` for one value per episode.
 An output whose value is a mapping fails the step.
 Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
@@ -519,24 +528,16 @@ class Answer(ABC, Generic[T]):
 ### The runtime
 
 The harness scopes the rollout's discard signal to the call that starts the policy. Direct callers can
-wrap `runtime.start(policy)` in `with cancel_opening_if(discarded):` from `positronic.utils.opening`.
+wrap `next(run)` in `with cancel_opening_if(discarded):` from `positronic.utils.opening`.
 During startup, nested policies share that recording's signal. A startup wait can obtain it with
 `opening_cancellation()`. The signal expires when the policy first yields or startup raises.
 
-Add `executor.start_tick(observed_ns)` to each outer observation. `observed_ns`
-is the oldest camera frame's emission time on the episode clock, or `None` if unknown.
+Add `executor.start_tick()` to each outer observation for its decision time and tick.
 
 ```python
 # One runtime shared by the runs in an episode.
 class Runtime(ABC):
     def set_metadata(self, name: str, value: Any) -> None: ...
-
-    # Append a value to the episode's series `name`. Any thread may call it.
-    def record(self, name: str, value: Any) -> None: ...
-
-    def start(
-        self, processor: Processor[InputT, OutputT, ReturnT], /, *args: Any, **kwargs: Any
-    ) -> ProcessorRun[InputT, OutputT, ReturnT]: ...
 
     def submit(
         self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
@@ -594,7 +595,7 @@ class Codec:
 `encode` and the wrapped function receive read-only mappings, not private dictionaries. A codec can return
 its input or a lazy view of it. Materialize a dictionary only where needed, for example at serialization.
 
-For example, `runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20)), infer)`
+For example, priming `Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20)).run(runtime, infer)`
 passes the inference callable into the scheduler, and the scheduler's live run
 into `TrajectoryPlayer`. The caller sends observations to the returned run.
 

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from positronic.drivers.roboarm.motion import Motion, quintic_time, travel_s
+from positronic.drivers.roboarm.motion import Motion, quintic_time, travel_s, turned_step_range
 
 ONES = np.ones(3)
 
@@ -53,3 +53,20 @@ def test_a_travel_takes_the_time_of_the_joint_that_travels_farthest_at_the_speed
 
 def test_a_short_travel_takes_the_least_time():
     assert travel_s(np.zeros(3), np.array([0.0, 0.06, 0.0]), speed=0.6, least_s=1.0) == 1.0
+
+
+def test_a_step_that_a_check_turns_stays_in_the_joint_range_and_the_bounds_and_may_always_rest():
+    sk = pytest.importorskip('shared_kinematics')
+    motion = {'max_speed': ONES, 'max_accel': np.full(3, 10.0), 'lower': -ONES, 'upper': ONES, 'max_dt': 0.1}
+    bounds = sk.RateLimiter(sk.RateLimits(**motion)).step_bounds(np.zeros(3), np.array([0.5, 0.0, 0.0]), 0.01)
+    joint_range = -ONES, ONES
+    # Joint 1 moves at 0.5 rad/s, joint 2 is at its limit, and the step takes joint 3 past its range
+    asked, sent = np.array([0.004, 0.0, 0.3]), np.array([0.0, 1.0, 1.0])
+
+    least, most = turned_step_range(asked, sent, joint_range, None)
+    np.testing.assert_allclose(least, [-1.0, -2.0, -2.0])
+    np.testing.assert_allclose(most, [1.0, 0.0, 0.3])
+
+    least, most = turned_step_range(asked, sent, joint_range, bounds)
+    np.testing.assert_allclose(least, [0.0, -0.001, -0.001])
+    np.testing.assert_allclose(most, [0.006, 0.0, 0.3])

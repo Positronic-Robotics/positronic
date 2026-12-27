@@ -39,6 +39,7 @@ from positronic.utils.lazy import OverlayMapping
 from .base import Obs, Policy, PolicyRun, Processor, Runtime, Step
 from .codecs import PolicyCommandError
 from .codecs.action import JointPositionAction
+from .compatibility import value_only_stack
 from .executor import ExecutionRuntime, _episode_executor, report_server_time
 from .needs import Needs, joined_needs_entry, stated_needs
 from .sequential import Sequential
@@ -215,7 +216,7 @@ def call_log_fields(runtime: Runtime, call_id: int | None = None) -> cabc.Iterat
     try:
         yield fields
     except Exception as failure:
-        runtime.record(policy_keys.CallLog.NAME, {**fields, policy_keys.CallLog.ERROR: repr(failure)})
+        telemetry.append(policy_keys.CallLog.NAME, {**fields, policy_keys.CallLog.ERROR: repr(failure)})
         raise
     if executor is not None:
         fields[policy_keys.CallLog.ANSWERED_NS] = executor._clock()
@@ -239,7 +240,7 @@ class _RecordedInference:
         with call_log_fields(self._runtime, obs.get(policy_keys.CALL_ID)) as fields:
             trip = round_trip(self._session, obs, self._compress_images, self._jpeg_quality)
         self.answered_session_id = self._session.session_id
-        self._runtime.record(policy_keys.CallLog.NAME, {**fields, **self._answered(obs, trip)})
+        telemetry.append(policy_keys.CallLog.NAME, {**fields, **self._answered(obs, trip)})
         return trip.reply.result
 
     def _answered(self, obs: cabc.Mapping[str, Any], trip: RoundTrip) -> dict[str, Any]:
@@ -272,7 +273,7 @@ class RemotePolicy(Policy):
     the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. The
     declared stack gets an observation of ``keys.travels_on_ask`` only where those needs name it. Where those needs
     name a camera, it gets only the cameras that they name. A server that states usage gives the totals of its latest
-    answer as ``USAGE``. Each call records the series of ``policy_keys.CallLog`` with ``runtime.record``.
+    answer as ``USAGE``. Each call records the series of ``policy_keys.CallLog`` with ``telemetry.append``.
     ``wait_for_server`` waits for the server without a session.
     """
 
@@ -343,6 +344,7 @@ class RemotePolicy(Policy):
         unasked = [name for name in on_ask if name not in asked.observations]
         return OverlayMapping(obs, remove=unasked) if unasked else obs
 
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
         session = self._client.new_session(args=args, kwargs=kwargs)
         del args, kwargs
@@ -384,8 +386,8 @@ class RemotePolicy(Policy):
 
             recorded_usage = None
             infer = _RecordedInference(runtime, session, compress_images, self._jpeg_quality)
-            run = execution.start(stack, infer)
-            obs = yield
+            run = value_only_stack(stack).run(execution, infer)
+            obs = yield next(run)
             while True:
                 try:
                     step = run.send(self._without_unasked(obs, asked))
@@ -409,7 +411,7 @@ class RemotePolicy(Policy):
                     # Each answer carries the totals so far, so the latest one holds what the episode spent.
                     if (usage := session.usage) != recorded_usage:
                         recorded_usage = usage
-                        runtime.set_metadata(policy_keys.USAGE, recorded_usage)
+                        telemetry.set_static(policy_keys.USAGE, recorded_usage)
                 obs = yield step
         finally:
             self._close_stack(execution, run)

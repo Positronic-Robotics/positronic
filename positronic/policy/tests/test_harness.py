@@ -62,8 +62,8 @@ from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
 from positronic.policy import harness as harness_module
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Runtime, Step
-from positronic.policy.codecs import ChangeEEFrame, Metadata, PolicyCommandError, SelectObservationFields
+from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Runtime, Sample, Step
+from positronic.policy.codecs import ChangeEEFrame, Metadata, PolicyCommandError, SelectObservationFields, UnpackSamples
 from positronic.policy.dagger import MANAGER, Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
@@ -98,9 +98,10 @@ class StubPolicy(Policy):
         self.observations = []
 
     def run(self, runtime) -> PolicyRun:
+        unpack = UnpackSamples()
         obs = yield
         while True:
-            self.observations.append(obs)
+            self.observations.append(unpack.encode(obs))
             obs = yield Step(
                 {keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}, obs[OBS.TIME_NS] + 100_000_000
             )
@@ -128,7 +129,7 @@ class RemoteStubPolicy(StubPolicy):
         answer = [{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]
         reply = Mock(return_value=Reply(answer, b''))
         session = Mock(infer_reply=reply, served_timing={}, wire_timing={}, sent_alone=True)
-        return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)).run(
+        return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10), UnpackSamples()).run(
             runtime,
             lambda obs: cast(list[dict[str, Any]], round_trip(session, obs, compress_images=False).reply.result),
         )
@@ -205,7 +206,8 @@ def observed_harness():
             receiver._bind(physical_receiver)
         harness.deadline_ns._bind(Trace(world.clock), clock=world.clock)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-        policy_run = runtime.start(Observe())
+        policy_run = Observe().run(runtime)
+        next(policy_run)
         step = partial(
             harness._step, frozenset(), frozenset(), Needs(), runtime, policy_run, None, _GcSteps(harness._gc)
         )
@@ -230,7 +232,7 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     assert set(first) == {keys.WRIST_IMAGE, POSITION, keys.DESCRIPTOR, delivery, *OBS.TIME_KEYS}
     assert first[OBS.TIME_NS] == first[OBS.TICK] == 0
     assert first[keys.DESCRIPTOR] == 'test'
-    np.testing.assert_array_equal(first[keys.WRIST_IMAGE], [1, 2])
+    np.testing.assert_array_equal(first[keys.WRIST_IMAGE].value, [1, 2])
     assert all(serializer.call_count == 1 for serializer in serializers.values())
 
     step()
@@ -240,7 +242,7 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     emitters[keys.WRIST_IMAGE].emit(frame)
     step()
     repeated = calls[-1]
-    np.testing.assert_array_equal(repeated[keys.WRIST_IMAGE], first[keys.WRIST_IMAGE])
+    np.testing.assert_array_equal(repeated[keys.WRIST_IMAGE].value, first[keys.WRIST_IMAGE].value)
     assert repeated[delivery] > first[delivery]
 
     frame[:] = [4, 5]
@@ -248,9 +250,9 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     step()
     current = calls[-1]
     assert current[OBS.TIME_NS] == current[OBS.TICK] == 0
-    assert current[POSITION] == 3
-    np.testing.assert_array_equal(current[keys.WRIST_IMAGE], [4, 5])
-    np.testing.assert_array_equal(first[keys.WRIST_IMAGE], [1, 2])
+    assert current[POSITION] == Sample(3, 0, 0)
+    np.testing.assert_array_equal(current[keys.WRIST_IMAGE].value, [4, 5])
+    np.testing.assert_array_equal(first[keys.WRIST_IMAGE].value, [1, 2])
     assert serializers[keys.WRIST_IMAGE].call_count == 3
     assert serializers[POSITION].call_count == 1
 
@@ -264,12 +266,58 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     assert serializers[POSITION].call_count == 1
 
 
-def test_stamping_the_decision_does_not_read_an_unused_image(observed_harness: tuple, monkeypatch: pytest.MonkeyPatch):
+def test_policy_gets_the_message_times_across_reads_and_serialized_fields(observed_harness: tuple):
+    world, _, emitters, _, calls, step = observed_harness
+    clock = cast(VirtualClock, world.clock)
+    emitters[keys.WRIST_IMAGE].emit(np.array([1]))
+    clock.advance_to_ns(15)
+    emitters[POSITION].emit({'': 2, '.extra': 3})
+    clock.advance_to_ns(23)
+    step()
+    first = calls[-1]
+    assert first[OBS.TIME_NS] == 23
+    frame = first[keys.WRIST_IMAGE]
+    assert (frame.emitted_ns, frame.received_ns) == (0, 23)
+    assert first[POSITION] == Sample(2, 15, 23)
+    assert first[POSITION + '.extra'] == Sample(3, 15, 23)
+    assert first[keys.DESCRIPTOR] == 'test'
+    assert isinstance(first[keys.camera_delivery(keys.WRIST_IMAGE)], int)
+
+    clock.advance_to_ns(41)
+    emitters[POSITION].emit(4)
+    step()
+    second = calls[-1]
+    assert second[OBS.TIME_NS] == 41
+    assert second[keys.WRIST_IMAGE] is frame
+    assert second[POSITION] == Sample(4, 41, 41)
+    assert first[POSITION] == Sample(2, 15, 23)
+
+
+@pytest.mark.parametrize('simulated', [True, False])
+def test_read_obs_uses_only_the_episode_clock_and_leaves_unstamped_fields_plain(
+    observed_harness: tuple, simulated: bool
+):
+    _, harness, _, _, _, _ = observed_harness
+    harness._embodiment = replace(harness._embodiment, simulated=simulated)
+    stamp = pimm.Time(**{EMITTED_WORLD: 15, RECEIVED_WALL: 123})
+    harness.observations[POSITION] = Mock(read=Mock(return_value=pimm.Message(7, stamp)))
+    capture_only = pimm.Time(**{CAPTURE_TIME: 1234})
+    harness.observations[keys.WRIST_IMAGE] = Mock(read=Mock(return_value=pimm.Message(8, capture_only)))
+    obs = harness.read_obs(frozenset(), {})
+    assert obs is not None
+    assert obs[POSITION] == (Sample(7, 15, None) if simulated else Sample(7, None, 123))
+    assert obs[keys.WRIST_IMAGE] == 8
+
+
+def test_stamping_the_decision_does_not_read_an_unused_image(
+    observed_harness: tuple, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
     _, harness, _, _, calls, step = observed_harness
     image = Mock(return_value=np.array([42]))
     snapshot = LazyDict({}, {keys.WRIST_IMAGE: image})
     monkeypatch.setattr(harness, 'read_obs', Mock(return_value=snapshot))
-    step()
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'lazy'):
+        step()
     obs = calls[-1]
     assert obs[OBS.TIME_NS] == obs[OBS.TICK] == 0
     image.assert_not_called()
@@ -292,14 +340,14 @@ def test_updated_observations_remove_fields_the_serializer_no_longer_returns(obs
     emitters[POSITION].emit({'': 2, '.extra': 3})
     step()
     first = calls[-1]
-    assert first[POSITION + '.extra'] == 3
+    assert first[POSITION + '.extra'].value == 3
 
     emitters[POSITION].emit({'': 4, '.extra': None})
     step()
-    assert calls[-1][POSITION] == 4
+    assert calls[-1][POSITION].value == 4
     assert POSITION + '.extra' not in calls[-1]
-    assert first[POSITION] == 2
-    assert first[POSITION + '.extra'] == 3
+    assert first[POSITION].value == 2
+    assert first[POSITION + '.extra'].value == 3
 
     emitters[POSITION].emit(None)
     step()
@@ -470,7 +518,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
                 obs = yield
                 while True:
                     observations.append(obs)
-                    obs = yield Step({MOTOR: int(obs[POSITION][0])}, obs[OBS.TIME_NS] + 100_000_000)
+                    obs = yield Step({MOTOR: int(obs[POSITION].value[0])}, obs[OBS.TIME_NS] + 100_000_000)
             finally:
                 closed.append(True)
 
@@ -502,7 +550,7 @@ def test_episode_completion_then_shutdown_with_fresh_observations(episode_harnes
     second = h.caller(Rollout(Task('second', None), Observe(), h.dataset))
     next(h.loop)
     assert h.serializer.call_count == 2
-    assert [obs[POSITION][0] for obs in observations] == [1, 2]
+    assert [obs[POSITION].value[0] for obs in observations] == [1, 2]
     assert h.commands.values == [(0, 1), (12_000_000, 2)]
     assert not second.done()
 
@@ -711,7 +759,7 @@ class Positions(Policy):
         try:
             obs = yield
             while True:
-                self.seen.append(obs[POSITION])
+                self.seen.append(obs[POSITION].value)
                 self.observations.append(obs)
                 obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
         finally:
@@ -1168,7 +1216,7 @@ def test_simulated_act_cadence_and_uncharged_boundaries(delay, prepare):
     class CompletePolicy(Policy):
         def run(self, runtime):
             def infer(obs):
-                requests.append((world.clock.now_ns(), obs[POSITION]))
+                requests.append((world.clock.now_ns(), obs[POSITION].value))
                 time.sleep(delay)
                 return [{MOTOR: i} for i in range(1, 51)]
 
@@ -1452,6 +1500,36 @@ def test_run_metadata_overrides_definition_and_is_snapshotted_before_cleanup(epi
         assert meta['inference.policy.config.name'] == 'record'
         assert meta['inference.policy.config.status'] == 'active'
         assert meta['inference.policy.events'] == ['started']
+
+
+@pytest.mark.parametrize('record', [False, True])
+def test_timeout_keeps_the_last_schedule_summary_before_cleanup(episode_harness: Any, tmp_path: Path, record: bool):
+    class Report(Policy):
+        def run(self, runtime: Runtime) -> PolicyRun:
+            telemetry.set_static(eval_keys.SCHEDULE, {eval_keys.EMITTED: 0})
+            try:
+                obs = yield
+                telemetry.set_static(eval_keys.SCHEDULE, {eval_keys.EMITTED: 1})
+                yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
+                return PolicyEnd.COMPLETE
+            finally:
+                telemetry.set_static(eval_keys.SCHEDULE, {eval_keys.EMITTED: 2})
+
+    h = episode_harness
+    h.observation.emit(1)
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'summaries'):
+        answer = h.caller(Rollout(Task('record', 0.01), Report(), h.dataset if record else None))
+        _until_answered(h, answer)
+        answer = h.caller(Rollout(Task('next', 1.0), EndAfter(calls=1), None))
+        _until_answered(h, answer)
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    first, second = sorted((s for s in spans if s.name == telemetry_keys.SPAN_EPISODE), key=lambda s: s.start_ns)
+    emitted = f'{policy_keys.POLICY_META}.{eval_keys.SCHEDULE}.{eval_keys.EMITTED}'
+    assert first.attrs[emitted] == 1
+    assert emitted not in second.attrs
+    if record:
+        [episode] = h.dataset.episodes
+        assert episode.static[emitted] == 1
 
 
 def test_policy_cleanup_failure_keeps_recording_and_next_episode_inputs(episode_harness, tmp_path):
@@ -2068,6 +2146,7 @@ def test_step_spans_carry_the_step_durations_and_parent_the_policy(episode_harne
     h = episode_harness
 
     class EveryTenMs(Policy):
+        @telemetry.instrument(profile=telemetry.Level.STEP)
         def run(self, runtime):
             obs = yield
             while True:
@@ -2333,45 +2412,29 @@ def test_the_timing_report_reads_the_account_of_the_schedule_from_the_episode_sp
             max_late_ms=recorded(eval_keys.LATE_MAX_MS),
         )
     )
-    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_SUM_MS] == recorded(eval_keys.HOLD_SUM_MS)
-    assert episode.attrs[telemetry_keys.ATTR_WAYPOINTS_HOLD_MAX_MS] == recorded(eval_keys.HOLD_MAX_MS)
+    for name in (eval_keys.HOLD_SUM_MS, eval_keys.HOLD_MAX_MS):
+        assert episode.attrs[f'{policy_keys.POLICY_META}.{eval_keys.SCHEDULE}.{name}'] == recorded(name)
+    assert not any(key.startswith(telemetry_keys.ATTR_WAYPOINTS_PREFIX) for key in episode.attrs)
 
 
-class _SubmitOnce(Policy):
-    def run(self, runtime: Runtime) -> PolicyRun:
-        obs = yield
-        runtime.submit(lambda: None)
-        while True:
-            obs = yield Step({}, obs[OBS.TIME_NS] + 10_000_000)
-
-
-def _age_of_submitted_call(tmp_path: Path, first: str, second: str) -> float:
-    """The observation age of a call that a policy submits 30 ms after ``first`` sends and 20 ms after ``second``."""
-    with (
-        _episode_ports(observed=(first, second)) as h,
-        telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-obs-age'),
-    ):
-        h.device_observations[first].emit(np.zeros(1))
-        h.world.clock.advance_to_ns(10_000_000)
-        h.device_observations[second].emit(np.zeros(1))
-        h.world.clock.advance_to_ns(30_000_000)
-        h.observation.emit(1)
-        h.caller(Rollout(Task('move', None), _SubmitOnce(), None))
-        next(h.loop)
-        h.world.request_stop()
-        list(h.loop)
-    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
-    [submit] = [s for s in spans if s.name == telemetry_keys.SPAN_POLICY_SUBMIT]
-    return submit.attrs[telemetry_keys.ATTR_OBS_AGE_MS]
-
-
-def test_a_submitted_call_carries_the_age_of_the_oldest_camera_frame(tmp_path: Path):
-    assert _age_of_submitted_call(tmp_path, keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE) == pytest.approx(30.0)
-
-
-def test_an_output_of_a_camera_on_a_port_of_its_own_is_not_a_camera_frame(tmp_path: Path):
-    depth = keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH)
-    assert _age_of_submitted_call(tmp_path, depth, keys.EXTERIOR_IMAGE) == pytest.approx(20.0)
+def test_step_reports_signal_ages_at_each_decision_even_on_unchanged_reads(observed_harness: tuple, tmp_path: Path):
+    world, _, emitters, _, _, step = observed_harness
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'signal-age'):
+        emitters[keys.WRIST_IMAGE].emit(np.zeros(1))
+        world.clock.advance_to_ns(10_000_000)
+        emitters[POSITION].emit({'': 1, '.extra': 2})
+        world.clock.advance_to_ns(30_000_000)
+        step()
+        world.clock.advance_to_ns(40_000_000)
+        step()
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    first, second = sorted((s for s in spans if s.name == telemetry_keys.SPAN_HARNESS_STEP), key=lambda s: s.start_ns)
+    age = telemetry_keys.ATTR_SIGNAL_AGE_MS_PREFIX
+    assert first.attrs[age + keys.WRIST_IMAGE] == 30
+    assert first.attrs[age + POSITION] == first.attrs[age + POSITION + '.extra'] == 20
+    assert second.attrs[age + keys.WRIST_IMAGE] == 40
+    assert second.attrs[age + POSITION] == 30
+    assert age + keys.camera_delivery(keys.WRIST_IMAGE) not in first.attrs
 
 
 @pytest.mark.parametrize(
@@ -2498,7 +2561,7 @@ def test_each_step_gets_each_output_of_one_grab_of_a_camera_and_the_record_stamp
     names = (keys.EXTERIOR_IMAGE, *(keys.camera_output(keys.EXTERIOR_IMAGE, output) for output in outputs))
     for obs in policy.observations:
         assert len({obs[keys.camera_delivery(name)] for name in names}) == 1
-    grabs = [[obs[name] for name in names] for obs in policy.observations]
+    grabs = [[obs[name].value for name in names] for obs in policy.observations]
     layout = [((2, 4, 3), np.uint8), ((1, 2, 3), np.uint8), ((3,), np.uint16)]
     assert [[(array.shape, array.dtype) for array in grab] for grab in grabs] == [layout] * 4
     assert [[int(array.flat[0]) for array in grab] for grab in grabs] == [[1] * 3, [3] * 3, [3] * 3, [4] * 3]
@@ -2520,7 +2583,7 @@ class KeepsItsArrays(Policy):
         number = np.zeros(1, np.int64)
         obs = yield
         while True:
-            kept = (obs[POSITION], obs[keys.EXTERIOR_IMAGE])
+            kept = (obs[POSITION].value, obs[keys.EXTERIOR_IMAGE].value)
             self.kept.append(kept)
             if self.overwrite:
                 for array in kept:
@@ -3085,7 +3148,7 @@ def test_policy_completion_resets_the_sampling_deadline(episode_harness):
             obs = yield
             answers.append(runtime.submit(release.wait))
             while True:
-                observations.append(obs[POSITION])
+                observations.append(obs[POSITION].value)
                 if answers[0].done():
                     answers[0].result()
                 obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
@@ -3387,12 +3450,28 @@ def test_an_output_that_is_a_mapping_fails_the_step(episode_harness):
 LOG_TIMELINES = {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
 
 
+def test_a_suspended_harness_does_not_capture_records_from_its_caller(episode_harness: Any):
+    h = episode_harness
+    h.observation.emit(1)
+    outer = Mock(spec=telemetry.Recorder)
+    with telemetry.records_to(outer):
+        answer = h.caller(Rollout(Task('record', 1.0), EndAfter(calls=2), h.dataset))
+        next(h.loop)
+        telemetry.append('outside', 1)
+        telemetry.set_static('outside', 2)
+        _until_answered(h, answer)
+    outer.append.assert_called_once_with('outside', 1)
+    outer.set_static.assert_called_once_with('outside', 2)
+    assert f'{policy_keys.POLICY_META}.outside' not in h.dataset.episodes[0].static
+    assert all(name != f'{policy_keys.LOG_PREFIX}outside' for name, _, _ in h.dataset.episodes[0].records)
+
+
 def test_a_run_and_its_submitted_function_record_series_with_the_timelines_of_an_output(episode_harness, tmp_path):
     class Record(Policy):
         def run(self, runtime):
             obs = yield
-            runtime.record('plan', {'id': 1, 'chunk': np.ones(3)})
-            runtime.submit(runtime.record, 'call.answer', b'\x01\x02')
+            telemetry.append('plan', {'id': 1, 'chunk': np.ones(3)})
+            runtime.submit(telemetry.append, 'call.answer', b'\x01\x02')
             obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 1_000_000)
             obs = yield Step({MOTOR: 2}, obs[OBS.TIME_NS] + 1_000_000)
             return PolicyEnd.COMPLETE
@@ -3418,7 +3497,7 @@ def test_a_logged_array_in_another_byte_order_is_recorded_with_its_values(episod
     class Record(Policy):
         def run(self, runtime):
             obs = yield
-            runtime.record('vector', np.array([1.5, -2.0], dtype='>f8'))
+            telemetry.append('vector', np.array([1.5, -2.0], dtype='>f8'))
             obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 1_000_000)
             return PolicyEnd.COMPLETE
 
@@ -3435,12 +3514,12 @@ def test_a_logged_value_that_the_recording_refuses_is_counted_and_the_episode_go
     class Record(Policy):
         def run(self, runtime):
             obs = yield
-            runtime.record('chunk', np.zeros(3))
-            runtime.record('chunk', np.zeros(4))
-            runtime.record('frame', np.zeros((4, 4, 3), dtype=np.uint8))
-            runtime.record('latency', 1.0)
-            runtime.record('latency', np.zeros(3))
-            runtime.record('inference/latency', 1.0)
+            telemetry.append('chunk', np.zeros(3))
+            telemetry.append('chunk', np.zeros(4))
+            telemetry.append('frame', np.zeros((4, 4, 3), dtype=np.uint8))
+            telemetry.append('latency', 1.0)
+            telemetry.append('latency', np.zeros(3))
+            telemetry.append('inference/latency', 1.0)
             obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 1_000_000)
             return PolicyEnd.COMPLETE
 
@@ -3469,7 +3548,7 @@ def test_each_loop_pass_moves_logged_values_within_its_budget_and_the_episode_en
             count = 0
             while True:
                 count += 1
-                runtime.record('count', count)
+                telemetry.append('count', count)
                 obs = yield Step({MOTOR: count}, obs[OBS.TIME_NS] + 5_000_000)
 
     h = episode_harness
@@ -3510,9 +3589,14 @@ def test_an_output_named_for_the_policy_log_fails_the_step(episode_harness, name
 def test_a_dagger_source_records_its_log_series_under_its_name(episode_harness, tmp_path):
     class Manager(Policy):
         def run(self, runtime):
+            telemetry.append('started', True)
             obs = yield
-            runtime.record('plan.id', 7)
-            obs = yield Step({}, obs[OBS.TIME_NS])
+            telemetry.append('plan.id', 7)
+            telemetry.set_static(policy_keys.SKIPPED_SAMPLES, 3)
+            answer = runtime.submit(telemetry.append, 'worker', 8)
+            while not answer.done():
+                obs = yield Step({}, obs[OBS.TIME_NS])
+            answer.result()
             return PolicyEnd.GIVE_UP
 
     h = episode_harness
@@ -3520,7 +3604,11 @@ def test_a_dagger_source_records_its_log_series_under_its_name(episode_harness, 
     answer = h.caller(Rollout(Task('move', 2.0), Dagger(EndAfter(calls=5), Manager()), LocalDatasetWriter(tmp_path)))
     assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.GIVE_UP
     episode = LocalDataset(tmp_path)[0]
-    assert list(episode[f'{policy_keys.LOG_PREFIX}{MANAGER}.plan.id'].values()) == [7]
+    assert episode.static[f'{policy_keys.POLICY_META}.{MANAGER}.{policy_keys.SKIPPED_SAMPLES}'] == 3
+    prefix = f'{policy_keys.LOG_PREFIX}{MANAGER}.'
+    assert list(episode[f'{prefix}started'].values()) == [True]
+    assert list(episode[f'{prefix}plan.id'].values()) == [7]
+    assert list(episode[f'{prefix}worker'].values()) == [8]
 
 
 def test_output_and_command_can_share_a_local_name(episode_harness, tmp_path):
@@ -3559,7 +3647,7 @@ def test_inputs_are_written_before_the_policy_and_commands_after_emission(episod
             while True:
                 inputs = [record for record in h.dataset.episodes[0].records if record[0] != eval_keys.INSTRUCTION]
                 assert inputs[-1][0] == POSITION
-                assert inputs[-1][1][0] == obs[POSITION][0]
+                assert inputs[-1][1][0] == obs[POSITION].value[0]
                 commands[0] += 1
                 calls.append(obs)
                 obs = yield Step({MOTOR: commands}, obs[OBS.TIME_NS] + 5_000_000)
@@ -3621,7 +3709,7 @@ def test_an_input_that_the_harness_reads_between_two_steps_goes_with_the_next_st
     h.world.clock.advance_to_ns(5_000_000)
     next(h.loop)
     assert not answer.done()
-    assert calls == [10, 20]
+    assert calls == [Sample(10, 0, 0), Sample(20, 1_000_000, 2_000_000)]
     records = h.dataset.episodes[0].records
     positions = [(data, ts[HARNESS_WORLD], ts[HARNESS_STEP]) for name, data, ts in records if name == POSITION]
     assert positions == [(10, 0, 0), (20, 2_000_000, 1)]
@@ -3689,8 +3777,8 @@ def test_recorded_arrays_do_not_change_when_the_policy_mutates_inputs(episode_ha
         def run(self, runtime):
             obs = yield
             while True:
-                observations.append(obs[POSITION])
-                obs[POSITION][:] = 99
+                observations.append(obs[POSITION].value)
+                obs[POSITION].value[:] = 99
                 obs = yield Step({}, obs[OBS.TIME_NS] + 5_000_000)
 
     frame = np.array([10])
@@ -4247,7 +4335,7 @@ def test_a_run_that_records_another_site_as_it_starts_is_refused_before_its_firs
 
 def test_a_frame_codec_around_a_run_that_records_the_frame_of_the_same_pose_is_refused():
     inner = RecordingFramesPolicy({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)})
-    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
+    policy = Sequential(UnpackSamples(), ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
     with pytest.raises(ValueError, match='Only one component'):
         run_robot_rollout(policy).result()
     assert inner.observations == []
@@ -4255,7 +4343,7 @@ def test_a_frame_codec_around_a_run_that_records_the_frame_of_the_same_pose_is_r
 
 def test_a_frame_codec_around_a_run_that_records_the_frame_of_another_pose_states_both():
     inner = RecordingFramesPolicy({keys.TARGET_EE_POSE: EEFrame(site=GRIPPER_SITE)})
-    policy = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
+    policy = Sequential(UnpackSamples(), ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
     assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
     assert keys.EE_POSE in inner.observations[0]
 
@@ -4301,7 +4389,8 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
             return PolicyEnd.COMPLETE
 
     runtime = Executor(lambda: now[0], simulated=False, charge=InferenceCharge.NONE)
-    run = runtime.start(Slow())
+    run = Slow().run(runtime)
+    next(run)
     try:
         assert (
             h.harness._step(frozenset(), frozenset(), Needs(), runtime, run, None, _GcSteps(h.harness._gc))
@@ -4337,7 +4426,8 @@ def test_robot_observation_serialization_and_typed_command_emission():
         emitter.emit(state)
         policy = FramedPolicy(RIG_FRAMES)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-        run = runtime.start(policy)
+        run = policy.run(runtime)
+        next(run)
         try:
             harness._step(frozenset(), frozenset(RIG_FRAMES), Needs(), runtime, run, None, _GcSteps(harness._gc))
         finally:

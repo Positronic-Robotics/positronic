@@ -17,7 +17,7 @@ from typing import Annotated, Any
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
-from positronic import geom, keys
+from positronic import geom, keys, telemetry
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
     CartesianPosition,
@@ -27,8 +27,9 @@ from positronic.drivers.roboarm.command import (
 )
 from positronic.policy import control
 from positronic.policy.base import Commands, Policy, PolicyRun, Runtime, Step
+from positronic.policy.codecs import UnpackSamples
 from positronic.policy.needs import stated_needs
-from positronic.utils import frozen_view
+from positronic.utils.lazy import OverlayMapping
 
 logger = logging.getLogger(__name__)
 
@@ -222,18 +223,21 @@ class SwitchHold(Policy):
     def meta(self) -> dict[str, Any]:
         return self._policy.meta()
 
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime) -> PolicyRun:
         hold = _Hold(self._channels, self._step_limits)
-        run = runtime.start(self._policy)
+        unpack = UnpackSamples()
+        run = self._policy.run(runtime)
         try:
-            obs = yield
+            obs = yield next(run)
             while True:
+                values = unpack.encode(obs)
                 try:
-                    step = run.send(frozen_view({**obs, **hold.grips(obs)}))
+                    step = run.send(OverlayMapping(obs, add=hold.grips(values)))
                 except StopIteration as end:
                     return end.value
                 assert step is not None, 'a policy must yield a Step for each observation'
-                rig = hold.step(step.commands, step.outputs.get(control.CONTROL_SOURCE), obs)
+                rig = hold.step(step.commands, step.outputs.get(control.CONTROL_SOURCE), values)
                 outputs = dict(step.outputs)
                 if rig.held_back is not None:
                     outputs[control.CONTROL_SOURCE] = control.NO_SOURCE

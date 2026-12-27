@@ -5,14 +5,11 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Executor as WorkerExecutor
-from functools import partial
 from typing import Any, ClassVar, Generic, ParamSpec, Self
 
 from attr import dataclass, field
 from eval_vocabulary.episode import PolicyEnd
 from typing_extensions import TypeAliasType, TypeVar
-
-from positronic import telemetry
 
 
 class NotAnswered(RuntimeError):
@@ -20,6 +17,20 @@ class NotAnswered(RuntimeError):
 
 
 T = TypeVar('T')
+U = TypeVar('U')
+
+
+@dataclass(frozen=True)
+class Sample(Generic[T]):
+    """A signal value and its emission and first receipt on the episode clock, where known."""
+
+    value: T
+    emitted_ns: int | None
+    received_ns: int | None
+
+    def map(self, transform: Callable[[T], U]) -> Sample[U]:
+        """Change the representation of this measurement without changing its timestamps."""
+        return Sample(transform(self.value), self.emitted_ns, self.received_ns)
 
 
 class Answer(ABC, Generic[T]):
@@ -92,68 +103,6 @@ class Runtime(ABC):
         """Write a deep copy of an episode value on the control thread, replacing any value at this name."""
 
     @abstractmethod
-    def record(self, name: str, value: Any) -> None:
-        """Append ``value`` to the episode's series ``name``, stamped now. The call returns at once and raises nothing
-        for the value: the episode drops and counts a value that it cannot keep.
-
-        Any thread may call it, also a submitted function. A value is a number that fits 64 bits, a bool, a str,
-        bytes, a numeric array of one dimension and one length per series, or a flat mapping of at most 64 of those,
-        which appends to the series ``<name>.<key>`` of each key.
-        """
-
-    @property
-    @abstractmethod
-    def observed_ns(self) -> int | None:
-        """The capture time of the observation that the next submitted call uses, on this runtime's clock.
-
-        ``None`` when unknown. A processor that passes on an older observation sets the capture time of that one.
-        """
-
-    @observed_ns.setter
-    @abstractmethod
-    def observed_ns(self, value: int | None) -> None: ...
-
-    @staticmethod
-    def _timed_run(run: ProcessorRun[InputT, OutputT, ReturnT], name: str) -> ProcessorRun[InputT, OutputT, ReturnT]:
-        """Time each resumption, leaving no span active while the generator is suspended."""
-        result = None
-        try:
-            while True:
-                try:
-                    value = yield result
-                except GeneratorExit:
-                    raise
-                except BaseException as exc:
-                    resume = partial(run.throw, exc)
-                else:
-                    resume = partial(run.send, value)
-                with telemetry.span(name, telemetry.Level.STEP):
-                    try:
-                        result = resume()
-                    except StopIteration as end:
-                        return end.value
-        finally:
-            run.close()
-
-    def start(
-        self, processor: Processor[InputT, OutputT, ReturnT], /, *args: Any, **kwargs: Any
-    ) -> ProcessorRun[InputT, OutputT, ReturnT]:
-        """Create and prime an episode generator. The caller owns its closure.
-
-        Bind telemetry before starting processors; timing wrappers are selected at startup.
-        """
-        run = processor.run(self, *args, **kwargs)
-        initial = next(run)
-        if initial is not None:
-            run.close()
-            raise AssertionError('a processor must yield None before receiving its first input')
-        if not telemetry.enabled(telemetry.Level.STEP):
-            return run
-        timed = self._timed_run(run, telemetry.component_name(processor))
-        next(timed)
-        return timed
-
-    @abstractmethod
     def submit(self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Answer[T]:
         """Submit without waiting; raise ``QueueFull`` if the runtime's admission capacity is exhausted."""
 
@@ -172,8 +121,8 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     """A reusable computation definition with typed inputs and outputs.
 
     Constructors hold configuration. Each ``run`` creates one episode's generator, keeping mutable
-    episode state in its locals. ``Runtime.start`` advances it to its first yield, which must be
-    ``None``, after which ``send(input)`` returns one output. Dependencies are supplied live and already
+    episode state in its locals. The caller advances it to its first yield with ``next(run)``.
+    After that, ``send(input)`` returns one output. Dependencies are supplied live and already
     primed when they are generators. Whoever starts a generator owns its closure. A run ends when it returns. A policy
     run returns a ``PolicyEnd``, and a run around another run returns what that run returned.
     """

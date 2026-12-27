@@ -38,6 +38,7 @@ from positronic.gui.web import EndBody, EpisodeInstructionBody, InstructionBody,
 from positronic.inference import KeyboardOperator, RepeatedTrials, real, stats, web, web_eval
 from positronic.policy import Policy
 from positronic.policy.base import Step
+from positronic.policy.codecs import UnpackSamples
 from positronic.policy.harness import Harness, Rollout
 from positronic.policy.keys import OBS
 from positronic.tests.testing_coutils import drive_scheduler, scripted_driver
@@ -236,15 +237,18 @@ class _MarkingPolicy(Policy):
         obs = yield
         steps = 0
         frames_seen: set[bytes] = set()
+        unpack = UnpackSamples()
         while True:
-            snapshots = [(value, value.copy()) for value in obs.values() if isinstance(value, np.ndarray)]
+            snapshots = [
+                (value, value.copy()) for value in unpack.encode(obs).values() if isinstance(value, np.ndarray)
+            ]
             obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
             for value, snapshot in snapshots:
                 np.testing.assert_array_equal(value, snapshot)
             steps += 1
             if self._camera_key is not None:
                 assert [name for name in obs if keys.is_camera(name)] == [self._camera_key]
-                frames_seen.add(obs[self._camera_key].tobytes())
+                frames_seen.add(unpack.encode(obs)[self._camera_key].tobytes())
             if steps >= 5 and (self._camera_key is None or len(frames_seen) >= 5):
                 (self._marks / f'episode-{number}').write_text(obs[keys.TASK])
 

@@ -18,6 +18,7 @@ import pytest
 
 from positronic import keys
 from positronic.cfg.eval.sim import robolab as robolab_cfg
+from positronic.drivers.roboarm.standalone import motion_guard
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import launcher as env_launcher
 from positronic.simulator.env_server import protocol
@@ -289,12 +290,16 @@ def test_an_eval_with_an_env_server_drives_that_server_and_launches_none(monkeyp
     assert [trial.prepare_args[eval_keys.SCENE][eval_keys.TASK] for trial in trials] == ['BananaInBowlTask']
 
 
+def _python_path(robot_dir: Path) -> list[str]:
+    return [str(launcher._ENV_SERVER_DIR), str(robot_dir), str(Path(motion_guard.__file__).parent)]
+
+
 def test_a_run_that_names_no_robot_serves_the_droid_rig(spawned, spawn_envs):
     with launcher.serve_robolab():
         pass
 
     assert _flag(spawned[0], '--robot') == 'droid_env:DroidEnv'
-    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == [str(launcher._ENV_SERVER_DIR), str(launcher.ROBOT_DIR)]
+    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == _python_path(launcher.ROBOT_DIR)
 
 
 def test_a_yam_run_serves_the_yam_from_the_same_checkout(spawned):
@@ -315,7 +320,7 @@ def test_a_robot_reaches_the_server_as_a_name_a_config_or_an_instance(spawned, s
         pass
 
     assert _flag(spawned[0], '--robot') == 'droid_env:DroidEnv'
-    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == [str(launcher._ENV_SERVER_DIR), str(launcher.ROBOT_DIR)]
+    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == _python_path(launcher.ROBOT_DIR)
 
 
 @pytest.mark.parametrize(
@@ -374,7 +379,7 @@ def test_a_robot_from_another_package_reaches_the_server_with_its_module_directo
         pass
 
     assert _flag(spawned[0], '--robot') == 'one_arm_env:OneArmEnv'
-    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == [str(launcher._ENV_SERVER_DIR), str(_OUTSIDE_SERVER_DIR)]
+    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == _python_path(_OUTSIDE_SERVER_DIR)
 
 
 def test_the_config_a_platform_reads_from_an_eval_of_a_robot_from_another_package_reaches_the_server(
@@ -385,7 +390,7 @@ def test_the_config_a_platform_reads_from_an_eval_of_a_robot_from_another_packag
         pass
 
     assert _flag(spawned[0], '--robot') == 'one_arm_env:OneArmEnv'
-    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == [str(launcher._ENV_SERVER_DIR), str(_OUTSIDE_SERVER_DIR)]
+    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == _python_path(_OUTSIDE_SERVER_DIR)
 
 
 def test_a_shared_server_of_a_robot_from_another_package_gets_its_module_directory(spawned, spawn_envs, monkeypatch):
@@ -395,7 +400,7 @@ def test_a_shared_server_of_a_robot_from_another_package_gets_its_module_directo
         launcher.main()
 
     assert _flag(spawned[0], '--robot') == 'one_arm_env:OneArmEnv'
-    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == [str(launcher._ENV_SERVER_DIR), str(_OUTSIDE_SERVER_DIR)]
+    assert spawn_envs[0]['PYTHONPATH'].split(os.pathsep) == _python_path(_OUTSIDE_SERVER_DIR)
 
 
 def _run_the_shared_server() -> None:

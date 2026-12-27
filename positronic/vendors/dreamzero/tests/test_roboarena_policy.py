@@ -17,11 +17,13 @@ from websockets.sync.server import ServerConnection, serve
 
 from pimm.time import Time
 from positronic import keys as rig
+from positronic import telemetry
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.eval import InferenceCharge
 from positronic.offboard.client import Reply
 from positronic.offboard.roboarena import RoboarenaClient
+from positronic.policy.base import Sample
 from positronic.policy.codecs import ACTION
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus, _UnchargedAnswer
@@ -417,7 +419,7 @@ class TestTheWire:
             policy = roboarena_policy.RoboarenaPolicy(address, connect_deadline=CONNECT_DEADLINE_S)
             started = time.monotonic()
             with pytest.raises(ConnectRefused):
-                Executor(Clock(), simulated=True, charge=InferenceCharge.NONE).start(policy)
+                next(policy.run(Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)))
 
         assert time.monotonic() - started < CONNECT_DEADLINE_S + DEADLINE_SLACK_S
 
@@ -455,7 +457,7 @@ class TestTheWire:
         with patch('positronic_wire.roboarena.connect', side_effect=sockets):
             for _ in range(2):
                 with pytest.raises(StopRun):
-                    Executor(Clock(), simulated=True, charge=InferenceCharge.NONE).start(policy)
+                    next(policy.run(Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)))
 
         assert [config[wire.RESOLUTION] for config in built] == [[180, 320], [144, 256]]
 
@@ -494,7 +496,8 @@ class StopRun(Exception):
 class TestTheStack:
     def test_the_rig_s_own_observation_reaches_the_wire_as_that_server_requires_it(self):
         client = FakeClient(np.zeros((32, 8), dtype=np.float32))
-        one_inference(client, rig_observation())
+        obs = rig_observation()
+        one_inference(client, {name: value if name == rig.TASK else Sample(value, 0, 0) for name, value in obs.items()})
 
         sent = client.sent[0]
         assert set(sent) == REQUIRED
@@ -553,8 +556,8 @@ def logged_episode(websocket, drive) -> dict[str, list]:
     Returns the values of each series that the episode logged.
     """
     log = EpisodeLog(lambda: Time(world=0))
-    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE, log=log)
-    with patch('positronic_wire.roboarena.connect', return_value=websocket):
+    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
+    with telemetry.records_to(log), patch('positronic_wire.roboarena.connect', return_value=websocket):
         run = start_policy(runtime, roboarena_policy.RoboarenaPolicy(ADDRESS))
         try:
             drive(runtime, run)
@@ -630,7 +633,7 @@ class TestTheCallLog:
 
         with (
             patch.object(client, 'infer_reply', side_effect=round_trip),
-            patch.object(runtime, 'record', side_effect=record),
+            telemetry.records_to(MagicMock(append=record)),
         ):
             endpoint_over(client, ANNOUNCED, runtime, connection_lock)(encoded())
 
