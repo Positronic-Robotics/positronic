@@ -1,8 +1,37 @@
 """The damped least squares step of an arm toward a Cartesian target."""
 
 from collections.abc import Callable
+from typing import NamedTuple
 
 import numpy as np
+
+
+class Room(NamedTuple):
+    """How far some parts of an arm may still come toward each other: a row for each pair."""
+
+    distances: np.ndarray  # to the limit of the pair, m; below zero past the limit
+    gradients: np.ndarray  # of each distance in the joints, m/rad
+
+
+_ROOM_ROUNDING_M = 1e-9
+# A distance below zero comes back by at most this in a step, so that the rounding of many steps does not add up
+_ROOM_BACK_M = 1e-6
+# A held distance weighs this much more than the error of the tool, so the step keeps it and gives up the tool
+_HELD_WEIGHT = 1e3
+
+
+def _kept_in_room(
+    step: np.ndarray, jacobian: np.ndarray, error: np.ndarray, factor: float, gradients: np.ndarray, room: np.ndarray
+) -> np.ndarray:
+    """``step``, or the damped step that takes each distance in ``room`` that ``step`` takes below zero just to zero.
+    A distance below zero does not fall further."""
+    least = np.minimum(-room, _ROOM_BACK_M)
+    held = np.zeros(len(room), dtype=bool)
+    while np.any(short := ~held & (gradients @ step < least - _ROOM_ROUNDING_M)):
+        held |= short
+        rows, ends = _HELD_WEIGHT * gradients[held], _HELD_WEIGHT * least[held]
+        step = _solve(np.vstack([jacobian, rows]), np.concatenate([error, ends]), factor)
+    return step
 
 
 def damped_step(
@@ -12,12 +41,14 @@ def damped_step(
     singular: float,
     max_step: float,
     locked: Callable[[np.ndarray], np.ndarray] | None = None,
+    room: Room | None = None,
 ) -> np.ndarray:
     """The joint step that moves the tool by ``error`` in damped least squares, no joint farther than ``max_step``.
 
     The damping is ``damping**2`` at a singular pose, and falls to zero as the smallest singular value of ``jacobian``
     comes up to ``singular``. ``locked`` gives, from the free step, the joints that must stay: the other joints take
-    their share of the step.
+    their share of the step. With ``room``, the step takes no distance of it below zero, to first order, and the rest
+    of the step again moves the tool by ``error`` as near as it can.
     """
     smallest = float(np.linalg.svd(jacobian, compute_uv=False)[-1])
     factor = damping**2 * max(0.0, 1.0 - (smallest / singular) ** 2)
@@ -26,6 +57,9 @@ def damped_step(
     if stay is not None and stay.any():
         step = _solve(jacobian * ~stay, error, max(factor, 1e-6))
         step[stay] = 0.0
+    if room is not None:
+        free = np.ones(len(step), dtype=bool) if stay is None else ~stay
+        step = _kept_in_room(step, jacobian * free, error, max(factor, 1e-6), room.gradients * free, room.distances)
     return step * min(1.0, max_step / max(float(np.max(np.abs(step))), 1e-12))
 
 

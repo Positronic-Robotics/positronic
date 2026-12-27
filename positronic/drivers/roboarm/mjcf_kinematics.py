@@ -10,7 +10,7 @@ import numpy as np
 
 from positronic import geom
 
-from .dls import damped_step
+from .dls import Room, damped_step
 from .ik import run_to_end, site_pose_steps
 from .models import GRIPPER_SITE
 
@@ -94,13 +94,16 @@ class MjcfKinematics:
         lower: np.ndarray,
         upper: np.ndarray,
         iterations: int = FOLLOW_ITERATIONS,
+        room: Callable[[np.ndarray], Room | None] | None = None,
     ) -> np.ndarray:
         """The joints ``iterations`` damped least squares steps from ``seed`` toward ``target``, inside
         ``[lower, upper]``.
 
         A joint at a limit that a step pushes further is locked for that step, and the other joints take its share.
         An unreachable target gives the nearest pose these steps find. The steps never leave the posture of ``seed``
-        for another IK answer. A joint of ``seed`` past a limit does not go further and is not pushed back.
+        for another IK answer. A joint of ``seed`` past a limit does not go further and is not pushed back. ``room``
+        gives how far the parts of the arm at some joints may still come toward each other: they stop at their limit as
+        a joint does.
         """
         low, high = np.minimum(lower, seed), np.maximum(upper, seed)
         weight = np.array([1.0, 1.0, 1.0, FOLLOW_ROT_WEIGHT, FOLLOW_ROT_WEIGHT, FOLLOW_ROT_WEIGHT])
@@ -114,7 +117,13 @@ class MjcfKinematics:
                 return ((q <= low) & (step < 0)) | ((q >= high) & (step > 0))
 
             step = damped_step(
-                jacobian, error, FOLLOW_DAMPING, FOLLOW_SINGULAR, FOLLOW_MAX_STEP_RAD, pushed_past_a_limit
+                jacobian,
+                error,
+                FOLLOW_DAMPING,
+                FOLLOW_SINGULAR,
+                FOLLOW_MAX_STEP_RAD,
+                pushed_past_a_limit,
+                None if room is None else room(q),
             )
             q = np.clip(q + step, low, high)
         return q
@@ -150,11 +159,12 @@ class MjcfKinematics:
         lower: np.ndarray,
         upper: np.ndarray,
         follows: int = REACH_FOLLOWS,
+        room: Callable[[np.ndarray], Room | None] | None = None,
     ) -> Generator[int, None, np.ndarray]:
         """``reach`` as steps: it yields FOLLOW_STEPS after each follow."""
         q = np.array(seed, dtype=np.float64)
         for _ in range(follows):
-            moved = self.follow(target, q, lower, upper)
+            moved = self.follow(target, q, lower, upper, room=room)
             yield FOLLOW_STEPS
             if float(np.max(np.abs(moved - q))) < REACH_STEP_RAD:
                 return moved

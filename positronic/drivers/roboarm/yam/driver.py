@@ -47,6 +47,7 @@ from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..arm_to_arm import ArmPose, ArmToArmGuard, HeldByOtherArm, SharedSpace
+from ..dls import Room
 from ..guard import Attachment, JointSpring, SetpointRest, gripper_report, refuse_box_while_moving
 from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
 from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
@@ -976,6 +977,10 @@ class _Arm(DriverRun[command.CommandType]):
         self._joint_stream = self._stream_from(taken, now, speeds)
         self._sent_at = now
 
+    def _own_room(self, q: np.ndarray) -> Room | None:
+        """How far the parts of the arm at joints ``q`` may still come toward each other; None with no guard."""
+        return None if self._guard is None else self._guard.own_room(q)
+
     def step_toward(
         self, goal: np.ndarray | geom.Transform3D, grip: float, receipt: CommandReceipt | None = None
     ) -> None:
@@ -1003,6 +1008,7 @@ class _Arm(DriverRun[command.CommandType]):
             self._TUCK,
             self._blocked,
             lambda warning: self._out_of_reach.warning(warning, key='out of reach'),
+            self._own_room,
         )
         joints = follow.step(goal, sent, receipt is not None)
         # The guard cuts the followed joints as it cuts a joint target

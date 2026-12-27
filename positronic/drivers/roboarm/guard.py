@@ -11,6 +11,7 @@ from positronic.drivers.gripper import aperture
 
 from . import BoxSide, GuardReport, JointBrakeReport
 from . import keys as roboarm_keys
+from .dls import Room
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
@@ -412,6 +413,14 @@ class ArmGuard:
         if any(row.distance < row.floor for row in distances.planes):
             return True
         return any(row.clearance < self._guard.self_pair_limit(i) for i, row in enumerate(distances.pairs))
+
+    def own_room(self, q: np.ndarray) -> Room:
+        """How far the parts of each self pair of the arm at the joints ``q`` may still come toward each other."""
+        pairs = self._guard.distances(q).pairs
+        return Room(
+            np.array([pair.clearance - self._guard.self_pair_limit(i) for i, pair in enumerate(pairs)]),
+            np.array([pair.gradient for pair in pairs]).reshape(len(pairs), len(q)),
+        )
 
     def record_depth(self, q: np.ndarray, opening: 'sk.Opening | float | None' = None) -> None:
         """Keep, per side, the deepest pass of a bounded part past its floor at the joints ``q`` and the gripper
