@@ -2,13 +2,15 @@
 
 ## [Unreleased]
 ### Teleoperation
+- [Phone touch controls](../positronic/teleop/README.md#touch-controls-on-a-phone) now work the same with and without DAgger. **Pause** holds the arm, **Resume** re-anchors at the robot, and **Release control** stops sending commands. Tracking loss ends the trial. Update the client and service together and reload the phone page.
+- Teleop records the pause state of each reply as `policy.log.hold` (`policy.log.manager.hold` in DAgger). The [DAgger reader](../positronic/dagger/README.md) also reads older `policy.manager.hold` step markers. Custom managers must record `teleop.protocol.HOLD` with `telemetry.append(..., lossless=True)` instead of sending `dagger.HOLD` as a command.
 - During a [headset takeover](../positronic/teleop/README.md#take-over-from-a-model), press A to take over, pause or resume. Tap B to return control to the model on release. Holding B for Complete keeps control away from the model, including with leader arms. Update the service, console and scripted headset together. Earlier services hand back on A.
 - For leader-arm trials, keep the whole station prompt in view before pressing a pedal. A hidden prompt cannot start alignment. Press Space again to cancel a key hold. Resuming then needs a fresh pedal press.
 - Keep the full headset panel in view. The controls require a prompt that fits on screen and matches a live frame. If a prompt is missing, you can still press A to pause a moving arm or hold the stick to give up.
 - In phone pose mode, keep the question in view on the station to answer an approval request.
 
 ### Inference
-- Set `Dagger(base, manager, shadow_base=False)` or `Source(..., shadow=False)` to suspend a policy when another drives. `Needs.pause_while_not_driving=True` rejects shadowing instead of configuring the parent. See [the pause](../positronic/policy/docs/needs.md#the-pause).
+- Replaced `Needs.pause_while_not_driving=True` with `Dagger(base, manager, shadow_base=False)` or `Source(..., shadow=False)` on the parent. Clients accept the default `False` in legacy metadata but reject an explicit pause requirement. See [the pause](../positronic/policy/docs/needs.md#the-pause).
 - Removed `Needs.helpers` and the `helpers` argument to `check` and `unmet`. Selector roles and help requests are unchanged. Clients accept an empty `helpers` list from older servers but reject named helper requirements.
 - `TransformImages` takes `crop`, a `CropBox` that cuts each frame before the resize. `crop` publishes version 3 of `transform_images`, so a client that predates it refuses the stack with the versions it supports. Without `crop` the codec publishes version 1 or 2, as before. `CropBox` moves from the ABC-DiT codecs to `positronic.dataset.transforms.image`.
 - `SelectObservationFields` takes `optional`, a list of output fields from `mapping`. The codec leaves out an optional field when its source is absent from the observation, and sends it when the source is present. Every other field is required, and an absent source raises `KeyError`. `optional` publishes version 2 of `select_observation_fields`, so a client that predates it refuses the stack with the versions it supports. Without `optional` the codec publishes version 1.

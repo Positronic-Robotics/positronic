@@ -94,6 +94,7 @@
               <span class="btn__title" data-title>Control</span>
               <span class="btn__status" data-status>tap: on / off</span>
             </button>
+            <button class="btn" id="releaseControl" disabled>Release control</button>
             <button class="btn btn--pill" id="btnB" title="Ready (hold: Complete)" aria-label="Ready">
               <span class="btn__title" data-title>Ready</span>
               <span class="btn__status" data-status>hold: Complete</span>
@@ -113,7 +114,7 @@
       let touch = null;
 
       // The xr-standard gamepad layout of `buttons`.
-      const BUTTON = { trigger: 0, stick: 3, a: 4, b: 5 };
+      const BUTTON = { trigger: 0, release: 1, stick: 3, a: 4, b: 5 };
       const buttons = new Array(8).fill(0.0);
       // The presses of each button since the page loaded
       const presses = new Array(8).fill(0);
@@ -213,7 +214,7 @@
           const running = phase === PHASE.running;
           const holdTime = running ? `hold ${state[STATE_FIELD.hold] ?? 1} s` : '';
           const paused = state[STATE_FIELD.paused];
-          const correction = !touch && paused != null && running;
+          const correction = paused != null && running;
           if (!touch) {
             slider.inert = correction && !control;
             if (slider.inert) releaseSlider();
@@ -226,7 +227,7 @@
             phaseEl.textContent = 'Waiting for the robot.';
             configs.control.label = 'Please wait';
             configs.control.status = '';
-          } else if (!touch && state[STATE_FIELD.handingBack]) {
+          } else if (state[STATE_FIELD.handingBack]) {
             phaseEl.textContent = 'Returning control to the model.';
             configs.control.label = 'Please wait';
             configs.control.status = '';
@@ -239,13 +240,16 @@
             if (running) phaseEl.textContent = 'Keep hands off while the leaders align.';
             configs.control.label = control ? 'Release to stop following' : 'Hold to take over';
             configs.control.status = '';
+          } else if (touch) {
+            configs.control.label = paused ? 'Resume' : control ? 'Pause' : 'Take control';
+            configs.control.status = '';
           } else if (correction) {
             phaseEl.textContent = paused ? 'Correction paused' : control ? 'Operator selected' : 'Model selected';
             configs.control.label = paused ? 'Resume' : control ? 'Pause' : 'Take over';
             configs.control.status = '';
           } else {
-            configs.control.label = touch ? (control ? 'Stop control' : 'Start control') : 'Control';
-            configs.control.status = touch ? '' : 'tap: on / off';
+            configs.control.label = 'Control';
+            configs.control.status = 'tap: on / off';
           }
           applyVisual('control');
           const tap = state[STATE_FIELD.confirmTap];
@@ -254,13 +258,13 @@
           const waitingForStation = approval && !state[STATE_FIELD.buttonView];
           configs.trial.el.disabled = waitingForStation;
           if (waitingForStation && !control) configs.control.el.disabled = true;
-          // Keep the previous action until the new text has had a paint. Touch uses the video frame.
-          if (!touch) requestAnimationFrame(() => requestAnimationFrame(() => {
+          // Keep the previous action until the new text has had a paint.
+          requestAnimationFrame(() => requestAnimationFrame(() => {
             if (drawing !== state || document.hidden) return;
             buttonView = state[STATE_FIELD.buttonView] ?? null;
             configs.trial.countOnly = approval || !running;
           }));
-          const handBack = tap === CONFIRM_TAP.handBack;
+          const handBack = !touch && tap === CONFIRM_TAP.handBack;
           if (approval) {
             const number = state[STATE_FIELD.approval];
             const request = number == null ? 'the request' : `request ${number}`;
@@ -402,8 +406,9 @@
       document.getElementById('useTouch').onclick = () => {
         if (touch) return;
         touch = startTouch(app, {
-          controllerChannel, buttons, presses, durations, setGrip, trigger: BUTTON.trigger, cancel: BUTTON.stick,
-          releaseAll, releaseSlider, fields: STATE_FIELD, phases: PHASE,
+          controllerChannel, buttons, presses, pressViews, durations, setGrip, trigger: BUTTON.trigger, cancel: BUTTON.stick,
+          releaseAll, releaseSlider, fields: STATE_FIELD, phases: PHASE, buttonView: () => buttonView,
+          handBack: CONFIRM_TAP.handBack, release: BUTTON.release,
         });
       };
     </script>

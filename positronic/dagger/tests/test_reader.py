@@ -18,8 +18,8 @@ from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WOR
 from positronic.eval import keys as eval_keys
 from positronic.policy import PolicyEnd
 from positronic.policy.control import CONTROL_END, CONTROL_SOURCE, MIX, NO_SOURCE
-from positronic.policy.dagger import BASE, HOLD, MANAGER, Dagger
-from positronic.policy.keys import LICENSE, OUTPUT_PREFIX, POLICY_META, SERVER, TYPE
+from positronic.policy.dagger import BASE, MANAGER, Dagger
+from positronic.policy.keys import LICENSE, LOG_PREFIX, OUTPUT_PREFIX, POLICY_META, SERVER, TYPE
 from positronic.teleop import protocol
 from positronic.utils import flatten_dict
 
@@ -38,7 +38,8 @@ FINISHED = {
 }
 LABELS = [keys.TARGET_EE_POSE, keys.TARGET_GRIP]
 TRUTH = f'{keys.ROBOT_STATE}.truth'
-HELD = f'{OUTPUT_PREFIX}{MANAGER}.{HOLD}'
+HELD = f'{OUTPUT_PREFIX}{MANAGER}.{protocol.HOLD}'
+HOLD_STATE = f'{LOG_PREFIX}{MANAGER}.{protocol.HOLD}'
 
 
 def write_record(
@@ -51,6 +52,7 @@ def write_record(
     skip_grip: int | None = None,
     repeat_at: int | None = None,
     held: Collection[int] = (),
+    hold_state: Mapping[int, bool] | None = None,
 ) -> str:
     instructions = {0: 'lift'} if instructions is None else instructions
     with LocalDatasetWriter(root) as writer, writer.new_episode() as episode:
@@ -71,6 +73,8 @@ def write_record(
             episode.append(SOURCE, source, observed)
             if i in held:
                 episode.append(HELD, True, observed)
+            if hold_state is not None and i in hold_state:
+                episode.append(HOLD_STATE, hold_state[i], observed)
             episode.append(keys.TARGET_EE_POSE, np.array([10.0 + i]), Time(**{HARNESS_STEP: i, HARNESS_WORLD: ns + 1}))
             if i != skip_grip:
                 episode.append(keys.TARGET_GRIP, i / 10, Time(**{HARNESS_STEP: i, HARNESS_WORLD: ns + 2}))
@@ -100,6 +104,13 @@ def test_a_hold_step_of_the_manager_is_no_correction_and_ends_its_run(tmp_path: 
     ds = DaggerDataset(LocalDataset(tmp_path), [keys.JOINTS], LABELS, TERMS)
 
     assert [list(ep[keys.JOINTS].timestamps(HARNESS_STEP)) for ep in ds] == [[2], [4]]
+
+
+def test_a_hold_lasts_until_a_reply_resumes_the_correction(tmp_path: Path):
+    write_record(tmp_path, [MANAGER] * 8, hold_state={1: True, 4: False, 6: True}, repeat_at=4)
+    ds = DaggerDataset(LocalDataset(tmp_path), [keys.JOINTS], LABELS, TERMS)
+
+    assert [list(ep[keys.JOINTS].timestamps(HARNESS_STEP)) for ep in ds] == [[0], [4, 5]]
 
 
 def test_camera_and_labels_stay_on_their_steps_through_migration(tmp_path):

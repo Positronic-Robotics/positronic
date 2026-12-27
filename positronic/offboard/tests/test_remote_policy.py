@@ -2524,24 +2524,30 @@ def test_a_run_records_the_needs_that_the_server_or_its_declared_stack_states(
 
 
 @pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
-def test_legacy_empty_helpers_in_server_and_stack_preserve_observation_needs(
+def test_legacy_defaults_in_server_and_stack_preserve_observation_needs(
     runtime: Executor, version: protocol.ProtocolVersion
 ):
-    stack_meta = {policy_keys.NEEDS: {'observations': [keys.WRIST_IMAGE], 'helpers': []}}
-    server_needs = {'observations': [keys.TASK], 'helpers': []}
+    stack_meta = {
+        policy_keys.NEEDS: {'observations': [keys.WRIST_IMAGE], 'helpers': [], 'pause_while_not_driving': False}
+    }
+    server_needs = {'observations': [keys.TASK], 'helpers': [], 'pause_while_not_driving': False}
     stack = spec.sequence(Metadata(stack_meta).to_spec(), spec.component('chunked_schedule', version=2, fps=10))
     policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack, policy_keys.NEEDS: server_needs})
     session.protocol_version = version
     start_policy(runtime, policy).close()
     assert stated_needs(runtime.metadata_snapshot()) == Needs(observations=(keys.TASK, keys.WRIST_IMAGE))
-    assert 'helpers' not in runtime.metadata_snapshot()[policy_keys.NEEDS]
+    assert runtime.metadata_snapshot()[policy_keys.NEEDS] == {'observations': [keys.TASK, keys.WRIST_IMAGE]}
+    assert server_needs['pause_while_not_driving'] is False
     assert server_needs['helpers'] == []
 
 
-def test_a_remote_policy_refuses_a_legacy_helper_requirement_before_inference(runtime: Executor):
+@pytest.mark.parametrize('field, value', [('helpers', ['manager']), ('pause_while_not_driving', True)])
+def test_a_remote_policy_refuses_unsupported_legacy_needs_before_inference(
+    runtime: Executor, field: str, value: object
+):
     policy, session = _policy_stating_needs()
-    session.metadata[policy_keys.NEEDS] = {'helpers': ['manager']}
-    with pytest.raises(PolicyCommandError, match='helpers'):
+    session.metadata[policy_keys.NEEDS] = {field: value}
+    with pytest.raises(PolicyCommandError, match=field):
         start_policy(runtime, policy)
     session.infer.assert_not_called()
     session.close.assert_called_once()
@@ -2553,12 +2559,11 @@ def test_a_run_records_no_needs_for_a_server_that_states_none(runtime):
     assert policy_keys.NEEDS not in runtime.metadata_snapshot()
 
 
-def test_a_run_records_the_needs_of_the_server_and_of_its_declared_stack_as_one_entry(runtime):
-    policy, _ = _policy_stating_needs(WRIST_NEEDS, Needs(observations=(keys.TASK,), pause_while_not_driving=True))
+def test_a_run_records_the_needs_of_the_server_and_of_its_declared_stack_as_one_entry(runtime: Executor):
+    policy, _ = _policy_stating_needs(WRIST_NEEDS, Needs(observations=(keys.TASK,)))
     start_policy(runtime, policy).close()
     needs = stated_needs(runtime.metadata_snapshot())
     assert sorted(needs.observations) == sorted([keys.TASK, keys.WRIST_IMAGE])
-    assert needs.pause_while_not_driving
 
 
 def test_a_remote_server_that_needs_an_observation_the_run_lacks_is_refused_before_it_gets_an_observation():

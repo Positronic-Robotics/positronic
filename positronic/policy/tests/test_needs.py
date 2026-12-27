@@ -14,13 +14,12 @@ from positronic.policy.needs import (
 )
 
 
-def test_a_meta_with_no_entry_states_no_needs_and_no_pause():
+def test_a_meta_with_no_entry_states_no_needs():
     assert stated_needs({}) == Needs()
-    assert not Needs().pause_while_not_driving
 
 
 def test_the_entry_reads_back_as_the_needs_it_states():
-    needs = Needs(observations=(keys.WRIST_IMAGE, keys.TASK), pause_while_not_driving=True)
+    needs = Needs(observations=(keys.WRIST_IMAGE, keys.TASK))
 
     assert stated_needs({policy_keys.TYPE: 'program', **needs_entry(needs)}) == needs
 
@@ -36,13 +35,11 @@ def test_an_entry_with_an_unknown_field_does_not_parse():
         stated_needs({policy_keys.NEEDS: {'observation': [keys.WRIST_IMAGE]}})
 
 
-def test_joined_needs_hold_each_item_once_in_the_order_first_stated_and_the_pause_of_any():
+def test_joined_needs_hold_each_observation_once_in_the_order_first_stated():
     first = Needs(observations=(keys.TASK, keys.WRIST_IMAGE))
-    second = Needs(observations=(keys.GRIP, keys.TASK), pause_while_not_driving=True)
+    second = Needs(observations=(keys.GRIP, keys.TASK))
 
-    assert joined_needs(first, second) == Needs(
-        observations=(keys.TASK, keys.WRIST_IMAGE, keys.GRIP), pause_while_not_driving=True
-    )
+    assert joined_needs(first, second) == Needs(observations=(keys.TASK, keys.WRIST_IMAGE, keys.GRIP))
     assert joined_needs(first, Needs()) == first
     assert joined_needs() == Needs()
 
