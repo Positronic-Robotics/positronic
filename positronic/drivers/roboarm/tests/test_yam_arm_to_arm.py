@@ -30,7 +30,7 @@ pytest.importorskip('shared_kinematics')
 
 CASES = int(os.environ.get('YAM_PAIR_CASES', '2'))
 # The least gap between the two arms where they are, under the faults of a case
-LEAST_GAP_M = 0.01
+LEAST_GAP_M = 0.005
 TURN_RAD = 1.2  # joint 1 of each arm turns this far toward the other arm
 CLEAN_LINK = pair_harness.LinkFaults()
 
@@ -79,7 +79,7 @@ def test_the_parts_of_an_arm_hold_the_meshes_of_its_links_and_its_gripper(openin
     model = MenagerieYam(geom.Transform3D.identity)
     joints = np.array([0.3, 1.0, 1.2, 0.2, -0.3, 0.4])
     model.pose(joints, opening)
-    parts = GapChecks(yam_parts(geom.Transform3D.identity, ()), 0.025).at(joints)
+    parts = GapChecks(yam_parts(geom.Transform3D.identity, ()), 0.025, 0.005).at(joints)
     for part, points in zip(model.parts, model.corners(), strict=True):
         rows = parts.fingers if part.body.endswith('_finger') else parts.rigid
         a, along = rows[:, :3], rows[:, 3:6] - rows[:, :3]
@@ -173,7 +173,8 @@ def test_an_arm_counts_the_command_that_the_other_arm_holds_once(box: bool):
     left, right = trace.other_arm_bindings
     assert (left[-1], right[-1]) == (1, 0)
     for arm in trace.traces:
-        assert arm.arm_meta is not None and arm.arm_meta[roboarm_keys.ARM_GAP] == 0.025
+        assert arm.arm_meta is not None
+        assert (arm.arm_meta[roboarm_keys.ARM_GAP], arm.arm_meta[roboarm_keys.HAND_GAP]) == (0.025, 0.005)
 
 
 @pytest.mark.parametrize('box', [True, False], ids=['box', 'no-box'])
@@ -181,7 +182,8 @@ def test_an_arm_with_no_shared_space_sends_no_count_of_the_other_arm(box: bool):
     trace = pair_harness.run_pair(_into_the_middle(duration_s=1.0), guard=box, shared=False)
     assert trace.other_arm_bindings == ([], [])
     for arm in trace.traces:
-        assert arm.arm_meta is not None and arm.arm_meta[roboarm_keys.ARM_GAP] is None
+        assert arm.arm_meta is not None
+        assert (arm.arm_meta[roboarm_keys.ARM_GAP], arm.arm_meta[roboarm_keys.HAND_GAP]) == (None, None)
 
 
 @pytest.mark.parametrize('at_s', [(0.0, 0.0), (0.5, 0.0)], ids=['at-once', 'right-first'])

@@ -29,9 +29,13 @@ logger = logging.getLogger(__name__)
 class SharedSpace:
     """How an arm shares its work space with one other arm.
 
-    A part of the arm keeps ``arm_gap_m`` from each part of the other arm. A finger may touch a finger. Where each arm
-    holds the other for ``mutual_hold_s``, the arm that ``goes_back`` goes back along its own path, ``back_rad`` at
-    most, and waits ``wait_s`` at most for the other arm to move on. Exactly one arm of a pair goes back.
+    A link of the arm keeps ``arm_gap_m`` from each link of the other arm. The parts of a hand are the gripper body, the
+    fingers and the attachments fixed to the link that carries the gripper. A part of a hand keeps ``hand_gap_m`` from
+    each part of the other arm, but a finger may touch each part of the other hand.
+
+    Where each arm holds the other for ``mutual_hold_s``, the arm that ``goes_back`` goes back along its own path,
+    ``back_rad`` at most, and waits ``wait_s`` at most for the other arm to move on. Exactly one arm of a pair goes
+    back.
 
     An arm holds still while the newest pose of the other arm is older than ``silent_s``. A blocking move waits
     ``meet_timeout_s`` at most for a pose of the other arm, and ``blocked_timeout_s`` longer than a free move while the
@@ -40,6 +44,7 @@ class SharedSpace:
 
     goes_back: bool
     arm_gap_m: float = 0.025
+    hand_gap_m: float = 0.005
     mutual_hold_s: float = 0.3
     back_rad: float = 0.5
     wait_s: float = 1.0
@@ -52,8 +57,14 @@ class SharedSpace:
 class PartCapsules:
     """The parts of an arm in the world frame, one capsule per row: the ends ``a`` and ``b``, then the radius, in m."""
 
-    rigid: np.ndarray  # the links, the gripper body and the attachments
+    links: np.ndarray  # with the attachments fixed to them
+    hand: np.ndarray  # the parts of the hand but the fingers
     fingers: np.ndarray
+
+    @property
+    def rigid(self) -> np.ndarray:
+        """The links and the hand without its fingers."""
+        return np.concatenate([self.links, self.hand])
 
 
 @dataclass(frozen=True)
@@ -110,42 +121,51 @@ class ArmParts:
 
 
 class GapChecks:
-    """The checks of the ``parts`` of one arm against the parts of another arm. Each pair keeps ``gap_m``, but a finger
-    and a finger keep nothing."""
+    """The checks of the ``parts`` of one arm against the parts of another arm, with the gaps of a ``SharedSpace``."""
 
-    def __init__(self, parts: ArmParts, gap_m: float):
+    def __init__(self, parts: ArmParts, arm_gap_m: float, hand_gap_m: float):
         import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-        model, params = parts.model, sk.GuardParams(other_clearance=gap_m)
-        finger, rigid = [], []
+        model, params = parts.model, sk.GuardParams(other_clearance=hand_gap_m)
+        hand_links = {model.bodies[i].capsule.link for i in parts.fingers}
+        links, hand, fingers = [], [], []
         for i, body in enumerate(model.bodies):
-            (finger if i in parts.fingers else rigid).append(body)
-        self._rigid, self._fingers = (
+            (fingers if i in parts.fingers else hand if body.capsule.link in hand_links else links).append(body)
+        self._links, self._hand, self._fingers = (
             sk.guard(sk.ArmModel(model.chain, bodies, model.self_collision, model.base_pose), None, params)
-            for bodies in (rigid, finger)
+            for bodies in (links, hand, fingers)
         )
+        self._link_widening_m = arm_gap_m - hand_gap_m  # a check of two links adds it to the clearance of the checks
 
     @staticmethod
     def _rows(capsules: Sequence['sk.WorldCapsule']) -> np.ndarray:
         return np.array([[*c.a, *c.b, c.radius] for c in capsules], dtype=np.float64).reshape(-1, 7)
 
     def at(self, joints: np.ndarray) -> PartCapsules:
-        rigid, fingers = (self._rows(guard.capsules_at(joints)) for guard in (self._rigid, self._fingers))
-        return PartCapsules(rigid, fingers)
+        return PartCapsules(
+            *(self._rows(guard.capsules_at(joints)) for guard in (self._links, self._hand, self._fingers))
+        )
 
     @staticmethod
-    def _bodies(rows: np.ndarray) -> list['sk.WorldCapsule']:
+    def _bodies(rows: np.ndarray, wider_m: float = 0.0) -> list['sk.WorldCapsule']:
         import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-        return [sk.WorldCapsule(row[:3], row[3:6], row[6]) for row in rows]
+        return [sk.WorldCapsule(row[:3], row[3:6], row[6] + wider_m) for row in rows]
 
     def clear_step(self, starts: Sequence[np.ndarray], step: np.ndarray, others: Sequence[PartCapsules]) -> np.ndarray:
         """``step``, or the part of it, with one slide, that each check lets through from each of ``starts``. A pair
-        nearer than the gap may only stay or go apart."""
-        rigid = [self._bodies(other.rigid) for other in others]
+        nearer than its gap may only stay or go apart."""
+        links = [self._bodies(other.links) for other in others]
+        wide_links = [self._bodies(other.links, self._link_widening_m) for other in others]
+        hands = [self._bodies(other.hand) for other in others]
         fingers = [self._bodies(other.fingers) for other in others]
+        checks = (
+            (self._links, [*wide_links, *hands, *fingers]),
+            (self._hand, [*links, *hands]),
+            (self._fingers, links),
+        )
         for start in starts:
-            for guard, bodies in ((self._rigid, [*rigid, *fingers]), (self._fingers, rigid)):
+            for guard, bodies in checks:
                 clip = guard.clip(start, start + step, bodies)
                 if clip.others_bound:
                     step = np.asarray(clip.q, dtype=np.float64) - start
@@ -190,7 +210,7 @@ class ArmToArmGuard:
         clock: pimm.Clock,
     ):
         self.shared = shared
-        self._checks = GapChecks(parts, shared.arm_gap_m)
+        self._checks = GapChecks(parts, shared.arm_gap_m, shared.hand_gap_m)
         self._out, self._in, self._clock = out, other, clock
         self._log = LogEvery(logger, clock, self._LOG_EVERY_S)
         self._pose: ArmPose | None = None  # the newest pose of the other arm

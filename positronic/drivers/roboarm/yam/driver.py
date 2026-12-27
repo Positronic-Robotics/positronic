@@ -582,7 +582,7 @@ class _Arm(DriverRun[command.CommandType]):
         it does not report. A chain with a gripper force limit runs the gripper force cap of this moment and the grasp
         tuning, and its limiter holds a stalled gripper with the force of that limit. i2rt's sim chain runs no friction
         and no gripper force limit, and reports neither. The meta names the attachments that the checks keep clear,
-        the heat limits that the arm stops at, whether its guard runs the self-collision clip, and the gap that it
+        the heat limits that the arm stops at, whether its guard runs the self-collision clip, and the gaps that it
         keeps to the other arm. A guard with a box adds the box."""
         self._reported_force_cap_n = self._force_cap_n
         info = self._robot_info
@@ -594,6 +594,7 @@ class _Arm(DriverRun[command.CommandType]):
             roboarm_keys.CLIP_SELF_COLLISION: self._guard is not None and self._guard.clip_self_collision,
             roboarm_keys.SLIDE_ALONG_SIDES: self._guard is not None and self._guard.slide_along_sides,
             roboarm_keys.ARM_GAP: None if self._arm_to_arm is None else self._arm_to_arm.shared.arm_gap_m,
+            roboarm_keys.HAND_GAP: None if self._arm_to_arm is None else self._arm_to_arm.shared.hand_gap_m,
             roboarm_keys.SLIDE_ALONG_OWN_LINKS: self._guard is not None and self._guard.slide_along_own_links,
         }
         if self._guard is not None and self._guard.slide_along_sides:
