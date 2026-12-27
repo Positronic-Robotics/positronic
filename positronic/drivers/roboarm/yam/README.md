@@ -1,4 +1,4 @@
-# YAM: the joint motion limits, the stream and the obstacles
+# YAM: the joint motion limits, the stream, the obstacles and the other arm
 
 `Motion` (`roboarm/motion.py`) sets the speed, acceleration and jerk limit of each joint of a YAM arm, on each streamed
 target. `StreamTuning` (`stream.py`) sets how a streamed target moves the arm within those limits. `Obstacles`
@@ -85,6 +85,31 @@ the step grows to the new usual tick no faster than the joint acceleration limit
 The approach to an obstacle counts the same time. A blocking move, a hold and the park slide within the farthest joint
 of their step.
 
+## Two arms in one work space
+
+With a `SharedSpace`, an arm keeps each of its parts 25 mm from each part of the other arm: the links, the gripper body,
+the fingers and the `attachments`. A finger and a finger keep no gap, so the arms can hand over an object. The guard
+checks each step to the chain at the joints sent and at the joints read. A step that takes a pair apart is always free.
+
+The two drivers send each other their parts in each tick, from `pose` of each arm to `other_pose` of the other arm.
+`wire_embodiment` connects the two arms of an embodiment that have a `SharedSpace`. Exactly one of them has
+`goes_back=True`. The guard is off without a `SharedSpace`. `cfg.embodiment.yam_bimanual` gives one to each arm with
+`keep_arms_apart=True`: the right arm goes back.
+
+- **Each arm holds the other for 0.3 s.** The arm that goes back returns along its own path, 0.5 rad at most. It then
+  waits 1 s at most for the other arm to move on, and takes its command again. The path back goes through each check of
+  the arm. An arm that a check stops on the path ends the way back and waits there.
+- **No new pose of the other arm for 60 ms.** The arm holds still, and goes on with the next pose. A blocking move waits
+  30 s for the first pose, then fails. An arm that parked and let go says so, and its last pose stands.
+- **The park of a shutdown.** It does not wait for a silent arm. It keeps clear of the last pose of that arm.
+- **A blocking move that the other arm holds.** It gets 10 s more than a free move, then answers `BOUNDED`.
+
+The port `other_arm_bindings` of an arm counts the commands that the other arm held the arm short of. A recording keeps
+the count as `robot_state.{side}.guard.other_arm_bindings`. The arm meta carries the gap as `arm_gap`.
+
+The gap can be smaller than 25 mm for a short time. The pose of the other arm is one tick old or more, so the gap loses
+the speed of approach times that age.
+
 ## Add or change a wall
 
 An obstacle is a `box` config: its lower and its upper corner in meters, in the world frame of the embodiment. The
@@ -127,5 +152,30 @@ target under the desk by some centimeters on the way, with each value.
 
 The arm refuses a box whose `side_rule` is `toward_part` while `slide_along_sides` is False.
 
-The arm meta states `slide_along_sides`, False for an arm that runs no guard. With True, it also states
-`slide_approach_per_s`.
+The guard also keeps the links, the gripper and the attachments of the arm clear of each other
+(`clip_self_collision`). Two such parts at the limit of their clearance stop the whole move, also a move along the own
+link. With `slide_along_own_links`, they take only the part of the move toward each other, so the arm goes on along its
+link or away from it. It is off by default, and it needs `slide_along_sides`.
+
+The arm meta states `slide_along_sides` and `slide_along_own_links`, each False for an arm that runs no guard. With
+`slide_along_sides`, it also states `slide_approach_per_s`.
+
+## The range of joint 1
+
+`joint1_range` is the lowest and the highest angle of joint 1, the base joint, in radians. By default an arm has the
+range of the motor chain, -2.62 to 3.14 rad, so it can turn back past its own base. In a bimanual rig it can then touch
+the other arm, or a part that stands behind the bases. `yam_bimanual` takes one range for each arm. Toward the other
+arm, joint 1 of the left arm (+y) goes down and joint 1 of the right arm goes up. So this stops each arm 110 degrees
+toward the other one:
+
+```
+--eval.embodiment.joint1_range='{"left": [-1.92, 3.14], "right": [-2.62, 1.92]}'
+```
+
+Each target stops at the range: joint and Cartesian targets, policies and teleop, and blocking moves, which end
+`BOUNDED` there. The other joints of a joint target go on. An arm that starts past the range, for example after a person
+turned it by hand, comes back from where it is at the speed of its move. The driver refuses a range that leaves out the
+start pose or the parking pose, or that ends nearer to the parking pose than a park corrects joint 1 by. The range works with no `box`, and it looks at joint 1 only: it does not know where the
+other arm or an obstacle is.
+
+The arm meta states `joint1_range` where it is set.

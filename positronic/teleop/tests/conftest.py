@@ -13,6 +13,7 @@ from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 from positronic.eval import InferenceCharge
 from positronic.offboard.client import InferenceClient, InferenceSession
 from positronic.policy.executor import Executor
+from positronic.policy.tests.conftest import statics as statics
 
 
 @pytest.fixture(autouse=True)

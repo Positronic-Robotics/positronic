@@ -54,7 +54,7 @@ Each span has a level, and a process records the spans at or below its active le
 | Level | Records | Rate on a real robot |
 |---|---|---|
 | `call` | the pass, each episode, reset and policy call, with their spans: `eval.pass`, `episode`, `reset`, `policy.submit`, `policy.prepare`, `policy.encode` of a call, `policy.infer`, `wire.send`, `wire.recv`, the `record.io` that opens and closes the episode's writer | a few spans per policy call |
-| `step` | also the spans of each control step: `harness.step`, one `<processor>` span per processor per step, `record.io` of each append at a step, `step.record_wait_ms` of the samples between steps, `driver.command`, the client `env.step` and `materialize` | hundreds of spans per second |
+| `step` | also the spans of each control step: `harness.step`, one `<processor>` span per traced resumption, `record.io` of each append at a step, `step.record_wait_ms` of the samples between steps, `driver.command`, the client `env.step` and `materialize` | hundreds of spans per second |
 
 `POSITRONIC_TELEMETRY_LEVEL` names the level, `call` or `step`, and each process that a run spawns inherits it.
 Unset, `--timing` records at `step`, because the report reads the step spans. The sidecar that a recording run
@@ -63,18 +63,48 @@ interpreter lock, so the step spans add latency to the control loop. A profiling
 `POSITRONIC_TELEMETRY_LEVEL=step`. A name that is not a level stops the run.
 
 A span above the level returns one shared inert span: the helper builds no attributes and queues nothing for
-export. Instrumented code gives a span that opens once per control step, or more often, the level `telemetry.Level.STEP`, the
-second positional argument of each helper;
-every other span takes the default, `CALL`. A span at `call` that opens inside an unrecorded step span parents to
+export. Spans that open once per control step or more often use `telemetry.Level.STEP`. Other spans take the
+default, `CALL`. A span at `call` that opens inside an unrecorded step span parents to
 the innermost anchor, for example the episode. The env server of a simulation writes its own file with its own
 writer, and it records every span at both levels.
 
-The recording stack is not a default dependency: it ships in the `telemetry` extra
+Built-in processors decorate `run` with `@telemetry.instrument(profile=telemetry.Level.STEP)`. Custom processors can
+opt in with the same decorator. Each `send` or `throw` gets a span named for the concrete processor class.
+Priming and time suspended at a yield are excluded.
+
+The span exporter is not a default dependency: it ships in the `telemetry` extra
 (`uv sync --extra telemetry`, or `pip install positronic[telemetry]`), which the dev dependency group pulls in,
 so a checkout has it. `--timing` raises without it and names the extra. A recording run without it warns and
 records no spans, because a run delivers episodes and the sidecar is not one. The RoboLab image ships the repo
 and resolves its dependencies at run time, so a timed eval inside it names the extra on the invocation itself:
 `uv run --extra telemetry positronic eval run … --timing`.
+
+## Scopes and recording
+
+`telemetry.records_to(recorder)` binds one destination for `telemetry.append(name, value)` and
+`telemetry.set_static(name, value)`. Both operations use the current scope and do nothing without a recorder.
+Submitted calls inherit the scope and recorder at submission.
+
+The [harness](../positronic/policy/DESIGN.md#recording-and-logging) binds an `EpisodeLog`. `append` adds a
+timestamped sample to a series. `set_static` keeps the latest value without a timestamp or a copy. Do not
+mutate it after publishing; publish a new value instead. Without a dataset writer, profiling uses a log
+that keeps only static values and ignores series.
+
+`with telemetry.scope('base'):` prefixes series and static names and labels spans with a `scope` attribute. Nested scopes
+join with dots. `with telemetry.scope(None):` starts at the root, for example when a model server records a
+session under its own field names. Exiting restores the enclosing scope. Span names stay unchanged. Set `scope`
+on a generator's decorator rather than holding a context manager open across a yield:
+
+```python
+@telemetry.instrument(profile=telemetry.Level.STEP, scope='model')
+def predict(obs):
+    prediction = model(obs)
+    telemetry.append('confidence', prediction.confidence)
+    return prediction
+```
+
+Under `base`, each call appends to `base.model.confidence` and its `predict` span carries `scope=base.model`.
+Omit `profile` to keep just the scope. Omit `scope` to profile without adding a prefix.
 
 ## File layout
 
@@ -110,7 +140,7 @@ The span names are the contract:
 | Span | Parent | Attributes | Measures |
 |---|---|---|---|
 | `eval.pass` | root | `run.id`, policy name | one eval sweep (its wall is `W_pass`) |
-| `episode` | `eval.pass` | `episode.index` + the trial's flat `params` keys; `inference.policy.*`, the scalar fields of the policy's recorded metadata, at start and again before the policy cleanup; at end `episode.steps`, `episode.virtual_s`, `episode.steps_late_ge_<N>ms`, `episode.encodes`, `episode.encodes_gt_<N>ms`, `episode.encodes_sum_ms`, `episode.frame_reads`, `episode.frame_reads_wait_ge_<N>ms`, `episode.frame_reads_wait_sum_ms`, `episode.frames_driver_timed`, `episode.frames_driver_ge_<N>ms`, `episode.frames_driver_sum_ms`, `episode.waypoints.hold_sum_ms`, `episode.waypoints.hold_max_ms` | one rollout's wall |
+| `episode` | `eval.pass` | `episode.index` + the trial's flat `params` keys; `inference.policy.*`, the scalar fields of the policy's recorded metadata, at start and again before the policy cleanup; at end `episode.steps`, `episode.virtual_s`, `episode.steps_late_ge_<N>ms`, `episode.encodes`, `episode.encodes_gt_<N>ms`, `episode.encodes_sum_ms`, `episode.frame_reads`, `episode.frame_reads_wait_ge_<N>ms`, `episode.frame_reads_wait_sum_ms`, `episode.frames_driver_timed`, `episode.frames_driver_ge_<N>ms`, `episode.frames_driver_sum_ms` | one rollout's wall |
 | `reset` | `episode` | — | scene reset (the harness readying the rig + the producer publishing what it drew) |
 | `env.step` | `episode` | — | the client-observed env step (materialisation included) |
 | `materialize` | `env.step` | — | client-side observation assembly (shared-memory image alloc + camera copies) |
@@ -195,8 +225,9 @@ uv run python -c "import sys,numpy as np;from positronic import telemetry as t, 
 
 ### Reading holds and observation age
 
-The `episode` span carries `episode.waypoints.hold_sum_ms` and `episode.waypoints.hold_max_ms` when a
-`TrajectoryPlayer` plays the trajectories of the policy. A hold is the time from the end of the plan to the first
+The `episode` span and dataset use the same `inference.policy.eval.schedule.*` names for `TrajectoryPlayer`
+statistics, including `hold_sum_ms` and `hold_max_ms`. The timing report also reads legacy spans with the
+`episode.waypoints.*` prefix. A hold is the time from the end of the plan to the first
 command of the next chunk. During a hold the arm keeps its last target. The wait for the first chunk does not
 count, and a hold that the episode end cuts does not count. The hold share of a rollout is
 `hold_sum_ms / 1000 / episode.virtual_s`.

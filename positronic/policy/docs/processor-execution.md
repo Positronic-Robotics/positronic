@@ -282,21 +282,23 @@ select the input type: a deadline and an answer can coincide.
 ## Removing the processor's dependency on Runtime
 
 A run needs its inputs and its explicit dependencies. The harness still needs a clock, workers and a recorder.
-Moving those responsibilities out of `run` requires separating three uses of `set_metadata`:
+Separate startup requirements, episode facts and telemetry:
 
 | Information | Consumer | Consequence for the design |
 | --- | --- | --- |
 | Needs and pose frames learned during preparation | [Harness](../harness.py) and [selector](../selector.py) before control starts | Expose a run's requirements at startup, even without recording. |
-| Effective server parameters, session identity and source outcome | Episode readers, including the [DAgger dataset](../../dagger/reader.py) | Preserve the facts needed to interpret an episode, including on early termination. |
-| Usage, transcript, skipped samples and schedule statistics | Episode records and telemetry | Decide which values need a final summary and which are better recorded as events. |
+| Remote settings and session identity | Episode readers | Publish static values at startup. Replace the session ID only once a reconnected session answers. |
+| Source outcome | [DAgger dataset](../../dagger/reader.py) | Publish the source and its end with `telemetry.set_static` when the selector returns, not while a driver waits for handback. |
+| Skipped samples and schedule statistics | Episode records and profiling | Publish the latest totals with `telemetry.set_static` before cleanup. |
+| LLM usage and transcript | Episode and server records | Publish cumulative usage and the local transcript as static values. Keep the served transcript in the session record. |
 
 > A processor must be able to describe what it needs without a recorder, and report what it did without
 > changing its computation.
 
-Static configuration already has `meta()`. Try returning run requirements at the initial yield, before the
-first input. A remote run can then report what it learned when opening the session. A parent must combine
-its children's declarations. A diagnostic log cannot replace that handshake. Conversely, [episode logging](../DESIGN.md#recording-and-logging)
-can drop samples. Do not rely on it for a fact that changes control or determines whether data qualifies for training.
+Separate the responsibilities of `meta()` before replacing it. A remote run can learn its inputs only when
+its session opens. Whether that calls for a startup handshake is open. [Episode series](../DESIGN.md#recording-and-logging)
+can drop samples, so they cannot carry facts that determine whether data qualifies for training. Static values
+bypass that queue. Neither channel supplies control inputs.
 
 For server reporting, distinguish what belongs in a reply from what belongs in a diagnostic stream. The
 [LLM server](../../vendors/llm/server.py) returns cumulative usage with each reply and writes a separate session
@@ -319,6 +321,13 @@ required episode records remain open.
 4. **What crosses a session boundary?** Test input order under pipelining, generator return versus exception,
    a disconnect during a wait and cleanup. An uncaught exception closes a Python generator. Retrying after a
    state change is not necessarily safe.
+5. **Who may see which signals?** Distinguish what the harness exposes to each policy from what a server
+   requests and what the recorder retains. Filtering at transmission cannot undo earlier disclosure.
+6. **Which inputs need declarations?** Test a field renamed before a remote call and a selector whose
+   children need different inputs. What must be checked before either child runs? How should pose frames
+   be checked without `meta()`? Does any policy need rig information before its first observation?
+7. **Who advances a child?** Compare a suspended program with a model producing shadow predictions during
+   takeover. Revisit helper dependencies, `pause_while_not_driving`, handback and commands withheld by a parent.
 
 ## Migration plan
 
@@ -333,24 +342,36 @@ removing the `Runtime` argument. Keep the public signature change separate from 
    Attach sample age to the nearest enclosing span of the requested name. Skip it if that span is absent;
    adding an intermediate span must not redirect the measurement. Reuse `policy.submit` for worker calls
    rather than opening a second span around the same work.
-3. **Run lifecycle and requirements.** Extract generator priming and closure from `Runtime.start`. Try the
-   initial yield for requirements. Combine child needs and frames before the first observation, including
-   requirements learned during a remote handshake. Account for recording needs separately.
-4. **Reporting.** Separate scoped, write-only diagnostics from required episode records and startup data.
-   Test early termination and server reporting before removing `record` and `set_metadata` from processors.
+3. **Run startup.** Let the caller prime and close the generator. Built-in processors decorate `run` to trace each
+   resumption. Callers need no knowledge of instrumentation. Leave requirements and metadata unchanged.
+4. **Reporting.** Use the same scoped names for timestamped series (`telemetry.append`) and static values
+   (`telemetry.set_static`), independent of profiling. Store schedule totals under the same names in the dataset
+   and episode span. The timing report, not the harness, interprets these fields and reads legacy spans.
+   Separate required episode records and startup data before removing `Runtime.set_metadata()`. Test early
+   termination and server reporting.
    Try targeting `harness.step` by name instead of threading `step_ms` and the GC span through helpers.
    Compare the cost with batched writes and preserve episode counts for samples taken between steps.
-5. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
+5. **Policy identification and requirements.** Immediately after removing `Runtime.set_metadata()`, split
+   `meta()` into policy and server identification, startup requirements and static telemetry. Remove
+   `_EpisodeTelemetry.describe_policy()` once scalar statics reach the episode span directly. Preserve policy
+   identity when reset fails and server identity when cleanup fails. Do this before changing answer visibility.
+6. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
    charge the whole outer call. Test overlap, missed deadlines and environment termination with controlled clocks.
-6. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Replace global
+7. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Replace global
    `has_ready_answers()` checks with each child's declared interests. Add waiting and delegation helpers.
-7. **Execution.** Bind workers to `Async`, move submission out of ordinary processors and test ordering,
+8. **Execution.** Bind workers to `Async`, move submission out of ordinary processors and test ordering,
    admission, cancellation and draining. Remove the remaining `Runtime` arguments separately.
    Simplify telemetry: let `Async` own worker execution and `Remote` own the round trip. Rename
    `policy.submit` at this boundary: it times execution, not submission. Preserve `charged_ms` and the
    timing report's grouping of encodes by call.
-8. **Serving.** Start one generator per session, then separate `Remote` from policy assembly. Compare a
-   stateful run locally and remotely, including codec placement. Prefer preserving the wire over maintaining
-   two Python APIs. Keep the server installation lightweight.
+9. **Processors inside servers.** Let a model session run a composition of processors around the loaded model.
+   Try moving [DreamZero's frame history and prediction cadence](../../vendors/dreamzero/serving/server.py)
+   into a processor. Verify that sessions share weights but not history, and that the same stack runs locally.
+   Keep the server installation lightweight.
+10. **Remote execution.** Separate `Remote` from policy assembly. Forward resumptions to a session and compare
+    a stateful run locally and remotely, including codec placement. Preserve the wire where possible.
+    Replace `Model.usage()` with generic telemetry propagation across the remote boundary. Start with
+    cumulative usage; keep transcripts on the server. Decide which fields cross, how scopes compose and
+    how to represent timestamps from different clocks.
 
 Revisit buffer optimizations, `SERVER` charging and cross-machine notifications separately.

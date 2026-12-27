@@ -138,6 +138,8 @@ JOINT_VEL = f'{ROBOT_STATE}{JOINT_VEL_SUFFIX}'
 EE_POSE = f'{ROBOT_STATE}{EE_POSE_SUFFIX}'
 EE_WRENCH = f'{ROBOT_STATE}{EE_WRENCH_SUFFIX}'
 ROBOT_STATUS = f'{ROBOT_STATE}{STATUS_SUFFIX}'
+# How many commands the other arm of a shared work space held an arm short of. The arm sends it beside its state.
+GUARD_OTHER_ARM_BINDINGS = f'{ROBOT_STATE}.guard.other_arm_bindings'
 GRIP = 'grip'
 # The embodiment an observation came from, so a multi-embodiment policy can tell which robot it is driving.
 DESCRIPTOR = 'descriptor'

@@ -796,7 +796,9 @@ def _held(step: Step) -> bool:
     return step.outputs[CONTROL_SOURCE] == MANAGER and step.outputs.get(MANAGER_HOLD) is True
 
 
-def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fails_the_run(socket_path, runtime):
+def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fails_the_run(
+    socket_path: Path, runtime: Executor, statics: dict[str, Any]
+):
     service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='operator-terms')
     model = _Grasp()
     policy = Dagger(model, _policy(socket_path, takeover=True))
@@ -804,7 +806,7 @@ def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fa
     with service, _Headset(service) as headset:
         with _press_in_ready_wait(service, headset, b=1.0):
             run = start_policy(runtime, SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
-        metadata = runtime.metadata_snapshot()[f'{MANAGER}.{policy_keys.SERVER}']
+        metadata = statics[f'{MANAGER}.{policy_keys.SERVER}']
         assert metadata[policy_keys.LICENSE] == 'operator-terms'
         assert metadata[server_keys.EFFECTIVE_PARAMS]['takeover'] is True
         first = _drive_until(run, lambda _: OBS[keys.TASK] in service.view_text().lines)
@@ -2825,7 +2827,7 @@ def test_the_client_sends_the_cameras_that_the_session_names(service, socket_pat
 def test_a_cancel_fails_the_run_before_its_first_step(service, socket_path, runtime):
     with _Headset(service) as headset, _press_in_ready_wait(service, headset, stick=1.0):
         with pytest.raises(RuntimeError, match='cancelled the trial'):
-            runtime.start(_policy(socket_path))
+            start_policy(runtime, _policy(socket_path))
     _until_cleared(service)
 
 
@@ -2833,7 +2835,7 @@ def test_no_ready_within_the_ready_limit_fails_the_run(socket_path, runtime):
     with TeleopService(ServedUnixSocket(socket_path), ready_limit=0.3, silence_limit=0.1, hold_sec=HOLD_SEC) as service:
         started = time.monotonic()
         with pytest.raises(RuntimeError, match='ready limit'):
-            runtime.start(_policy(socket_path))
+            start_policy(runtime, _policy(socket_path))
         assert time.monotonic() - started < 0.3 + 2.0
         _until_cleared(service)
 
@@ -2958,7 +2960,9 @@ class _ReadyWaitOnAFakeClock(wire.ClientConnection):
         return 'closed'
 
 
-def test_the_default_deadlines_of_a_teleop_policy_outlast_a_five_minute_wait_for_ready(runtime):
+def test_the_default_deadlines_of_a_teleop_policy_outlast_a_five_minute_wait_for_ready(
+    runtime: Executor, statics: dict[str, Any]
+):
     """A run of ``cfg.policy.teleop`` with its default deadlines starts when Ready comes after five minutes."""
     clock = _FakeTime()
     ready_at = TELEOPERATOR_GETS_READY_SEC + ModelServer.WAITING_INTERVAL_SEC
@@ -2969,7 +2973,7 @@ def test_the_default_deadlines_of_a_teleop_policy_outlast_a_five_minute_wait_for
     ):
         run = start_policy(runtime, policy)
     try:
-        assert runtime.metadata_snapshot()[policy_keys.SESSION_ID] == 'teleop'
+        assert statics[policy_keys.SESSION_ID] == 'teleop'
         assert clock.now == ready_at
     finally:
         run.close()
@@ -4540,7 +4544,7 @@ def test_the_default_dagger_manager_cannot_use_phone_touch(
     with ThreadPoolExecutor(max_workers=1) as pool:
         ready = pool.submit(_touch_ready, service)
         with pytest.raises(ValueError, match='manager.*pause_while_not_driving'):
-            runtime.start(policy).close()
+            start_policy(runtime, policy).close()
         ready.result()
     _until_cleared(service)
 
@@ -5002,7 +5006,7 @@ def test_a_session_with_a_stereo_camera_fails_at_its_start_when_no_stereo_pair_o
     cameras = [keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE]
     with service:
         with pytest.raises(RuntimeError, match=refusal):
-            runtime.start(_policy(socket_path, cameras=cameras, stereo_camera=keys.EXTERIOR_IMAGE))
+            start_policy(runtime, _policy(socket_path, cameras=cameras, stereo_camera=keys.EXTERIOR_IMAGE))
         assert service.state().phase is Phase.IDLE
         assert not service.asks_for_stereo(keys.EXTERIOR_IMAGE), 'a session that did not start asks for no pairs'
 
@@ -9300,7 +9304,7 @@ def test_a_session_with_a_stereo_camera_and_no_stereo_pair_fails_and_leaves_the_
     _drop(websocket)
     refusal = 'the session shows image.exterior in stereo, and no stereo pair of it came in 0.2 s'
     with pytest.raises(RuntimeError, match=refusal):
-        runtime.start(_policy(socket_path, cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE))
+        start_policy(runtime, _policy(socket_path, cameras=[keys.EXTERIOR_IMAGE], stereo_camera=keys.EXTERIOR_IMAGE))
     connection = connect(socket_path)
     connection.wait_open()
     assert service.phase is Phase.RUNNING
