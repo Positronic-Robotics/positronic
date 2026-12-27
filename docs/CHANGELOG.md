@@ -15,6 +15,13 @@
 - The `ora` vendor serves Ora, the bimanual YAM policy of Amazon FAR, through Ora's own model server ([#1826](https://github.com/Positronic-Robotics/positronic/pull/1826))
 - `docker/Dockerfile.serve-ora` builds a serving image of Ora for two YAM arms, with Ora's model server, its mixed-precision checkpoint and its drafter inside, so it starts with no network. It needs a Blackwell GPU
 
+### Telemetry
+- `Runtime.record` was removed. Use `telemetry.append(name, value)` for timestamped samples under `policy.log.<name>` and `telemetry.set_static(name, value)` for the latest value under `inference.policy.<name>`. Recording works without profiling.
+- Selector outcomes, schedule statistics, remote session details and LLM usage and transcripts are reported through static telemetry. Publish a new value when it changes rather than mutating one already published.
+- Use [`telemetry.scope(name)`](telemetry.md#scopes-and-recording) to prefix series and static names and label profiling spans. Submitted work inherits the scope and recorder. `telemetry.records_to(recorder)` binds a recorder outside the harness.
+- `Runtime.start` was removed. Start a policy with `run = policy.run(runtime)` and `next(run)`, and close it when done. Decorate `run` with `@telemetry.instrument(profile=telemetry.Level.STEP)` to time each generator resumption without counting time suspended at `yield`.
+- Use `telemetry.append(name, value, lossless=True)` for [series](../positronic/policy/DESIGN.md#recording-and-logging) that must be recorded in full. Lossless writes can delay the next step. Custom recorders must accept the `lossless` keyword to handle these series. Other series remain best effort.
+
 ### Teleop
 - A teleop session can name its input with the session parameter `teleop_input`: `HEADSET` or `LEADERS`. A session that names none uses the input of the service, as before. The service refuses a session that names an input that it does not take
 - `positronic teleop --input_per_session=True` takes the headset and the leader arms in one service. Each session picks its input with `teleop_input`, and a session that names none uses the headset. The leaders take the controls from the pedal or the keys of the window ([teleop](../positronic/teleop/README.md#the-headset-and-leader-arms-in-one-service))

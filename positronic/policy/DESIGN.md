@@ -377,12 +377,15 @@ time of its first step, the chunk length, and each numeric command value of the 
 its steps, made flat, with the step count of the first chunk of the run. An output name is not `log` and does not
 start with `log.`.
 
-Series are best effort. The episode log queues a bounded number of bytes without waiting for the writer. A full queue
-drops the new value. The harness moves the queued values into the recording on its control thread, for a bounded
-time in each pass of its loop, and moves the rest at the episode end. The log rejects a value of another type, such
-as an image, and a value that the recording refuses, such as an array of a new length. The static items
-`policy_log.dropped` and `policy_log.rejected` count both by series, and `policy_log.version` is the version of the
-names and timelines of the log. A value that a call records after the recording closed is lost.
+Series are best effort by default. A full queue drops new samples. The log rejects unsupported values and
+samples the writer refuses. `policy_log.dropped` and `policy_log.rejected` count these by series.
+`policy_log.version` identifies the names and timelines of the log.
+
+Use `telemetry.append(name, value, lossless=True)` when a missing sample would invalidate the recording.
+Use one mode per series. Mixing modes or rejecting a lossless sample fails the recording. Lossless samples
+queue without a byte limit. Each pass of the control loop writes all pending lossless samples first, then
+uses any remaining time for best-effort samples. Writes can delay the next step. Episode end drains both
+queues. After close, best-effort samples are lost and lossless appends raise.
 
 `telemetry.set_static(name, value)` replaces the value under that name without a timestamp or an event queue.
 Do not mutate a published value. The harness includes these values in `inference.policy`. When profiling

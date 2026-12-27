@@ -30,6 +30,7 @@ def test_without_a_stamp_only_static_values_are_kept():
     log = EpisodeLog()
     log.append('plan', 1)
     log.append('invalid', object())
+    log.append('label', object(), lossless=True)
     log.set_static('plan', [1])
     latest = [2]
     log.set_static('plan', latest)
@@ -93,6 +94,58 @@ def test_a_drain_stops_at_its_budget_and_the_next_drain_goes_on_in_order():
     assert written == [0, 1, 2, 3, 4, 5]
     log.drain(write)
     assert written == list(range(10))
+
+
+def test_lossless_samples_bypass_a_full_queue_and_use_the_drain_budget_first():
+    now = [0]
+    log = EpisodeLog(Stamps(), max_bytes=ENTRY_BYTES, clock_ns=lambda: now[0])
+    log.append('latency', 1)
+    log.append('label', True, lossless=True)
+    log.append('label', False, lossless=True)
+    log.append('latency', 2)
+    written = []
+
+    def write(series: str, value: Any, stamp: Time) -> None:
+        written.append((series, value, stamp))
+        now[0] += 10
+
+    log.drain(write, budget_ns=10)
+    assert written == [('label', True, Time(world=2)), ('label', False, Time(world=3))]
+    log.close()
+    assert _drained(log) == [('latency', 1, Time(world=1))]
+    assert log.dropped == {'latency': 1}
+
+
+def test_a_drain_writes_the_pending_lossless_batch_and_spends_the_remaining_budget_on_diagnostics():
+    log = EpisodeLog(Stamps(), clock_ns=lambda: 0)
+    log.append('latency', 1)
+    log.append('label', 2, lossless=True)
+    written = []
+
+    def write(series: str, value: Any, stamp: Time) -> None:
+        written.append(value)
+        if value == 2:
+            log.append('label', 3, lossless=True)
+
+    log.drain(write, budget_ns=1)
+    assert written == [2, 1]
+    assert _drained(log, budget_ns=0) == [('label', 3, Time(world=3))]
+
+
+@pytest.mark.parametrize('first_lossless', [True, False])
+def test_a_series_cannot_switch_queues_even_when_appended_through_a_mapping(first_lossless: bool):
+    log = EpisodeLog(Stamps())
+    log.append('call', {'id': 1}, lossless=first_lossless)
+    log.append('call.id', 2, lossless=not first_lossless)
+    with pytest.raises(ValueError, match=r'call.id mixes'):
+        _drained(log, budget_ns=0)
+
+
+def test_a_lossless_append_to_a_closed_recording_raises():
+    log = EpisodeLog(Stamps())
+    log.close()
+    with pytest.raises(RuntimeError, match='label'):
+        log.append('label', 1, lossless=True)
 
 
 def test_a_mapping_makes_one_series_for_each_key_with_one_stamp_and_an_array_is_copied():
@@ -242,12 +295,13 @@ def test_the_loss_counts_are_read_once_the_log_is_closed():
     assert log.dropped == {'id': 1} and log.rejected == {}
 
 
-def test_values_from_many_threads_leave_in_the_order_of_their_stamps():
+@pytest.mark.parametrize('lossless', [False, True])
+def test_values_from_many_threads_leave_in_the_order_of_their_stamps(lossless: bool):
     log = EpisodeLog(Stamps())
 
     def record(thread: int) -> None:
         for count in range(200):
-            log.append('value', thread * 1000 + count)
+            log.append('value', thread * 1000 + count, lossless=lossless)
 
     threads = [threading.Thread(target=record, args=(thread,)) for thread in range(4)]
     for thread in threads:

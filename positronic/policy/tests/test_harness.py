@@ -3539,6 +3539,42 @@ def test_a_logged_value_that_the_recording_refuses_is_counted_and_the_episode_go
     assert list(episode[MOTOR].values()) == [1]
 
 
+def test_an_invalid_lossless_value_from_a_worker_fails_the_recording(episode_harness: Any):
+    def record():
+        telemetry.append('labels', {'bad': object()}, lossless=True)
+
+    class Record(Policy):
+        def run(self, runtime: Runtime) -> PolicyRun:
+            obs = yield
+            runtime.submit(record)
+            obs = yield Step({}, obs[OBS.TIME_NS] + 1_000_000)
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('record', 2.0), Record(), h.dataset))
+    with pytest.raises(ValueError, match=r'labels.bad'):
+        _until_answered(h, answer)
+    assert h.dataset.episodes[0].aborted
+
+
+def test_a_writer_refusal_aborts_the_episode_for_a_lossless_series(episode_harness: Any, tmp_path: Path):
+    class Record(Policy):
+        def run(self, runtime: Runtime) -> PolicyRun:
+            obs = yield
+            telemetry.append('chunk', np.zeros(3), lossless=True)
+            telemetry.append('chunk', np.zeros(4), lossless=True)
+            obs = yield Step({}, obs[OBS.TIME_NS] + 1_000_000)
+            return PolicyEnd.COMPLETE
+
+    h = episode_harness
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('record', 2.0), Record(), LocalDatasetWriter(tmp_path)))
+    with pytest.raises(ValueError, match='expected shape'):
+        _until_answered(h, answer)
+    assert len(LocalDataset(tmp_path)) == 0
+
+
 def test_each_loop_pass_moves_logged_values_within_its_budget_and_the_episode_end_moves_the_rest(
     episode_harness, monkeypatch
 ):
@@ -3549,6 +3585,8 @@ def test_each_loop_pass_moves_logged_values_within_its_budget_and_the_episode_en
             while True:
                 count += 1
                 telemetry.append('count', count)
+                with telemetry.scope('source'):
+                    telemetry.append('label', count, lossless=True)
                 obs = yield Step({MOTOR: count}, obs[OBS.TIME_NS] + 5_000_000)
 
     h = episode_harness
@@ -3565,6 +3603,12 @@ def test_each_loop_pass_moves_logged_values_within_its_budget_and_the_episode_en
     next(h.loop)
     assert [value for _, value in h.commands.values] == [1, 2]
     assert logged() == [1]
+    labels = [
+        (value, stamp[HARNESS_STEP])
+        for name, value, stamp in h.dataset.episodes[0].records
+        if name == f'{policy_keys.LOG_PREFIX}source.label'
+    ]
+    assert labels == [(1, 0), (2, 1)]
     _until_answered(h, answer)
     assert logged() == list(range(1, len(h.commands.values) + 1))
     assert h.dataset.episodes[0].static[f'{policy_keys.LOG_META}.{policy_keys.LOG_DROPPED}'] == {}
