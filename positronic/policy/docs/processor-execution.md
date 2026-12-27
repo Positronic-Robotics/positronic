@@ -45,6 +45,12 @@ For example, `Async(Remote(model))` and `Async(model)` should look alike to a sc
 loaded weights across runs. Opening a session starts a run; sending another request advances that same run.
 Discarding an answer does not roll back a resumption. Drain work before closing resources it uses.
 
+### The parent decides when to advance a child
+
+The same child can run in the background in one composition and stay suspended in another. To suspend a child,
+the parent simply does not advance its generator. This neither stops the decision clock nor cancels submitted work.
+The selector assigns roles; a child does not require siblings by name.
+
 ### One observation, one view of the world
 
 > A worker finishing between two lines of policy code must not change the decision halfway through it.
@@ -326,9 +332,8 @@ required episode records remain open.
 6. **Which inputs need declarations?** Test a field renamed before a remote call and a selector whose
    children need different inputs. What must be checked before either child runs? How should pose frames
    be checked without `meta()`? Does any policy need rig information before its first observation?
-7. **Who advances a child?** Compare a suspended program with a model producing shadow predictions during
-   takeover. Revisit `pause_while_not_driving`, handback and commands withheld by a parent. The selector assigns
-   roles. A child does not require siblings by name.
+7. **What does a child observe on handback?** Test an interrupted trajectory and commands withheld by a parent.
+   Separate phone touch's restriction on background control from `Needs` before removing `pause_while_not_driving`.
 
 ## Migration plan
 

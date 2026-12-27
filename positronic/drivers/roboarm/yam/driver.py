@@ -47,6 +47,7 @@ from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
 from ..arm_to_arm import ArmPose, ArmToArmGuard, HeldByOtherArm, SharedSpace
+from ..dls import Room
 from ..guard import Attachment, JointSpring, SetpointRest, gripper_report, refuse_box_while_moving
 from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
 from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
@@ -582,7 +583,7 @@ class _Arm(DriverRun[command.CommandType]):
         it does not report. A chain with a gripper force limit runs the gripper force cap of this moment and the grasp
         tuning, and its limiter holds a stalled gripper with the force of that limit. i2rt's sim chain runs no friction
         and no gripper force limit, and reports neither. The meta names the attachments that the checks keep clear,
-        the heat limits that the arm stops at, whether its guard runs the self-collision clip, and the gap that it
+        the heat limits that the arm stops at, whether its guard runs the self-collision clip, and the gaps that it
         keeps to the other arm. A guard with a box adds the box."""
         self._reported_force_cap_n = self._force_cap_n
         info = self._robot_info
@@ -594,6 +595,7 @@ class _Arm(DriverRun[command.CommandType]):
             roboarm_keys.CLIP_SELF_COLLISION: self._guard is not None and self._guard.clip_self_collision,
             roboarm_keys.SLIDE_ALONG_SIDES: self._guard is not None and self._guard.slide_along_sides,
             roboarm_keys.ARM_GAP: None if self._arm_to_arm is None else self._arm_to_arm.shared.arm_gap_m,
+            roboarm_keys.HAND_GAP: None if self._arm_to_arm is None else self._arm_to_arm.shared.hand_gap_m,
             roboarm_keys.SLIDE_ALONG_OWN_LINKS: self._guard is not None and self._guard.slide_along_own_links,
         }
         if self._guard is not None and self._guard.slide_along_sides:
@@ -975,6 +977,10 @@ class _Arm(DriverRun[command.CommandType]):
         self._joint_stream = self._stream_from(taken, now, speeds)
         self._sent_at = now
 
+    def _own_room(self, q: np.ndarray) -> Room | None:
+        """How far the parts of the arm at joints ``q`` may still come toward each other; None with no guard."""
+        return None if self._guard is None else self._guard.own_room(q)
+
     def step_toward(
         self, goal: np.ndarray | geom.Transform3D, grip: float, receipt: CommandReceipt | None = None
     ) -> None:
@@ -1002,6 +1008,7 @@ class _Arm(DriverRun[command.CommandType]):
             self._TUCK,
             self._blocked,
             lambda warning: self._out_of_reach.warning(warning, key='out of reach'),
+            self._own_room,
         )
         joints = follow.step(goal, sent, receipt is not None)
         # The guard cuts the followed joints as it cuts a joint target

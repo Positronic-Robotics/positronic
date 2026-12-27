@@ -68,7 +68,9 @@ the same capsules.
 `YAM_WRIST_CAMERA_BRACKET` in `positronic/cfg/hardware/roboarm/__init__.py`. The camera is on the -x side of the
 gripper housing, behind the fingers. The capsules come from recorded views, to about 10 mm. They keep clear of the
 base and of links 1 and 2 only, because the capsules of links 3 and 4 overlap them in poses that the arm takes.
-`yam_bimanual_yambox_d405` has no attachments: nobody measured its D405 mount, so nothing keeps that camera clear.
+`yam_bimanual_yambox_d405` gives each arm its D405 wrist camera and the bracket in three capsules, at the pose of the CAD
+model of the bracket: `YAM_D405_WRIST_CAMERA`, `YAM_D405_WRIST_CAMERA_BRACKET` and
+`YAM_D405_WRIST_CAMERA_BRACKET_BASE` in the same file. They keep clear of the same links.
 
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
 start move and blocking moves. A streamed target inside an obstacle stops the arm at the obstacle. A blocking move
@@ -87,9 +89,20 @@ of their step.
 
 ## Two arms in one work space
 
-With a `SharedSpace`, an arm keeps each of its parts 25 mm from each part of the other arm: the links, the gripper body,
-the fingers and the `attachments`. A finger and a finger keep no gap, so the arms can hand over an object. The guard
-checks each step to the chain at the joints sent and at the joints read. A step that takes a pair apart is always free.
+With a `SharedSpace`, an arm keeps each of its parts away from each part of the other arm. The parts of a hand are the
+gripper body, the fingers and the `attachments` on link 6, which carries the gripper. An attachment on another link
+counts as a part of that link.
+
+| Pair | Gap |
+|---|---|
+| a link and a link | 25 mm (`arm_gap_m`) |
+| a part of a hand and a link | 5 mm (`hand_gap_m`) |
+| a gripper body or an attachment on link 6, and one of the other arm | 5 mm (`hand_gap_m`) |
+| a finger and a part of the other hand | none |
+
+So the arms can hand over a small object, and nothing keeps a finger off the gripper body or the wrist camera of the
+other arm. The guard checks each step to the chain at the joints sent and at the joints read. A step that takes a pair
+apart is always free.
 
 The two drivers send each other their parts in each tick, from `pose` of each arm to `other_pose` of the other arm.
 `wire_embodiment` connects the two arms of an embodiment that have a `SharedSpace`. Exactly one of them has
@@ -105,10 +118,11 @@ The two drivers send each other their parts in each tick, from `pose` of each ar
 - **A blocking move that the other arm holds.** It gets 10 s more than a free move, then answers `BOUNDED`.
 
 The port `other_arm_bindings` of an arm counts the commands that the other arm held the arm short of. A recording keeps
-the count as `robot_state.{side}.guard.other_arm_bindings`. The arm meta carries the gap as `arm_gap`.
+the count as `robot_state.{side}.guard.other_arm_bindings`. The arm meta carries the gaps as `arm_gap` and
+`hand_gap`.
 
-The gap can be smaller than 25 mm for a short time. The pose of the other arm is one tick old or more, so the gap loses
-the speed of approach times that age.
+A gap can be smaller than its value for a short time. The pose of the other arm is one tick old or more, so the gap loses
+the speed of approach times that age. At 0.5 m/s, a pose that is 10 ms old takes the whole 5 mm.
 
 ## Add or change a wall
 
@@ -156,6 +170,11 @@ The guard also keeps the links, the gripper and the attachments of the arm clear
 (`clip_self_collision`). Two such parts at the limit of their clearance stop the whole move, also a move along the own
 link. With `slide_along_own_links`, they take only the part of the move toward each other, so the arm goes on along its
 link or away from it. It is off by default, and it needs `slide_along_sides`.
+
+The follow of a Cartesian target holds two such parts at their limit as it holds a joint at the end of its range: the
+other joints take the hand on toward the target. A posture in which such parts are nearer than their limit is not an
+answer for a posture turn. Where the arm turns back and forth at such a limit and comes no nearer to a target that
+stands still, it rests until the target moves. The servo does not know these limits.
 
 The arm meta states `slide_along_sides` and `slide_along_own_links`, each False for an arm that runs no guard. With
 `slide_along_sides`, it also states `slide_approach_per_s`.

@@ -448,14 +448,14 @@ preserving outputs and the requested wake-up time.
 ### Selectors
 
 A selector runs named sources on each observation, and a pick rule names the source that drives.
-`Selector(*sources, pick=...)` in [selector.py](selector.py) is the loop. Each `Source(name, role, policy)` has a role:
+`Selector(*sources, pick=...)` in [selector.py](selector.py) is the loop. Each `Source` has a role:
 
-- The loop calls each `helper` before each `driver`. The end of a helper ends the run at once.
+- Within each group of calls, helpers run before drivers. The end of a helper ends the run at once.
 - The loop does not call a `driver` after its end. Its end ends the run at the first step where no helper drives.
 
-`pick` gets the step of each source that has not ended, by name. It returns the name of the source that drives,
-and the rig gets the commands of that source. Or it returns a `Mix` of two sources and a weight,
-and the rig gets the mixed commands. A rule cannot change the order or the ends.
+By default, the selector advances each live source before `pick`. A `Source(name, role, policy, shadow=False)`
+advances only when selected, so `pick` does not see its step. The rule returns a source name or a `Mix` of two
+sources and a weight. Only a nonzero share selects a source.
 To make a selector, write a pick rule: [examples/confidence_gate.py](examples/confidence_gate.py).
 
 `Dagger(base, manager)` is a selector of a `base` driver and a `manager` helper.
@@ -466,7 +466,8 @@ DAgger reader counts that step as no correction.
 `--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
 The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
 to select a model host and `--policy.manager` to select a different manager.
-The selector asks for the earlier child deadline and advances both policies on each observation.
+By default both policies advance and the earlier deadline wins. `Dagger(base, manager, shadow_base=False)`
+suspends the base while the manager drives. Only the manager contributes a deadline then.
 Any manager command selects the manager for the whole robot. To keep control between replies,
 the manager must emit a command on each step, including early wakeups. The teleop client uses
 `HoldLatestCommands` for this. A channel omitted by the selected policy receives no new target.

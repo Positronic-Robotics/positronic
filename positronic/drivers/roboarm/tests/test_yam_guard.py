@@ -831,6 +831,68 @@ def test_with_the_slide_along_own_links_no_random_case_sends_the_arm_past_a_side
     assert not passes, passes[0]
 
 
+def _pose_stream(start: np.ndarray, end: geom.Transform3D, hold_s: float) -> harness.Case:
+    """The arm goes to the joints ``start``, then a pose stream takes its hand to the arm-base ``end`` in 2 s, and stays
+    there for ``hold_s``."""
+    begin, rate_hz = YamKinematics().fk(start), 30
+    shift, turn = end.translation - begin.translation, (begin.rotation.inv * end.rotation).as_rotvec
+    steps = [harness.Step(0.0, harness.Kind.JOINTS, command.JointPosition(start))]
+    for i in range(round((2.0 + hold_s) * rate_hz)):
+        part = min(1.0, i / (2.0 * rate_hz))
+        turned = begin.rotation * geom.Rotation.from_rotvec(part * turn)
+        pose = harness.RIGHT_MOUNT * geom.Transform3D(begin.translation + part * shift, turned)
+        steps.append(harness.Step(2.0 + i / rate_hz, harness.Kind.POSE, command.CartesianPosition(pose)))
+    return harness.Case(0, tuple(steps), harness.Faults(), duration_s=4.0 + hold_s)
+
+
+def _late_joints_sliding_along_own_links(case: harness.Case) -> np.ndarray:
+    """The joints that an arm which slides along its own links sends from 1 s after the stream of ``case`` stops."""
+    trace = harness.run_case(
+        case, base_pose=harness.RIGHT_MOUNT, box=BOX, slide_along_sides=True, slide_along_own_links=True
+    )
+    at, joints = _streamed_joints(trace)
+    guard = YamGuard(BOX, harness.RIGHT_MOUNT)
+    assert min(guard.own_room(q).distances.min() for q in joints) > -1e-6
+    return joints[at >= 5.0]
+
+
+@pytest.mark.parametrize('shift', [(0.1, 0.0, 0.0), (0.0, 0.1, 0.0), (0.0, 0.0, 0.1), (0.0, 0.0, -0.05)])
+def test_the_hand_follows_a_pose_stream_that_turns_the_wrist_past_its_own_links_limit(
+    shift: tuple[float, float, float],
+):
+    # Joint 5 is 2 degrees short of its own-links limit
+    start = np.radians([-10.0, 140.0, 150.0, -80.0, 82.0, 60.0])
+    hand = YamKinematics().fk(start)
+    turned = hand.rotation * geom.Rotation.from_rotvec(np.array([0.0, np.radians(-20.0), 0.0]))
+    asked = geom.Transform3D(hand.translation + np.array(shift), turned)
+    end = _late_joints_sliding_along_own_links(_pose_stream(start, asked, hold_s=2.0))[-1]
+    np.testing.assert_allclose(YamKinematics().fk(end).translation, asked.translation, atol=0.02)
+
+
+@pytest.mark.parametrize('side', [1.0, -1.0])
+def test_the_arm_rests_at_a_pose_that_only_joints_past_an_own_links_limit_reach(side: float):
+    start, past = np.radians([[0.0, 110.0, 100.0, -60.0, side * bend, 0.0] for bend in (80.0, 89.9)])
+    joints = _late_joints_sliding_along_own_links(_pose_stream(start, YamKinematics().fk(past), hold_s=4.0))
+    assert np.ptp(joints, axis=0).max() < np.radians(1.0)
+    np.testing.assert_allclose(
+        YamKinematics().fk(joints[-1]).translation, YamKinematics().fk(past).translation, atol=0.01
+    )
+
+
+@pytest.mark.parametrize(
+    'start, goal',
+    [
+        ([-18.0, 84.0, 57.0, -38.0, 72.0, -20.0], [-41.0, 77.0, 21.0, -52.0, 65.0, -10.0]),
+        ([54.4, 1.4, 57.0, -87.5, 68.7, 14.0], [35.5, 17.6, 27.9, -85.0, 57.0, 24.9]),
+        ([-48.1, 61.9, 47.3, -76.1, -40.6, 44.8], [-31.2, 52.9, 36.9, -92.7, -5.0, 17.2]),
+    ],
+)
+def test_the_arm_rests_where_the_nearest_points_of_its_own_parts_jump(start: list[float], goal: list[float]):
+    asked = YamKinematics().fk(np.radians(goal))
+    joints = _late_joints_sliding_along_own_links(_pose_stream(np.radians(start), asked, hold_s=4.0))
+    assert np.ptp(joints[-100:], axis=0).max() < np.radians(0.1)
+
+
 def test_a_slide_along_own_links_needs_the_slide_along_sides():
     with pytest.raises(ValueError, match='slide_along_sides'):
         YamGuard(BOX, harness.RIGHT_MOUNT, slide_along_own_links=True)
