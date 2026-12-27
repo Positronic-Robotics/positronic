@@ -20,6 +20,8 @@ body.touch { height: 100dvh; box-sizing: border-box; grid-template-rows: 1fr aut
 #pad span:first-child, #pad span:last-child { grid-column: span 3; }
 .gripRange { display: none; }
 .touch .gripRange { display: inline; }
+body:not(.touch) #releaseControl { display: none; }
+.touch #releaseControl { background: #294356; color: white; }
 .touch .btn--control-off:enabled { background: #2162a4; }
 .touch .btn--control-on:enabled { background: #ffd27a; }
 #pad i { background: #56dcbd; height: 36px; width: 36px; border-radius: 50%; }

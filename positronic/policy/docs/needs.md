@@ -12,11 +12,7 @@ def meta(self):
     return needs_entry(Needs(observations=(keys.WRIST_IMAGE, keys.TASK)))
 ```
 
-- `observations`: the keys that each observation must hold.
-- `pause_while_not_driving`: the policy cannot run in the background. This is a restriction, not a way to
-  configure a selector. For example, phone touch control integrates motion while the clutch is down and cannot
-  act as a background manager.
-
+`observations` names the keys that each observation must hold.
 A policy with no `needs` entry needs nothing, and the default `Needs()` states the same.
 
 ## The pause
@@ -39,9 +35,7 @@ steps of the shadowed sources only. It can still select any source by name or gi
 The selector advances an unshadowed source only if selected. While a [help request](help.md) holds the rig,
 it skips unshadowed drivers until handback or the step after an answer.
 
-The selector rejects shadowing a policy that requires `pause_while_not_driving`, whether the policy states it
-in `meta()` or at startup. `Dagger` always needs the manager's commands to choose who drives. `Blend` needs
-both steps. Neither can suspend those inputs.
+`Dagger` always needs the manager's commands to choose who drives. `Blend` needs both steps.
 
 Suspension stops calls, not elapsed time or outstanding work. A trajectory player may need to replan from the
 measured state on handback. In either shadowing mode, `SwitchHold` checks commands after selection. Withholding
@@ -63,8 +57,8 @@ A policy that learns its needs only as it starts writes its `needs` entry with `
 before its first yield. Only one run on a runtime may write `needs`: a second write replaces the first.
 `RemotePolicy` writes the needs that its server and the declared client stack state, as one entry, when its session
 opens. A client fails with `PolicyCommandError` on a server `needs` entry that it cannot read.
-The client accepts `"helpers": []` in published server and stack metadata, but rejects a nonempty list rather than
-ignore a requirement. Every other join raises pydantic's `ValidationError` on a `needs` value that `Needs` does not accept.
+A client accepts `"helpers": []` and `"pause_while_not_driving": false` in legacy server and stack metadata,
+but rejects active requirements it cannot enforce. Other joins raise Pydantic's `ValidationError` on invalid entries.
 
 Each output of a camera travels on ask (`keys.travels_on_ask`), for example a depth image or a right stereo view. So
 does the meta of a camera, `camera_meta.<camera>`. The declared stack, and so the server, gets an output or a meta only
@@ -95,9 +89,8 @@ This run does not give what the policy needs.
 The run gives the observations: descriptor, robot_state.dq, robot_state.q, robot_state.status
 ```
 
-A `Sequential` joins the needs of its components: each observation once, and the pause when any
-component states it. The harness, a selector, a server and codecs composed with `|` or `&` join two statements in the
-same way.
+A `Sequential` joins the observations its components require, keeping each key once in the order first stated.
+The harness, selector, server and codecs composed with `|` or `&` join requirements in the same way.
 
 The harness leaves out each pose whose frame the policy does not state, so a policy that needs `robot_state.ee_pose`
 must also state its frame.

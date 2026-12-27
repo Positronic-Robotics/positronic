@@ -17,9 +17,9 @@ from positronic.eval import keys as eval_keys
 from positronic.eval import only_keep_written_signals
 from positronic.policy import PolicyEnd
 from positronic.policy.control import CONTROL_END, NO_SOURCE, step_sources
-from positronic.policy.dagger import BASE, HOLD, MANAGER, Dagger
-from positronic.policy.keys import LICENSE, OUTPUT_PREFIX, POLICY_META, SERVER, TYPE
-from positronic.teleop.protocol import TAKEOVER
+from positronic.policy.dagger import BASE, MANAGER, Dagger
+from positronic.policy.keys import LICENSE, LOG_PREFIX, OUTPUT_PREFIX, POLICY_META, SERVER, TYPE
+from positronic.teleop.protocol import HOLD, TAKEOVER
 
 RECORD_UID = 'record_uid'
 
@@ -76,8 +76,19 @@ class DaggerDataset(Dataset):
                 return False
 
     @staticmethod
-    def _held_steps(record: Episode) -> frozenset[int]:
-        """The steps of ``record`` that the manager marks as a hold, by their ``harness.step``."""
+    def _at_steps(signal: Signal, count: int) -> list[Any]:
+        """The latest sample at or before each harness step, or None before the first sample."""
+        indices = np.searchsorted(signal.timestamps(HARNESS_STEP), np.arange(count), side='right') - 1
+        values = signal.values()
+        return [values[i] if i >= 0 else None for i in indices]
+
+    @classmethod
+    def _held_steps(cls, record: Episode, count: int) -> frozenset[int]:
+        """A teleop reply applies until the next reply, including steps that reuse its commands."""
+        state = f'{LOG_PREFIX}{MANAGER}.{HOLD}'
+        if state in record:
+            return frozenset(i for i, held in enumerate(cls._at_steps(record[state], count)) if held)
+        # Legacy outputs mark individual steps, not state changes.
         name = f'{OUTPUT_PREFIX}{MANAGER}.{HOLD}'
         if name not in record:
             return frozenset()
@@ -107,12 +118,8 @@ class DaggerDataset(Dataset):
                 logging.warning('Skip record %s. Check the licenses of %s', uid, source)
                 return
 
-        instructions = record[eval_keys.INSTRUCTION]
-        steps = instructions.timestamps(HARNESS_STEP)
-        values = instructions.values()
-        indices = np.searchsorted(steps, np.arange(len(sources)), side='right') - 1
-        tasks = [values[i] if i >= 0 else None for i in indices]
-        held = self._held_steps(record)
+        tasks = self._at_steps(record[eval_keys.INSTRUCTION], len(sources))
+        held = self._held_steps(record, len(sources))
         for (source, task), group in groupby(
             range(len(sources)), key=lambda i: (NO_SOURCE if i in held else sources[i], tasks[i])
         ):

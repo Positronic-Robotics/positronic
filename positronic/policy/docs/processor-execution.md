@@ -333,7 +333,6 @@ required episode records remain open.
    children need different inputs. What must be checked before either child runs? How should pose frames
    be checked without `meta()`? Does any policy need rig information before its first observation?
 7. **What does a child observe on handback?** Test an interrupted trajectory and commands withheld by a parent.
-   Separate phone touch's restriction on background control from `Needs` before removing `pause_while_not_driving`.
 
 ## Migration plan
 
@@ -379,5 +378,8 @@ removing the `Runtime` argument. Keep the public signature change separate from 
     Replace `Model.usage()` with generic telemetry propagation across the remote boundary. Start with
     cumulative usage; keep transcripts on the server. Decide which fields cross, how scopes compose and
     how to represent timestamps from different clocks.
+11. **Optional: splitting episodes for training.** Explore a dataset transform that maps one recording to zero
+    or more episodes. Use [DAgger corrections](../../dagger/README.md) to test whether generic filtering,
+    splitting and sample alignment can leave only the correction rules in `DaggerDataset`.
 
 Revisit buffer optimizations, `SERVER` charging and cross-machine notifications separately.
