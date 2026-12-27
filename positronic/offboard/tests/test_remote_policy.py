@@ -2523,6 +2523,30 @@ def test_a_run_records_the_needs_that_the_server_or_its_declared_stack_states(
     assert runtime.metadata_snapshot()[policy_keys.NEEDS] == needs_entry(WRIST_NEEDS)[policy_keys.NEEDS]
 
 
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+def test_legacy_empty_helpers_in_server_and_stack_preserve_observation_needs(
+    runtime: Executor, version: protocol.ProtocolVersion
+):
+    stack_meta = {policy_keys.NEEDS: {'observations': [keys.WRIST_IMAGE], 'helpers': []}}
+    server_needs = {'observations': [keys.TASK], 'helpers': []}
+    stack = spec.sequence(Metadata(stack_meta).to_spec(), spec.component('chunked_schedule', version=2, fps=10))
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack, policy_keys.NEEDS: server_needs})
+    session.protocol_version = version
+    start_policy(runtime, policy).close()
+    assert stated_needs(runtime.metadata_snapshot()) == Needs(observations=(keys.TASK, keys.WRIST_IMAGE))
+    assert 'helpers' not in runtime.metadata_snapshot()[policy_keys.NEEDS]
+    assert server_needs['helpers'] == []
+
+
+def test_a_remote_policy_refuses_a_legacy_helper_requirement_before_inference(runtime: Executor):
+    policy, session = _policy_stating_needs()
+    session.metadata[policy_keys.NEEDS] = {'helpers': ['manager']}
+    with pytest.raises(PolicyCommandError, match='helpers'):
+        start_policy(runtime, policy)
+    session.infer.assert_not_called()
+    session.close.assert_called_once()
+
+
 def test_a_run_records_no_needs_for_a_server_that_states_none(runtime):
     policy, _ = _policy_stating_needs()
     start_policy(runtime, policy).close()

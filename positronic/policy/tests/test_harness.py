@@ -4079,8 +4079,8 @@ class NeedyPolicy(StubPolicy):
 
 
 @pytest.mark.parametrize('in_sequence', [False, True])
-def test_a_first_observation_that_lacks_a_need_fails_the_episode_before_the_policy_gets_it(in_sequence):
-    policy = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE, keys.EE_POSE, keys.JOINTS), helpers=('manager',)))
+def test_a_first_observation_that_lacks_a_need_fails_the_episode_before_the_policy_gets_it(in_sequence: bool):
+    policy = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE, keys.EE_POSE, keys.JOINTS)))
     commands = []
     with pytest.raises(UnmetNeeds) as error:
         run_robot_rollout(Sequential(policy) if in_sequence else policy, commands=commands).result()
@@ -4088,10 +4088,8 @@ def test_a_first_observation_that_lacks_a_need_fails_the_episode_before_the_poli
         'This run does not give what the policy needs.\n'
         '  observation image.wrist: the run gives no image.wrist\n'
         '  observation robot_state.ee_pose: the run gives no robot_state.ee_pose\n'
-        '  helper manager: the run has no manager\n'
         f'The run gives the observations: descriptor, {OBS.TICK}, {OBS.TIME_NS}, '
-        'robot_state.dq, robot_state.q, robot_state.status\n'
-        'The run gives the helpers: none'
+        'robot_state.dq, robot_state.q, robot_state.status'
     )
     assert policy.observations == []
     assert commands == []
@@ -4103,18 +4101,18 @@ def test_a_policy_whose_needs_the_run_gives_gets_each_observation():
     assert len(policy.observations) == 1
 
 
-def test_a_dagger_in_a_run_gives_its_base_the_manager_and_fails_on_an_observation_that_the_base_lacks():
+def test_dagger_checks_the_observations_its_base_needs_before_the_first_command():
     class Idle(Policy):
-        def run(self, runtime):
+        def run(self, runtime: Runtime) -> PolicyRun:
             obs = yield
             while True:
                 obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
 
-    met = NeedyPolicy(Needs(observations=(keys.JOINTS,), helpers=(MANAGER,)), JointPosition(positions=np.zeros(7)))
+    met = NeedyPolicy(Needs(observations=(keys.JOINTS,)), JointPosition(positions=np.zeros(7)))
     assert run_robot_rollout(Dagger(met, Idle())).result()[eval_keys.TERMINATED] is True
     assert len(met.observations) == 1
 
-    lacking = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE,), helpers=(MANAGER,)))
+    lacking = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE,)))
     commands = []
     with pytest.raises(UnmetNeeds, match='\n  base: observation image.wrist: the run gives no image.wrist\n'):
         run_robot_rollout(Dagger(lacking, Idle()), commands=commands).result()
@@ -4136,7 +4134,7 @@ class RecordingNeedsPolicy(StubPolicy):
 
 
 @pytest.mark.parametrize('in_sequence', [False, True])
-def test_a_run_that_records_needs_as_it_starts_fails_on_a_first_observation_that_lacks_them(in_sequence):
+def test_a_run_that_records_needs_as_it_starts_fails_on_a_first_observation_that_lacks_them(in_sequence: bool):
     policy = RecordingNeedsPolicy(Needs(observations=(keys.WRIST_IMAGE, keys.JOINTS)))
     commands = []
     with pytest.raises(UnmetNeeds) as error:
@@ -4145,8 +4143,7 @@ def test_a_run_that_records_needs_as_it_starts_fails_on_a_first_observation_that
         'This run does not give what the policy needs.\n'
         '  observation image.wrist: the run gives no image.wrist\n'
         f'The run gives the observations: descriptor, {OBS.TICK}, {OBS.TIME_NS}, '
-        'robot_state.dq, robot_state.q, robot_state.status\n'
-        'The run gives the helpers: none'
+        'robot_state.dq, robot_state.q, robot_state.status'
     )
     assert policy.observations == []
     assert commands == []

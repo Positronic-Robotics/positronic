@@ -9,11 +9,10 @@ from positronic.policy.needs import Needs, needs_entry
 
 
 def meta(self):
-    return needs_entry(Needs(observations=(keys.WRIST_IMAGE, keys.TASK), helpers=('manager',)))
+    return needs_entry(Needs(observations=(keys.WRIST_IMAGE, keys.TASK)))
 ```
 
 - `observations`: the keys that each observation must hold.
-- `helpers`: the roles that the run must fill. A `manager` is a role that can drive, such as a person.
 - `pause_while_not_driving`: do not call the policy on a step that it does not drive. [The pause](#the-pause) tells
   which policy sets it.
 
@@ -74,14 +73,12 @@ in a `Sequential`, states the pause.
 
 ## The check
 
-`check(needs, observations, helpers)` compares the needs with what a run gives. It raises one `UnmetNeeds` error
-that names each missing item:
+`check(needs, observations)` raises one `UnmetNeeds` error naming each missing observation:
 
 ```
 This run does not give what the policy needs.
   observation image.wrist: the run gives no image.wrist
 The run gives the observations: descriptor, grip, image.exterior, robot_state.ee_pose, task
-The run gives the helpers: none
 ```
 
 ## The check in a run
@@ -90,7 +87,8 @@ A policy that learns its needs only as it starts writes its `needs` entry with `
 before its first yield. Only one run on a runtime may write `needs`: a second write replaces the first.
 `RemotePolicy` writes the needs that its server and the declared client stack state, as one entry, when its session
 opens. A client fails with `PolicyCommandError` on a server `needs` entry that it cannot read.
-Every other join raises pydantic's `ValidationError` on a `needs` value that `Needs` does not accept.
+The client accepts `"helpers": []` in published server and stack metadata, but rejects a nonempty list rather than
+ignore a requirement. Every other join raises pydantic's `ValidationError` on a `needs` value that `Needs` does not accept.
 
 Each output of a camera travels on ask (`keys.travels_on_ask`), for example a depth image or a right stereo view. So
 does the meta of a camera, `camera_meta.<camera>`. The declared stack, and so the server, gets an output or a meta only
@@ -112,19 +110,16 @@ output must state it too, with `observations_entry`.
 
 The harness joins the needs of `policy.meta()` and the needs that the policy writes, after the policy starts, where
 it reads the pose frames. It checks the keys of the first observation before it gives that observation to the
-policy. The harness has no helpers, so a policy that needs a helper fails when it runs alone. The run stops before
-the first command, and the call to perform the task raises `UnmetNeeds`:
+policy. If an observation is missing, the run stops before the first command and raises `UnmetNeeds`:
 
 ```
 This run does not give what the policy needs.
   observation image.wrist: the run gives no image.wrist
   observation robot_state.ee_pose: the run gives no robot_state.ee_pose
-  helper manager: the run has no manager
 The run gives the observations: descriptor, robot_state.dq, robot_state.q, robot_state.status
-The run gives the helpers: none
 ```
 
-A `Sequential` joins the needs of its components: each observation and helper once, and the pause when any
+A `Sequential` joins the needs of its components: each observation once, and the pause when any
 component states it. The harness, a selector, a server and codecs composed with `|` or `&` join two statements in the
 same way.
 
@@ -143,30 +138,21 @@ uv run --locked pytest positronic/policy/tests/test_harness.py -k needs
 
 A selector keeps the `meta()` of each source under the name of the source, so the `needs` entry of a source is not
 at the top. The needs of a source include the needs that its run writes as it starts. The selector checks each source
-itself, on the first observation, before it calls any source:
-
-- A source gets the observation without the poses whose frame it does not state.
-- A source gets as its helpers the names of the other sources with the helper role. A helper can need another
-  helper of the same selector. A source is never its own helper, and a driver never meets the need of a helper.
-
-In `Dagger`, the base gets the helper `manager`, so a base that needs a manager starts. The selector raises one
-`UnmetNeeds` error with each missing item of each source, before the first command. Each item names its source:
+before calling any of them, using the first observation without the poses whose frame that source does not state.
+It raises one `UnmetNeeds` error naming each missing observation and its source:
 
 ```
 This run does not give what the sources of the selector need.
   model: observation robot_state.ee_pose: the run gives no robot_state.ee_pose
   model: observation image.wrist: the run gives no image.wrist
-  model: helper coach: the run has no coach
-  person: helper person: the run has no person
+  person: observation grip: the run gives no grip
 The run gives the observations: robot_state.ee_pose, task
-The selector gives the helpers: person
 ```
 
 ## The example
 
 [`examples/needs.py`](../examples/needs.py) states that a policy needs a wrist camera. The rig sends no wrist
-camera, so the script prints the error of [the check](#the-check). Then a base that needs a manager runs alone and
-fails, and it starts in `Dagger`:
+camera, so the script prints the error of [the check](#the-check):
 
 ```bash
 uv run --locked python positronic/policy/examples/needs.py
