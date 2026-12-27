@@ -17,6 +17,7 @@ import numpy as np
 import pimm
 from positronic import geom
 
+from .dls import Room
 from .mjcf_kinematics import CHECK_STEPS, FOLLOW_ITERATIONS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
 
 logger = logging.getLogger(__name__)
@@ -35,6 +36,11 @@ STALLED_RAD = 0.01
 # A goal of a turn solved again within this of the last one is the same goal, for the stall check
 SAME_GOAL_RAD = 0.1
 FAILED_TURN_RAD, FAILED_TURN_M = 0.2, 0.05
+# An IK answer whose parts are nearer to each other than their limit by more than this is not turned to
+OWN_ROOM_MISS_M = 0.001
+# Beside a limit of its own parts, an arm that turns its joints by SWING_RAD in all and brings the tool no nearer than
+# NEARER_M to a target that stands still swings: it rests until the target moves
+SWING_RAD, NEARER_M = 0.2, 1e-4
 # A turn to another posture ends this near its joints
 TURNED_RAD = 1e-6
 # A turn that an obstacle stops this near its goal ends there: its fold goes back to where the turn started
@@ -46,10 +52,16 @@ class PoseSolver(Protocol):
     steps that ``reach_steps`` and ``ik_steps`` yield, in the units of ``FOLLOW_STEPS`` and ``CHECK_STEPS``."""
 
     def follow(
-        self, target: geom.Transform3D, seed: np.ndarray, lower: np.ndarray, upper: np.ndarray, iterations: int
+        self,
+        target: geom.Transform3D,
+        seed: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        iterations: int,
+        room: Callable[[np.ndarray], Room | None] | None,
     ) -> np.ndarray:
-        """The joints ``iterations`` local steps from ``seed`` toward ``target``, inside ``[lower, upper]``, in the
-        posture of ``seed``."""
+        """The joints ``iterations`` local steps from ``seed`` toward ``target``, inside ``[lower, upper]`` and the
+        ``room`` at each step, in the posture of ``seed``."""
         ...
 
     def progress_per_rad(self, target: geom.Transform3D, before: np.ndarray, after: np.ndarray) -> float:
@@ -62,7 +74,13 @@ class PoseSolver(Protocol):
         ...
 
     def reach_steps(
-        self, target: geom.Transform3D, seed: np.ndarray, lower: np.ndarray, upper: np.ndarray, follows: int
+        self,
+        target: geom.Transform3D,
+        seed: np.ndarray,
+        lower: np.ndarray,
+        upper: np.ndarray,
+        follows: int,
+        room: Callable[[np.ndarray], Room | None] | None,
     ) -> Generator[int, None, np.ndarray]:
         """The nearest pose to ``target`` in the posture of ``seed`` that ``follows`` follows find, as steps."""
         ...
@@ -148,6 +166,8 @@ class PoseFollow:
 
     ``tuck`` holds joints 2 on of a fold of the arm near the axis of joint 1, which a folded turn passes. ``blocked``
     says whether the arm at some joints is inside the clearance of an obstacle: such a posture counts as a miss.
+    ``own_room`` gives how far the parts of the arm at some joints may still come toward each other, where a guard keeps
+    them apart: a follow that asks for more than the guard lets through can stand still far from its target.
     ``warn_out_of_reach`` takes the warning that a target is out of reach, which a search repeats each
     ``turn_after_s``; the caller says how often it logs it.
     """
@@ -162,6 +182,7 @@ class PoseFollow:
         tuck: np.ndarray,
         blocked: Callable[[np.ndarray], bool],
         warn_out_of_reach: Callable[[str], None],
+        own_room: Callable[[np.ndarray], Room | None] | None = None,
     ):
         self._kin = kinematics
         self._range = (lower, upper)
@@ -170,6 +191,7 @@ class PoseFollow:
         self._tuck = tuck
         self._blocked = blocked
         self._warn_out_of_reach = warn_out_of_reach
+        self._own_room = own_room
         self._sent = np.zeros(len(lower))  # the joints sent before this tick, which a search reads as it runs
         self._target: geom.Transform3D | None = None  # the arm-base target of the last step
         self._missing_since: float | None = None  # when the followed pose started to miss its target
@@ -182,6 +204,8 @@ class PoseFollow:
         # with no command, so that a stream slower than the control loop still moves on
         self._moving = np.zeros(6)
         self._stepped_with = np.zeros(6)  # ``_moving`` in the tick of ``_stepped``
+        self._nearest = np.inf  # the least miss of the joints sent, for a target that stays near ``_still_near``
+        self._turned = 0.0  # how far the joints turned since then beside a limit of the own parts, rad
         self._turn: _Turn | None = None
         # The goal and the arm-base target of a turn that stalled
         self._failed: tuple[np.ndarray, geom.Transform3D] | None = None
@@ -204,7 +228,7 @@ class PoseFollow:
         command asked for ``goal`` in this tick. A turn to another posture, and a followed pose whose target the search
         of the postures found out of reach, move only while commands come: they hold after ``turn_after_s`` with no
         command."""
-        self._sent = sent
+        turned, self._sent = float(np.max(np.abs(sent - self._sent))), sent
         now = self._clock.now()
         if commanded:
             self._commanded_at = now
@@ -225,25 +249,26 @@ class PoseFollow:
             else:
                 turn.to = to
         if turn is None:
-            joints = self._followed_joints(goal, sent)  # can start a turn
+            joints = self._followed_joints(goal, sent, turned)  # can start a turn
             if stopped and (self._out_of_reach or self._turn is not None):
                 joints = sent
         elif stopped:
             joints = sent
         else:
+            self._nearest = np.inf
             joints = turn.via[0] if turn.via else turn.to
         self._target = goal
         return joints
 
-    def _followed_joints(self, target: geom.Transform3D, sent: np.ndarray) -> np.ndarray:
-        joints = self._kin.follow(target, sent, *self._range, self._tuning.follow_iterations)
+    def _followed_joints(self, target: geom.Transform3D, sent: np.ndarray, turned: float) -> np.ndarray:
+        joints = self._kin.follow(target, sent, *self._range, self._tuning.follow_iterations, self._own_room)
         # Near the nearest pose to a target out of reach, the steps turn the joints and bring the tool almost no
         # nearer, so the arm would keep moving after the target stops, and at full stretch a step can undo the last
         # one. Such a step is not taken once the target has stayed within the noise of a sensor for ``STILL_S``, or
         # where it turns the joints back against the last step taken while the target moves on the same way.
         now = self._clock.now()
         if self._still_near is None or not self._near(self._still_near, target, STILL_M, STILL_RAD):
-            self._still_near, self._still_since = target, now
+            self._still_near, self._still_since, self._nearest = target, now, np.inf
         step = joints - sent
         undoes = float(step @ self._stepped) < 0.0 and float(self._moving @ self._stepped_with) > 0.0
         if (
@@ -252,9 +277,23 @@ class PoseFollow:
             and (now - self._still_since >= STILL_S or undoes)
         ):
             joints = sent
+        elif self._swings(target, sent, turned):
+            joints = sent
         elif np.any(step != 0.0):
             self._stepped, self._stepped_with = step, self._moving
         return self._checked_reach(target, sent, joints)
+
+    def _swings(self, target: geom.Transform3D, sent: np.ndarray, turned: float) -> bool:
+        """Whether the arm swings beside a limit of its own parts, after its joints ``turned`` to ``sent``. The follow
+        knows the nearest points of two parts only, and these can jump from one surface to another: the guard then cuts
+        each step to a side, and the arm goes back and forth."""
+        pos, rot = self._kin.miss(target, sent)
+        miss = pos + FOLLOW_ROT_WEIGHT * rot
+        if miss < self._nearest - NEARER_M:
+            self._nearest, self._turned = miss, 0.0
+        elif self._own_room is not None and (room := self._own_room(sent)) is not None:
+            self._turned += turned * bool(np.any(room.distances < OWN_ROOM_MISS_M))
+        return self._turned > SWING_RAD
 
     def _checked_reach(self, target: geom.Transform3D, sent: np.ndarray, joints: np.ndarray) -> np.ndarray:
         """``joints``, followed toward the arm-base ``target``, or the IK answer in another posture that the
@@ -305,7 +344,7 @@ class PoseFollow:
     ) -> Generator[int, None, np.ndarray | None]:
         """Find the nearest pose to ``target`` in the posture of the followed ``joints``, and where that misses, the IK
         answer in another posture. Start a turn to that answer where it costs less, and return it."""
-        nearest = yield from self._kin.reach_steps(target, joints, *self._range, REACH_FOLLOWS)
+        nearest = yield from self._kin.reach_steps(target, joints, *self._range, REACH_FOLLOWS, self._own_room)
         if self._blocked(nearest):  # an obstacle stops the arm on its way there
             nearest = sent
         yield CHECK_STEPS
@@ -313,7 +352,7 @@ class PoseFollow:
         self._out_of_reach = pos > MISS_M or rot > MISS_RAD
         if not self._out_of_reach:  # the followed joints lag the target, and catch up
             return None
-        answer = yield from self._kin.ik_steps(target, sent, *self._range, accept=self._unblocked)
+        answer = yield from self._kin.ik_steps(target, sent, *self._range, accept=self._can_turn_to)
         failed = self._failed
         if (
             answer is not None
@@ -414,10 +453,10 @@ class PoseFollow:
         """Of the IK answer for the arm-base ``target`` from the joints sent and the nearest pose of the posture that
         ``turn`` started from, the one of least cost."""
         sent = self._sent
-        back = yield from self._kin.reach_steps(target, turn.start, *self._range, REACH_FOLLOWS)
+        back = yield from self._kin.reach_steps(target, turn.start, *self._range, REACH_FOLLOWS, self._own_room)
         blocked = self._blocked(back)
         yield CHECK_STEPS
-        answer = yield from self._kin.ik_steps(target, sent, *self._range, accept=self._unblocked)
+        answer = yield from self._kin.ik_steps(target, sent, *self._range, accept=self._can_turn_to)
         if answer is None:  # the IK from the joints part way through the turn can miss the answer the turn goes to
             answer = turn.to
         sent = self._sent  # the turn went on while the search ran
@@ -425,8 +464,10 @@ class PoseFollow:
             back = sent
         return back if self._cost(target, back, sent) <= self._cost(target, answer, sent) else answer
 
-    def _unblocked(self, q: np.ndarray) -> bool:
-        return not self._blocked(q)
+    def _can_turn_to(self, q: np.ndarray) -> bool:
+        """Whether the arm can turn to the joints ``q``: a turn that its own parts stop starts again and again."""
+        room = None if self._own_room is None else self._own_room(q)
+        return not self._blocked(q) and (room is None or bool(np.all(room.distances >= -OWN_ROOM_MISS_M)))
 
     def _cost(self, target: geom.Transform3D, q: np.ndarray, sent: np.ndarray) -> float:
         """The cost of the posture ``q`` for the arm-base ``target`` from the joints ``sent``."""
