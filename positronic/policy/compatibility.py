@@ -47,6 +47,16 @@ BIMANUAL_JOINTS_ACTION = 'bimanual_joints_action'
 BIMANUAL_CARTESIAN_ACTION = 'bimanual_cartesian_action'
 
 
+def without_empty_helpers(meta: dict[str, Any]) -> dict[str, Any]:
+    """Published server and stack metadata can include an empty list of helpers even when none are required."""
+    needs = meta.get(policy_keys.NEEDS)
+    if isinstance(needs, dict) and needs.get('helpers') == []:
+        needs = needs.copy()
+        del needs['helpers']
+        return {**meta, policy_keys.NEEDS: needs}
+    return meta
+
+
 def value_only_stack(stack: Processor) -> Processor:
     """Published v2 and v3 client stacks consume signal values, not timestamped samples."""
     return Sequential(UnpackSamples(), stack)

@@ -39,7 +39,7 @@ from positronic.utils.lazy import OverlayMapping
 from .base import Obs, Policy, PolicyRun, Processor, Runtime, Step
 from .codecs import PolicyCommandError
 from .codecs.action import JointPositionAction
-from .compatibility import value_only_stack
+from .compatibility import value_only_stack, without_empty_helpers
 from .executor import ExecutionRuntime, _episode_executor, report_server_time
 from .needs import Needs, joined_needs_entry, stated_needs
 from .sequential import Sequential
@@ -360,7 +360,7 @@ class RemotePolicy(Policy):
                 # The declared stack runs on this client under every protocol, so its frames and its needs count for
                 # each server.
                 stack_frames = stack_meta.pop(roboarm_keys.EE_FRAMES, {})
-                needs = joined_needs_entry(server_meta, stack_meta)
+                needs = joined_needs_entry(without_empty_helpers(server_meta), stack_meta)
                 asked = stated_needs(needs)
                 stack_meta.pop(policy_keys.NEEDS, None)
                 client_meta = self._client_metadata(stack_meta, session.protocol_version)

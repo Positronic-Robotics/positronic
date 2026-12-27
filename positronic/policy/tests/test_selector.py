@@ -1,4 +1,5 @@
 import json
+from collections.abc import Callable
 from contextlib import closing
 from typing import Any
 
@@ -348,28 +349,14 @@ def test_a_mix_that_gives_an_ended_driver_no_share_gives_the_rig_the_other_sourc
         )
 
 
-def test_a_source_gets_each_other_helper_and_not_itself_as_a_helper(runtime):
-    calls = []
-    model = Script('model', calls, Step({'joint': 1}, 10), meta=needs_entry(Needs(helpers=('person', 'coach'))))
-    person = Script('person', calls, Step({}, 10), meta=needs_entry(Needs(helpers=('coach',))))
-    coach = Script('coach', calls, Step({}, 10))
-    selector = Selector(
-        Source('model', Role.DRIVER, model),
-        Source('person', Role.HELPER, person),
-        Source('coach', Role.HELPER, coach),
-        pick=person_on_commands,
-    )
-    with closing(start_policy(runtime, selector)) as run:
-        assert run.send({}) == Step({'joint': 1}, 10, {SOURCE: 'model'})
-    assert sorted(calls[:2]) == ['coach', 'person'] and calls[2:] == ['model']
-
-
 @pytest.mark.parametrize('wrap', [lambda policy: policy, Sequential], ids=['bare', 'sequential'])
-def test_one_error_names_each_unmet_need_of_each_source_before_any_source_runs(runtime, wrap):
+def test_one_error_names_each_unmet_need_of_each_source_before_any_source_runs(
+    runtime: Executor, wrap: Callable[[Policy], Policy]
+):
     calls = []
-    model_needs = Needs(observations=(keys.EE_POSE, keys.WRIST_IMAGE, keys.TASK), helpers=('person', 'coach'))
+    model_needs = Needs(observations=(keys.EE_POSE, keys.WRIST_IMAGE, keys.TASK))
     model = Script('model', calls, Step({'joint': 1}, 10), meta=needs_entry(model_needs))
-    person_meta = {**needs_entry(Needs(helpers=('person',))), **ee_frames_entry({keys.EE_POSE: EEFrame(site='tcp')})}
+    person_meta = needs_entry(Needs(observations=(keys.GRIP,))) | ee_frames_entry({keys.EE_POSE: EEFrame(site='tcp')})
     person = Script('person', calls, Step({}, 10), meta=person_meta)
     selector = Selector(
         Source('model', Role.DRIVER, wrap(model)), Source('person', Role.HELPER, wrap(person)), pick=person_on_commands
@@ -381,10 +368,8 @@ def test_one_error_names_each_unmet_need_of_each_source_before_any_source_runs(r
         'This run does not give what the sources of the selector need.\n'
         f'  model: observation {keys.EE_POSE}: the run gives no {keys.EE_POSE}\n'
         f'  model: observation {keys.WRIST_IMAGE}: the run gives no {keys.WRIST_IMAGE}\n'
-        '  model: helper coach: the run has no coach\n'
-        '  person: helper person: the run has no person\n'
-        f'The run gives the observations: {OBS.TICK}, {OBS.TIME_NS}, {keys.EE_POSE}, {keys.TASK}\n'
-        'The selector gives the helpers: person'
+        f'  person: observation {keys.GRIP}: the run gives no {keys.GRIP}\n'
+        f'The run gives the observations: {OBS.TICK}, {OBS.TIME_NS}, {keys.EE_POSE}, {keys.TASK}'
     )
     assert calls == []
 
@@ -402,7 +387,7 @@ class RecordingNeeds(Script):
         return (yield from super().run(runtime))
 
 
-def test_a_source_that_records_needs_as_it_starts_fails_on_a_first_observation_that_lacks_them(runtime):
+def test_a_source_that_records_needs_as_it_starts_fails_on_a_first_observation_that_lacks_them(runtime: Executor):
     calls = []
     model = RecordingNeeds('model', calls, Step({'joint': 1}, 10), needs=Needs(observations=(keys.WRIST_IMAGE,)))
     person = Script('person', calls, Step({}, 10))
@@ -415,8 +400,7 @@ def test_a_source_that_records_needs_as_it_starts_fails_on_a_first_observation_t
     assert str(error.value) == (
         'This run does not give what the sources of the selector need.\n'
         f'  model: observation {keys.WRIST_IMAGE}: the run gives no {keys.WRIST_IMAGE}\n'
-        f'The run gives the observations: {OBS.TICK}, {OBS.TIME_NS}, {keys.TASK}\n'
-        'The selector gives the helpers: person'
+        f'The run gives the observations: {OBS.TICK}, {OBS.TIME_NS}, {keys.TASK}'
     )
     assert calls == []
 

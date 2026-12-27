@@ -8,6 +8,7 @@
 - In phone pose mode, keep the question in view on the station to answer an approval request.
 
 ### Inference
+- Removed `Needs.helpers` and the `helpers` argument to `check` and `unmet`. Selector roles and help requests are unchanged. Clients accept an empty `helpers` list from older servers but reject named helper requirements.
 - `TransformImages` takes `crop`, a `CropBox` that cuts each frame before the resize. `crop` publishes version 3 of `transform_images`, so a client that predates it refuses the stack with the versions it supports. Without `crop` the codec publishes version 1 or 2, as before. `CropBox` moves from the ABC-DiT codecs to `positronic.dataset.transforms.image`.
 - `SelectObservationFields` takes `optional`, a list of output fields from `mapping`. The codec leaves out an optional field when its source is absent from the observation, and sends it when the source is present. Every other field is required, and an absent source raises `KeyError`. `optional` publishes version 2 of `select_observation_fields`, so a client that predates it refuses the stack with the versions it supports. Without `optional` the codec publishes version 1.
 - The `ora` vendor serves Ora, the bimanual YAM policy of Amazon FAR, through Ora's own model server ([#1826](https://github.com/Positronic-Robotics/positronic/pull/1826))
