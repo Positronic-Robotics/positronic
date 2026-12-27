@@ -20,6 +20,8 @@ class Room(NamedTuple):
 
 
 _ROOM_ROUNDING = 1e-9
+# A step to a limit ends this far before it: a limit gives way a little to a push that stays
+_ROOM_END = 1e-8
 # A distance below zero comes back by at most this in a step, so that the rounding of many steps does not add up
 _ROOM_BACK = 1e-6
 # A limit weighs this much more than the error of the tool, so the step keeps the limit and gives up the tool
@@ -61,7 +63,7 @@ def _solve(jacobian: np.ndarray, error: np.ndarray, factor: float) -> np.ndarray
 def _kept_in_room(step: np.ndarray, jacobian: np.ndarray, error: np.ndarray, factor: float, room: Room) -> np.ndarray:
     """``step``, or the damped step nearest to ``error`` that takes no distance in ``room`` below zero, where ``step``
     takes one there. A distance below zero does not fall further."""
-    least = np.minimum(-room.distances, _ROOM_BACK)
+    least = np.minimum(_ROOM_END - room.distances, _ROOM_BACK)
     if np.all(room.gradients @ step >= least - _ROOM_ROUNDING):
         return step
     # The dual of the step: one push away from each limit, never toward it, found by non-negative least squares

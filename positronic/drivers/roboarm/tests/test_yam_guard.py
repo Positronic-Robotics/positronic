@@ -879,6 +879,20 @@ def test_the_arm_rests_at_a_pose_that_only_joints_past_an_own_links_limit_reach(
     )
 
 
+@pytest.mark.parametrize(
+    'start, goal',
+    [
+        ([-18.0, 84.0, 57.0, -38.0, 72.0, -20.0], [-41.0, 77.0, 21.0, -52.0, 65.0, -10.0]),
+        ([54.4, 1.4, 57.0, -87.5, 68.7, 14.0], [35.5, 17.6, 27.9, -85.0, 57.0, 24.9]),
+        ([-48.1, 61.9, 47.3, -76.1, -40.6, 44.8], [-31.2, 52.9, 36.9, -92.7, -5.0, 17.2]),
+    ],
+)
+def test_the_arm_rests_where_the_nearest_points_of_its_own_parts_jump(start: list[float], goal: list[float]):
+    asked = YamKinematics().fk(np.radians(goal))
+    joints = _late_joints_sliding_along_own_links(_pose_stream(np.radians(start), asked, hold_s=4.0))
+    assert np.ptp(joints[-100:], axis=0).max() < np.radians(0.1)
+
+
 def test_a_slide_along_own_links_needs_the_slide_along_sides():
     with pytest.raises(ValueError, match='slide_along_sides'):
         YamGuard(BOX, harness.RIGHT_MOUNT, slide_along_own_links=True)

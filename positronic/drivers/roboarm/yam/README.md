@@ -173,7 +173,8 @@ link or away from it. It is off by default, and it needs `slide_along_sides`.
 
 The follow of a Cartesian target holds two such parts at their limit as it holds a joint at the end of its range: the
 other joints take the hand on toward the target. A posture in which such parts are nearer than their limit is not an
-answer for a posture turn. The servo does not know these limits.
+answer for a posture turn. Where the arm turns back and forth at such a limit and comes no nearer to a target that
+stands still, it rests until the target moves. The servo does not know these limits.
 
 The arm meta states `slide_along_sides` and `slide_along_own_links`, each False for an arm that runs no guard. With
 `slide_along_sides`, it also states `slide_approach_per_s`.
