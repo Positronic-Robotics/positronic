@@ -1,7 +1,8 @@
 """The YAM guard through the YAM driver: random commands and chain faults with the guard on and off, judged by the
 independent Menagerie YAM model. The guard needs ``shared_kinematics``; the ``yam-harness`` CI job installs it.
 
-``YAM_HARNESS_CASES`` sets the count of random cases of each test (default 2); the CI job of the YAM driver runs more.
+``YAM_HARNESS_CASES`` sets the count of random cases of each test (default 2), and of the sags of a sagging arm, up to
+5. The CI job of the YAM driver runs more.
 """
 
 import dataclasses
@@ -61,10 +62,23 @@ def _one_step(cmd: command.CommandType, kind: harness.Kind) -> harness.Case:
     return harness.Case(0, (harness.Step(0.0, kind, cmd),), harness.Faults(), duration_s=3.0)
 
 
-def test_a_streamed_target_across_the_mid_plane_stops_the_arm_short_of_it(judge_model):
-    case = _one_step(ACROSS, harness.Kind.JOINTS)
-    off = harness.judge_trace(harness.run_case(case, base_pose=harness.RIGHT_MOUNT), judge_model)
-    on = harness.judge_trace(harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX), judge_model)
+@pytest.fixture(scope='module')
+def free_across() -> harness.Trace:
+    """The streamed target ``ACROSS`` through an arm with no guard."""
+    return harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT)
+
+
+@pytest.fixture(scope='module')
+def guarded_across() -> harness.Trace:
+    """The streamed target ``ACROSS`` through an arm with the box ``BOX``."""
+    return harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX)
+
+
+def test_a_streamed_target_across_the_mid_plane_stops_the_arm_short_of_it(
+    judge_model: MenagerieYam, free_across: harness.Trace, guarded_across: harness.Trace
+):
+    off = harness.judge_trace(free_across, judge_model)
+    on = harness.judge_trace(guarded_across, judge_model)
     assert off.nearest[harness.MID_PLANE.name].distance < -0.1
     assert on.nearest[harness.MID_PLANE.name].distance >= 0.0
     assert not on.contacts
@@ -106,6 +120,10 @@ class CountedReads(harness.FaultyChain):
         self._since_command = 0
 
 
+# For a test that checks only the case: the parking move takes about as long to simulate as a case of 3 s
+_run_with_no_park = functools.partial(harness.run_case, park=False)
+
+
 @pytest.mark.parametrize(
     ('cmd', 'kind'), [(TILTED_BELOW_DESK, harness.Kind.POSE), (ACROSS, harness.Kind.JOINTS)], ids=['pose', 'joints']
 )
@@ -115,7 +133,7 @@ def test_the_guard_adds_no_read_of_the_chain_to_a_streamed_tick(cmd: command.Com
     def most_reads_per_tick(box: 'Box | None') -> int:
         reads: list[tuple[float, int]] = []
         make_chain = functools.partial(CountedReads, reads=reads)
-        trace = harness.run_case(case, make_chain=make_chain, base_pose=harness.RIGHT_MOUNT, box=box)
+        trace = _run_with_no_park(case, make_chain=make_chain, base_pose=harness.RIGHT_MOUNT, box=box)
         streamed = trace.start_s + 0.1, trace.start_s + case.duration_s
         return max(count for at, count in reads if streamed[0] < at < streamed[1])
 
@@ -150,7 +168,7 @@ def _pressed(gain: float, lack: float, compensation: Compensation) -> tuple[floa
     """The most press on the desk under a streamed target below it with the gripper closed, and the press at the end."""
     case = harness.Case(0, (harness.Step(0.0, harness.Kind.POSE, TILTED_BELOW_DESK, grip=1.0),), harness.Faults(), 4.0)
     presses: list[float] = []
-    trace = harness.run_case(
+    trace = _run_with_no_park(
         case,
         make_chain=functools.partial(ChainOnTheDesk, gain=gain, lack=lack, presses=presses),
         base_pose=harness.RIGHT_MOUNT,
@@ -181,8 +199,8 @@ def test_a_tilted_closed_gripper_stops_with_its_fingertips_at_the_desk(judge_mod
     assert 0.0 <= nearest[harness.DESK_TOP.name].distance < 0.002
 
 
-def test_the_state_reports_a_streamed_target_that_the_guard_cut_at_its_side():
-    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX)
+def test_the_state_reports_a_streamed_target_that_the_guard_cut_at_its_side(guarded_across: harness.Trace):
+    trace = guarded_across
     assert trace.guard is not None
     assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.LEFT: 1}
     assert trace.guard.self_bindings == 0
@@ -193,7 +211,7 @@ def test_the_state_reports_a_streamed_target_that_the_guard_cut_at_its_side():
 def test_the_state_reports_a_streamed_pose_that_the_guard_cut_at_its_side():
     pose = harness.RIGHT_MOUNT * yam.YamKinematics().fk(ACROSS.positions)
     case = _one_step(command.CartesianPosition(pose), harness.Kind.POSE)
-    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
+    trace = _run_with_no_park(case, base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert trace.guard is not None
     assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.LEFT: 1}
     assert trace.guard.committed_target is not None
@@ -208,7 +226,7 @@ def test_each_streamed_command_that_the_box_holds_counts_once_at_its_side(
     cmd: command.CommandType, kind: harness.Kind, side: BoxSide
 ):
     steps = tuple(harness.Step(at, kind, cmd, grip=1.0) for at in (0.0, 2.0, 2.5))
-    trace = harness.run_case(harness.Case(0, steps, harness.Faults(), 4.0), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    trace = _run_with_no_park(harness.Case(0, steps, harness.Faults(), 4.0), base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert trace.guard is not None
     assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), side: len(steps)}
     assert trace.guard.self_bindings == 0
@@ -220,13 +238,13 @@ def test_a_command_that_meets_two_sides_counts_once_at_each():
         np.array([0.7, 0.0, harness.DESK_Z - 0.2]), geom.Rotation.from_euler([np.pi, 0.0, 0.0])
     )
     step = harness.Step(0.0, harness.Kind.POSE, command.CartesianPosition(past_both), grip=1.0)
-    trace = harness.run_case(harness.Case(0, (step,), harness.Faults(), 5.0), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    trace = _run_with_no_park(harness.Case(0, (step,), harness.Faults(), 5.0), base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert trace.guard is not None
     assert trace.guard.bindings == {**dict.fromkeys(BoxSide, 0), BoxSide.DESK: 1, BoxSide.LEFT: 1}
 
 
 def test_the_state_reports_a_blocking_move_that_the_guard_cut_at_its_side():
-    trace = harness.run_case(_one_step(ACROSS, harness.Kind.BLOCKING), base_pose=harness.RIGHT_MOUNT, box=BOX)
+    trace = _run_with_no_park(_one_step(ACROSS, harness.Kind.BLOCKING), base_pose=harness.RIGHT_MOUNT, box=BOX)
     assert trace.guard is not None
     assert trace.guard.bindings[BoxSide.LEFT] == 1
 
@@ -250,15 +268,17 @@ def test_a_gripper_that_reads_a_little_past_its_travel_keeps_the_arm_at_the_side
     assert 0.0 <= nearest[harness.DESK_TOP.name].distance < 0.002
 
 
-def test_an_arm_with_no_box_reports_no_guard():
-    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT)
+def test_an_arm_with_no_box_reports_no_guard(free_across: harness.Trace):
+    trace = free_across
     assert trace.guard is None
     assert trace.arm_meta is not None
     assert roboarm_keys.WORKSPACE_BOUNDS not in trace.arm_meta
 
 
-def test_the_arm_meta_carries_the_box_of_the_guard_with_its_sides_in_the_order_of_their_names():
-    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT, box=BOX)
+def test_the_arm_meta_carries_the_box_of_the_guard_with_its_sides_in_the_order_of_their_names(
+    guarded_across: harness.Trace,
+):
+    trace = guarded_across
     assert trace.arm_meta is not None
     box = trace.arm_meta[roboarm_keys.WORKSPACE_BOUNDS]
     base_pose = harness.RIGHT_MOUNT.as_matrix
@@ -305,14 +325,14 @@ def test_a_side_that_only_the_wrist_camera_reaches_binds_the_move_of_an_arm_that
     attachments: tuple[Attachment, ...],
 ):
     case = _one_step(command.JointPosition(CAMERA_DOWN), harness.Kind.JOINTS)
-    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=RAISED_DESK, attachments=attachments)
+    trace = _run_with_no_park(case, base_pose=harness.RIGHT_MOUNT, box=RAISED_DESK, attachments=attachments)
     assert trace.guard is not None
     assert (trace.guard.bindings[BoxSide.DESK] > 0) == bool(attachments)
 
 
 def test_the_arm_meta_names_the_attachments_of_the_arm():
     case = _one_step(ACROSS, harness.Kind.JOINTS)
-    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, attachments=WRIST_CAMERA)
+    trace = _run_with_no_park(case, base_pose=harness.RIGHT_MOUNT, attachments=WRIST_CAMERA)
     assert trace.arm_meta is not None
     assert trace.arm_meta[roboarm_keys.ATTACHMENTS] == [dataclasses.asdict(part) for part in WRIST_CAMERA]
 
@@ -408,9 +428,10 @@ def test_the_rest_of_joints_sent_with_a_later_arrival_begins_at_that_arrival():
     assert rest.seconds(3.0) == -1.0
 
 
-def test_the_check_of_the_random_cases_finds_the_moves_past_a_side_of_an_arm_with_no_guard(judge_model: MenagerieYam):
-    trace = harness.run_case(_one_step(ACROSS, harness.Kind.JOINTS), base_pose=harness.RIGHT_MOUNT)
-    assert {p.side for p in harness.sent_passes(trace, judge_model)} == {harness.MID_PLANE.name}
+def test_the_check_of_the_random_cases_finds_the_moves_past_a_side_of_an_arm_with_no_guard(
+    judge_model: MenagerieYam, free_across: harness.Trace
+):
+    assert {p.side for p in harness.sent_passes(free_across, judge_model)} == {harness.MID_PLANE.name}
 
 
 @pytest.mark.parametrize('seed', range(CASES))
@@ -576,9 +597,9 @@ def test_the_self_collision_clip_stops_the_gripper_at_the_base_of_the_arm_unless
     kind: harness.Kind, from_call: bool
 ):
     at_start, called = (None, BOX) if from_call else (BOX, None)
-    case = dataclasses.replace(_one_step(INTO_THE_BASE, kind), duration_s=8.0)  # a blocking move takes over 3 s
+    case = dataclasses.replace(_one_step(INTO_THE_BASE, kind), duration_s=5.0)  # a blocking move takes over 3 s
     on, off = (
-        harness.run_case(case, bounds=called, base_pose=harness.RIGHT_MOUNT, box=at_start, clip_self_collision=clip)
+        _run_with_no_park(case, bounds=called, base_pose=harness.RIGHT_MOUNT, box=at_start, clip_self_collision=clip)
         for clip in (True, False)
     )
     assert on.guard is not None and on.guard.self_bindings == 1
@@ -603,7 +624,7 @@ def test_a_new_box_keeps_the_self_collision_clip_off():
 def test_a_side_holds_the_arm_at_the_same_joints_with_the_self_collision_clip_off(cmd: command.CommandType):
     kind = harness.Kind.JOINTS if isinstance(cmd, command.JointPosition) else harness.Kind.POSE
     on, off = (
-        harness.run_case(_one_step(cmd, kind), base_pose=harness.RIGHT_MOUNT, box=BOX, clip_self_collision=clip)
+        _run_with_no_park(_one_step(cmd, kind), base_pose=harness.RIGHT_MOUNT, box=BOX, clip_self_collision=clip)
         for clip in (True, False)
     )
     assert on.guard is not None and sum(on.guard.bindings.values()) > 0
@@ -660,7 +681,7 @@ def test_an_arm_that_slides_along_sides_follows_a_target_under_the_desk_along_it
 def test_an_arm_that_slides_along_sides_reaches_the_desk_soon():
     case = _along_the_desk(harness.Kind.JOINTS, depth_m=0.08)
     at, joints = _streamed_joints(
-        harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, slide_along_sides=True)
+        _run_with_no_park(case, base_pose=harness.RIGHT_MOUNT, box=BOX, slide_along_sides=True)
     )
     kinematics = yam.YamKinematics()
     heights = np.array([kinematics.fk(q).translation[2] for q in joints])
@@ -684,7 +705,7 @@ def _streamed_joints(trace: harness.Trace) -> tuple[np.ndarray, np.ndarray]:
 def test_a_slide_along_a_side_keeps_the_speed_cap_of_each_joint(servo_on: bool):
     caps = np.array([3.0, 0.5, 0.5, 3.0, 3.0, 3.0])  # a slide gives joints 2 and 3 motion of the wrist joints
     motion = dataclasses.replace(CAPPED_MOTION, speed=caps)
-    trace = harness.run_case(
+    trace = _run_with_no_park(
         _random_stream(6), servo_on, base_pose=harness.RIGHT_MOUNT, box=BOX, slide_along_sides=True, motion=motion
     )
     at, joints = _streamed_joints(trace)
@@ -728,8 +749,11 @@ def _under_the_desk(y: float) -> command.CartesianPosition:
     return command.CartesianPosition(geom.Transform3D(moved, OVER_DESK_HAND.rotation))
 
 
+SAGS = np.linspace(0.0, 2.0, min(CASES, 5)).tolist()  # two cases take both ends of the range
+
+
 @pytest.mark.parametrize('lag', [0.15, 0.3])
-@pytest.mark.parametrize('sag', [0.0, 0.5, 1.0, 1.5, 2.0])
+@pytest.mark.parametrize('sag', SAGS)
 def test_a_servo_that_slides_a_sagging_arm_along_the_desk_keeps_the_hand_over_the_asked_path(
     judge_model: MenagerieYam, lag: float, sag: float
 ):
@@ -739,7 +763,7 @@ def test_a_servo_that_slides_a_sagging_arm_along_the_desk_keeps_the_hand_over_th
         harness.Step(1.5, harness.Kind.POSE, _under_the_desk(0.0)),
         *(harness.Step(3.5 + i / 25, harness.Kind.POSE, _under_the_desk(y)) for i, y in enumerate(along)),
     )
-    trace = harness.run_case(
+    trace = _run_with_no_park(
         harness.Case(0, steps, harness.Faults(lag=lag, joint_sag_rad=tuple(sag * DESK_SAG)), duration_s=5.0),
         servo_on=True,
         **SLIDING_SERVO,
@@ -803,10 +827,10 @@ def test_the_arm_meta_records_whether_the_arm_slides_along_the_sides_of_its_box(
 @pytest.mark.parametrize('kind', [harness.Kind.JOINTS, harness.Kind.BLOCKING])
 def test_a_gripper_at_the_base_of_the_arm_moves_on_along_it_only_with_the_slide_along_own_links(kind: harness.Kind):
     with_a_turn = command.JointPosition(INTO_THE_BASE.positions + np.array([-0.6, 0.0, 0.0, 0.0, 0.0, 0.0]))
-    steps = (harness.Step(0.0, kind, INTO_THE_BASE), harness.Step(8.0, kind, with_a_turn))
-    case = harness.Case(0, steps, harness.Faults(), duration_s=16.0)
+    steps = (harness.Step(0.0, kind, INTO_THE_BASE), harness.Step(5.0, kind, with_a_turn))
+    case = harness.Case(0, steps, harness.Faults(), duration_s=10.0)
     stops, slides = (
-        harness.run_case(
+        _run_with_no_park(
             case, base_pose=harness.RIGHT_MOUNT, box=BOX, slide_along_sides=True, slide_along_own_links=slide
         )
         for slide in (False, True)
@@ -847,7 +871,7 @@ def _pose_stream(start: np.ndarray, end: geom.Transform3D, hold_s: float) -> har
 
 def _late_joints_sliding_along_own_links(case: harness.Case) -> np.ndarray:
     """The joints that an arm which slides along its own links sends from 1 s after the stream of ``case`` stops."""
-    trace = harness.run_case(
+    trace = _run_with_no_park(
         case, base_pose=harness.RIGHT_MOUNT, box=BOX, slide_along_sides=True, slide_along_own_links=True
     )
     at, joints = _streamed_joints(trace)
@@ -1055,7 +1079,7 @@ MAX_JOINT_ACCEL = float(np.max(CAPPED_MOTION.accel))
 
 def test_a_streamed_target_that_the_guard_cut_brakes_within_the_acceleration_cap():
     case = harness.Case(0, (harness.Step(0.1, harness.Kind.JOINTS, ACROSS),), harness.Faults(), duration_s=3.0)
-    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, motion=CAPPED_MOTION)
+    trace = _run_with_no_park(case, base_pose=harness.RIGHT_MOUNT, box=BOX, motion=CAPPED_MOTION)
     motion = harness.commanded_motion(trace, 0.0)
     assert np.max(motion.speed_rad_s) > 1.0
     assert np.max(motion.accel_rad_s2) <= MAX_JOINT_ACCEL * (1 + 1e-6)
@@ -1074,7 +1098,7 @@ def test_a_stream_that_the_guard_held_speeds_up_again_from_the_joints_sent_withi
     monkeypatch.setattr(YamGuard, 'step', held_for_a_while)
     away = command.JointPosition(np.array([-1.0, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns away from the other arm
     case = _one_step(away, harness.Kind.JOINTS)
-    trace = harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=BOX, motion=CAPPED_MOTION)
+    trace = _run_with_no_park(case, base_pose=harness.RIGHT_MOUNT, box=BOX, motion=CAPPED_MOTION)
     motion = harness.commanded_motion(trace, 0.0)
     assert len(held) == held_steps
     stopped = np.flatnonzero(motion.speed_rad_s == 0.0)
