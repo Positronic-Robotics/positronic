@@ -116,15 +116,12 @@ class MjcfKinematics:
             def pushed_past_a_limit(step: np.ndarray, q: np.ndarray = q) -> np.ndarray:
                 return ((q <= low) & (step < 0)) | ((q >= high) & (step > 0))
 
-            step = damped_step(
-                jacobian,
-                error,
-                FOLLOW_DAMPING,
-                FOLLOW_SINGULAR,
-                FOLLOW_MAX_STEP_RAD,
-                pushed_past_a_limit,
-                None if room is None else room(q),
-            )
+            near = None if room is None else room(q)
+            damping = FOLLOW_DAMPING, FOLLOW_SINGULAR, FOLLOW_MAX_STEP_RAD
+            if near is None or not near.distances.size:
+                step = damped_step(jacobian, error, *damping, locked=pushed_past_a_limit)
+            else:
+                step = damped_step(jacobian, error, *damping, room=near.with_joint_range(q - low, high - q))
             q = np.clip(q + step, low, high)
         return q
 
