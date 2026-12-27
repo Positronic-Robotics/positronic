@@ -337,7 +337,9 @@ def scope(name: str | None) -> Iterator[None]:
 class Recorder(Protocol):
     """Destination for scoped series and static values. Submitted workers may write concurrently."""
 
-    def append(self, name: str, value: Any) -> None: ...
+    def append(self, name: str, value: Any, *, lossless: bool = False) -> None:
+        """Record a sample. A lossless series must be written in full or fail the recording."""
+        ...
 
     def set_static(self, name: str, value: Any) -> None: ...
 
@@ -355,10 +357,18 @@ def records_to(recorder: Recorder | None) -> Iterator[None]:
         _recorder.reset(token)
 
 
-def append(name: str, value: Any) -> None:
-    """Append a value to a scoped series. Independent of profiling and inert without a recorder."""
+def append(name: str, value: Any, *, lossless: bool = False) -> None:
+    """Append to a scoped series. Without a series recorder this does nothing, even for lossless series.
+
+    Use ``lossless=True`` on every sample of a series that the recording must not drop. Writing it can
+    delay the control loop. A value the recorder cannot write fails the recording.
+    """
     recorder = _recorder.get()
-    if recorder is not None:
+    if recorder is None:
+        return
+    if lossless:
+        recorder.append(_scoped_name(name), value, lossless=True)
+    else:
         recorder.append(_scoped_name(name), value)
 
 

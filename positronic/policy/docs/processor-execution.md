@@ -302,9 +302,9 @@ Separate startup requirements, episode facts and telemetry:
 > changing its computation.
 
 Separate the responsibilities of `meta()` before replacing it. A remote run can learn its inputs only when
-its session opens. Whether that calls for a startup handshake is open. [Episode series](../DESIGN.md#recording-and-logging)
-can drop samples, so they cannot carry facts that determine whether data qualifies for training. Static values
-bypass that queue. Neither channel supplies control inputs.
+its session opens. Whether that calls for a startup handshake is open. Use a [lossless series](../DESIGN.md#recording-and-logging)
+for per-step facts that determine whether data qualifies for training, and static values for episode-wide facts.
+Neither channel supplies control inputs.
 
 For server reporting, distinguish what belongs in a reply from what belongs in a diagnostic stream. The
 [LLM server](../../vendors/llm/server.py) returns cumulative usage with each reply and writes a separate session

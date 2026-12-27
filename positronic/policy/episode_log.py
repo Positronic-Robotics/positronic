@@ -13,7 +13,7 @@ from pimm.time import Time
 
 logger = logging.getLogger(__name__)
 
-# The memory that the queued values of one episode may take.
+# The byte budget for best-effort samples of one episode.
 MAX_QUEUED_BYTES = 64 * 1024 * 1024
 # The size that each queued value counts beside its data: its entry and its stamp.
 ENTRY_BYTES = 64
@@ -39,8 +39,8 @@ class EpisodeLog:
     """Keep the latest static values and, when given a ``stamp``, queue series for the episode writer.
 
     ``append`` stamps values under the lock that orders the queue, so each series leaves in time order.
-    A full queue drops the new value. The log counts values it or the writer rejects. ``clock_ns`` bounds
-    a ``drain``. Without a stamp, ``append`` ignores series without inspecting or counting them.
+    Lossless series bypass the byte budget and drain first. For best-effort series the log counts
+    drops and rejections. Without a stamp, ``append`` ignores all series.
     ``set_static`` retains values by reference, outside the queue. Read ``statics`` after ``close`` or
     when no writers are active.
     """
@@ -57,6 +57,8 @@ class EpisodeLog:
         self._max_bytes = max_bytes
         self._clock_ns = clock_ns
         self._lock = Lock()
+        self._lossless_by_series: dict[str, bool] = {}
+        self._lossless: list[_Entry | ValueError] = []
         self._queue: deque[_Entry] = deque()
         self._bytes = 0
         self._closed = False
@@ -66,7 +68,7 @@ class EpisodeLog:
         self._reported_loss = False
 
     def __len__(self) -> int:
-        return len(self._queue)
+        return len(self._lossless) + len(self._queue)
 
     @property
     def dropped(self) -> dict[str, int]:
@@ -102,10 +104,10 @@ class EpisodeLog:
         """``value``, with an array copied in the native byte order, which the recording stores."""
         return value.astype(value.dtype.newbyteorder('=')) if isinstance(value, np.ndarray) else value
 
-    def append(self, name: str, value: Any) -> None:
+    def append(self, name: str, value: Any, *, lossless: bool = False) -> None:
         """Queue ``value`` as the next value of the series ``name``, or of ``<name>.<key>`` for each mapping key.
 
-        A mapping of more than ``MAX_KEYS`` keys is rejected as one value of ``name``.
+        Keep ``lossless`` constant per series. A mapping of more than ``MAX_KEYS`` keys is rejected as one value.
         """
         if self._stamp is None:
             return
@@ -114,17 +116,17 @@ class EpisodeLog:
         else:
             leaves = {name: value}
         sizes = {series: self._queued_bytes(leaf) for series, leaf in leaves.items()}
-        reserved = self._reserve(sizes)
-        if reserved is None:
-            self._report_loss(name)
-            return
-        for series, size in sizes.items():
-            if size is None:
-                self._report_reject(series, f'the log keeps no such {type(leaves[series]).__name__}')
-        # Only a value with reserved bytes is copied, so the copies stay inside the bound of the queue.
-        kept = [(series, self._owned(leaves[series]), size) for series, size in reserved.items()]
-        if kept and not self._append(kept):
-            self._report_loss(name)
+        reserved = self._reserve(sizes, lossless)
+        if reserved is not None:
+            for series, size in sizes.items():
+                if size is None and not lossless:
+                    self._report_reject(series, f'the log keeps no such {type(leaves[series]).__name__}')
+            kept = [(series, self._owned(leaves[series]), size) for series, size in reserved.items()]
+            if not kept or self._append(kept, lossless):
+                return
+        if lossless:
+            raise RuntimeError(f'Cannot record lossless series {name} after the episode closed')
+        self._report_loss(name)
 
     @staticmethod
     def _queued_bytes(value: Any) -> int | None:
@@ -142,14 +144,20 @@ class EpisodeLog:
             return ENTRY_BYTES + value.nbytes
         return None
 
-    def _reserve(self, sizes: Mapping[str, int | None]) -> dict[str, int] | None:
-        """Count each refused and each dropped value, and reserve queue bytes for the rest. ``None`` after ``close``."""
+    def _reserve(self, sizes: Mapping[str, int | None], lossless: bool) -> dict[str, int] | None:
+        """Reserve bytes for best-effort values. Report errors to the drain even for unobserved worker calls."""
         with self._lock:  # at most MAX_KEYS counter updates or reservations
             if self._closed:
                 return None
             reserved = {}
             for series, size in sizes.items():
-                if size is None:
+                if self._lossless_by_series.setdefault(series, lossless) != lossless:
+                    self._lossless.append(ValueError(f'Series {series} mixes lossless and best-effort samples'))
+                elif lossless and size is None:
+                    self._lossless.append(ValueError(f'Unsupported value for lossless series {series}'))
+                elif lossless:
+                    reserved[series] = 0
+                elif size is None:
                     self._rejected[series] += 1
                 elif self._bytes + size > self._max_bytes:
                     self._dropped[series] += 1
@@ -158,7 +166,7 @@ class EpisodeLog:
                     self._bytes += size
             return reserved
 
-    def _append(self, kept: list[tuple[str, Any, int]]) -> bool:
+    def _append(self, kept: list[tuple[str, Any, int]], lossless: bool) -> bool:
         """Queue each ``(series, value, size)`` of ``kept`` with one stamp, or free their bytes after ``close``."""
         assert self._stamp is not None, 'only a timestamped log queues series'
         with self._lock:  # one clock read, then at most MAX_KEYS appends
@@ -166,15 +174,22 @@ class EpisodeLog:
                 self._bytes -= sum(size for _, _, size in kept)
                 return False
             now = self._stamp()
-            self._queue.extend(_Entry(series, value, now, size) for series, value, size in kept)
+            queue = self._lossless if lossless else self._queue
+            queue.extend(_Entry(series, value, now, size) for series, value, size in kept)
             return True
 
     def drain(self, write: Callable[[str, Any, Time], None], budget_ns: int | None = None) -> None:
-        """Pass the queued values to ``write`` in their order, until the queue is empty or ``budget_ns`` has passed.
+        """Write pending lossless values first. Use the remaining budget for best-effort values.
 
         ``write`` raises ``ValueError`` or ``TypeError`` for a value that it refuses.
         """
         deadline_ns = None if budget_ns is None else self._clock_ns() + budget_ns
+        with self._lock:  # detach one batch so concurrent appends cannot prolong this pass
+            pending, self._lossless = self._lossless, []
+        for sample in pending:
+            if isinstance(sample, ValueError):
+                raise sample
+            write(sample.series, sample.value, sample.time)
         while deadline_ns is None or self._clock_ns() < deadline_ns:
             with self._lock:  # one pop
                 if not self._queue:
