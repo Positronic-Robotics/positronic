@@ -268,10 +268,9 @@ class RemotePolicy(Policy):
     Each run owns a server session and its connection. Submitted calls finish before the harness
     closes the generator; closing the session waits for the server to release its state, then closes the
     connection, and the run waits for that close only up to a bound. The declared stack determines when client
-    codecs run. ``meta`` holds only the client's own values. Each run records the server's values in the episode
-    metadata before its first yield, with the frames that the server and its declared stack state as ``EE_FRAMES``,
-    the needs that they state as ``NEEDS``, and the ID of the session that serves the episode as ``SESSION_ID``. The
-    declared stack gets an observation of ``keys.travels_on_ask`` only where those needs name it. Where those needs
+    codecs run. ``meta`` holds only the client's own values. Before its first yield the run declares ``NEEDS`` and
+    ``EE_FRAMES`` on the runtime. It records settings and ``SESSION_ID`` with ``telemetry.set_static``.
+    The declared stack gets an observation of ``keys.travels_on_ask`` only where those needs name it. Where those needs
     name a camera, it gets only the cameras that they name. A server that states usage gives the totals of its latest
     answer as ``USAGE``. Each call records the series of ``policy_keys.CallLog`` with ``telemetry.append``.
     ``wait_for_server`` waits for the server without a session.
@@ -373,15 +372,18 @@ class RemotePolicy(Policy):
                 raise
             except Exception as e:
                 raise PolicyCommandError(f'This client cannot use the metadata that the server states: {e!r}') from e
-            episode_meta: dict[str, Any] = {**client_meta, policy_keys.SERVER: server_meta, **needs}
+            if needs:
+                runtime.set_metadata(policy_keys.NEEDS, needs[policy_keys.NEEDS])
             if frames:
-                episode_meta[roboarm_keys.EE_FRAMES] = frames
+                runtime.set_metadata(roboarm_keys.EE_FRAMES, frames)
+
+            for name, value in client_meta.items():
+                telemetry.set_static(name, value)
+            telemetry.set_static(policy_keys.SERVER, server_meta)
             if server_compresses_images:
-                episode_meta[policy_keys.JPEG_QUALITY] = self._jpeg_quality
+                telemetry.set_static(policy_keys.JPEG_QUALITY, self._jpeg_quality)
             recorded_session_id = session.session_id
-            episode_meta[policy_keys.SESSION_ID] = recorded_session_id
-            for name, value in episode_meta.items():
-                runtime.set_metadata(name, value)
+            telemetry.set_static(policy_keys.SESSION_ID, recorded_session_id)
             compress_images = session.protocol_version is not ProtocolVersion.V3 and server_compresses_images
 
             recorded_usage = None
@@ -407,7 +409,7 @@ class RemotePolicy(Policy):
                     # names that session once it answered, so the ID it records has a session that served it.
                     if infer.answered_session_id != recorded_session_id:
                         recorded_session_id = infer.answered_session_id
-                        runtime.set_metadata(policy_keys.SESSION_ID, recorded_session_id)
+                        telemetry.set_static(policy_keys.SESSION_ID, recorded_session_id)
                     # Each answer carries the totals so far, so the latest one holds what the episode spent.
                     if (usage := session.usage) != recorded_usage:
                         recorded_usage = usage

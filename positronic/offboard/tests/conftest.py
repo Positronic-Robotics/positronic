@@ -22,6 +22,7 @@ from positronic.offboard.server import PolicyServer
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
+from positronic.policy.tests.conftest import statics as statics
 
 
 class Served(NamedTuple):
