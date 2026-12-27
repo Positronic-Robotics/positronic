@@ -46,20 +46,25 @@ def damped_step(
     """The joint step that moves the tool by ``error`` in damped least squares, no joint farther than ``max_step``.
 
     The damping is ``damping**2`` at a singular pose, and falls to zero as the smallest singular value of ``jacobian``
-    comes up to ``singular``. ``locked`` gives, from the free step, the joints that must stay: the other joints take
-    their share of the step. With ``room``, the step takes no distance of it below zero, to first order, and the rest
+    comes up to ``singular``. ``locked`` gives, from a step, the joints that must stay: the other joints take their
+    share of the step. With ``room``, the step takes no distance of it below zero, to first order, and the rest
     of the step again moves the tool by ``error`` as near as it can.
     """
     smallest = float(np.linalg.svd(jacobian, compute_uv=False)[-1])
     factor = damping**2 * max(0.0, 1.0 - (smallest / singular) ** 2)
     step = _solve(jacobian, error, factor)
-    stay = None if locked is None else locked(step)
-    if stay is not None and stay.any():
+    stay = np.zeros(len(step), dtype=bool) if locked is None else locked(step)
+    if stay.any():
         step = _solve(jacobian * ~stay, error, max(factor, 1e-6))
         step[stay] = 0.0
-    if room is not None:
-        free = np.ones(len(step), dtype=bool) if stay is None else ~stay
-        step = _kept_in_room(step, jacobian * free, error, max(factor, 1e-6), room.gradients * free, room.distances)
+    while room is not None:
+        step = _kept_in_room(step, jacobian * ~stay, error, max(factor, 1e-6), room.gradients * ~stay, room.distances)
+        # The room can turn a joint around, into a limit that the free step moved away from
+        turned = np.zeros(len(step), dtype=bool) if locked is None else locked(step) & ~stay
+        if not turned.any():
+            break
+        stay |= turned
+        step = _solve(jacobian * ~stay, error, max(factor, 1e-6))
     return step * min(1.0, max_step / max(float(np.max(np.abs(step))), 1e-12))
 
 
