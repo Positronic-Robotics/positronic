@@ -7,7 +7,6 @@ from attr import evolve
 
 from positronic import telemetry
 from positronic.policy.base import Policy, PolicyRun, Runtime, Step
-from positronic.policy.needs import stated_needs
 from positronic.policy.selector import Mix, Role, Selector, Source
 
 BASE = 'base'
@@ -48,15 +47,17 @@ class _HoldMark(Policy):
 class Dagger(Selector):
     """A selector of a ``base`` driver and a ``manager`` helper. The manager drives a step when it sends commands. A
     manager command with ``HOLD`` true marks a step where the manager only holds the robot: the record keeps the mark as
-    the output ``manager.hold``, and that step is no correction."""
+    the output ``manager.hold``, and that step is no correction.
+
+    By default the base keeps running during an intervention and its commands are recorded as shadow predictions.
+    Set ``shadow_base=False`` to leave the base suspended until handback.
+    """
 
     TYPE = 'dagger'
 
-    def __init__(self, base: Policy, manager: Policy):
-        if stated_needs(manager.meta()).pause_while_not_driving:
-            raise ValueError('The manager picks who drives with its commands, so it must not pause')
+    def __init__(self, base: Policy, manager: Policy, *, shadow_base: bool = True):
         super().__init__(
-            Source(BASE, Role.DRIVER, base),
+            Source(BASE, Role.DRIVER, base, shadow=shadow_base),
             Source(MANAGER, Role.HELPER, _HoldMark(manager)),
             pick=lambda steps: MANAGER if steps[MANAGER].commands else BASE,
         )
@@ -73,8 +74,6 @@ class Blend(Selector):
     TYPE = 'blend'
 
     def __init__(self, base: Policy, manager: Policy, weight: float | Callable[[Step], float] = 0.5):
-        if any(stated_needs(source.meta()).pause_while_not_driving for source in (base, manager)):
-            raise ValueError('The rule of a blend reads the steps of the base and the manager, so they must not pause')
         mixed, alone = Mix(BASE, MANAGER, 0.0 if callable(weight) else weight), Mix(BASE, MANAGER, 0.0)
 
         def pick(steps: Mapping[str, Step]) -> str | Mix:
