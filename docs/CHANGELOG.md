@@ -8,6 +8,7 @@
 - In phone pose mode, keep the question in view on the station to answer an approval request.
 
 ### Inference
+- Set `Dagger(base, manager, shadow_base=False)` or `Source(..., shadow=False)` to suspend a policy when another drives. `Needs.pause_while_not_driving=True` rejects shadowing instead of configuring the parent. See [the pause](../positronic/policy/docs/needs.md#the-pause).
 - Removed `Needs.helpers` and the `helpers` argument to `check` and `unmet`. Selector roles and help requests are unchanged. Clients accept an empty `helpers` list from older servers but reject named helper requirements.
 - `TransformImages` takes `crop`, a `CropBox` that cuts each frame before the resize. `crop` publishes version 3 of `transform_images`, so a client that predates it refuses the stack with the versions it supports. Without `crop` the codec publishes version 1 or 2, as before. `CropBox` moves from the ABC-DiT codecs to `positronic.dataset.transforms.image`.
 - `SelectObservationFields` takes `optional`, a list of output fields from `mapping`. The codec leaves out an optional field when its source is absent from the observation, and sends it when the source is present. Every other field is required, and an absent source raises `KeyError`. `optional` publishes version 2 of `select_observation_fields`, so a client that predates it refuses the stack with the versions it supports. Without `optional` the codec publishes version 1.

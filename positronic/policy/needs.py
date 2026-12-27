@@ -15,9 +15,8 @@ from positronic.policy import keys as policy_keys
 class Needs(BaseModel):
     """What a policy needs from a run. A policy states its own needs in its ``meta()``.
 
-    ``observations`` are the keys that each observation must hold. ``pause_while_not_driving`` is for a policy
-    with its own clock, such as an open-loop program: each call moves that clock, so a selector must not call it
-    on a step that another policy drives.
+    ``observations`` are the keys that each observation must hold. ``pause_while_not_driving`` forbids running
+    this policy in the background. The selector chooses whether to shadow a source and rejects incompatible policies.
     """
 
     model_config = ConfigDict(frozen=True, extra='forbid')

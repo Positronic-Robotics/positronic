@@ -181,6 +181,16 @@ def test_handback_does_not_replay_a_suppressed_base_step(runtime):
         assert stop.value.value is PolicyEnd.COMPLETE
 
 
+def test_a_base_that_forbids_shadowing_requires_explicit_suspension(runtime: Executor):
+    base = Script(Step({'motor': 1}, 10), meta=needs_entry(Needs(pause_while_not_driving=True)))
+    manager = Script(Step({'grip': 1}, 20), Step({}, 20))
+    with pytest.raises(ValueError, match='base.*pause_while_not_driving'):
+        Dagger(base, manager)
+    with closing(start_policy(runtime, Dagger(base, manager, shadow_base=False))) as run:
+        assert run.send({}) == Step({'grip': 1}, 20, {SOURCE: MANAGER})
+        assert run.send({}) == Step({'motor': 1}, 10, {SOURCE: BASE})
+
+
 def test_a_manager_that_pauses_fails():
     with pytest.raises(ValueError, match='must not pause'):
         Dagger(Script(), Script(meta=needs_entry(Needs(pause_while_not_driving=True))))
