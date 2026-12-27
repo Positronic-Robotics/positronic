@@ -10,6 +10,7 @@ from positronic_wire import registry
 from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 
 from positronic.offboard.client import InferenceClient, InferenceSession
+from positronic.policy.tests.conftest import statics as statics
 
 
 @pytest.fixture(autouse=True)

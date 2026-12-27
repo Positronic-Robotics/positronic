@@ -806,7 +806,9 @@ def _held(step: Step) -> bool:
     return step.outputs[CONTROL_SOURCE] == MANAGER and step.outputs.get(MANAGER_HOLD) is True
 
 
-def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fails_the_run(socket_path, runtime):
+def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fails_the_run(
+    socket_path: Path, runtime: Executor, statics: dict[str, Any]
+):
     service = TeleopService(ServedUnixSocket(socket_path), 60, 60, HOLD_SEC, intervention_license='operator-terms')
     model = _Grasp()
     policy = Dagger(model, _policy(socket_path, takeover=True))
@@ -814,7 +816,7 @@ def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fa
     with service, _Headset(service) as headset:
         with _press_in_ready_wait(service, headset, b=1.0):
             run = start_policy(runtime, SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
-        metadata = runtime.metadata_snapshot()[f'{MANAGER}.{policy_keys.SERVER}']
+        metadata = statics[f'{MANAGER}.{policy_keys.SERVER}']
         assert metadata[policy_keys.LICENSE] == 'operator-terms'
         assert metadata[server_keys.EFFECTIVE_PARAMS]['takeover'] is True
         first = _drive_until(run, lambda _: OBS[keys.TASK] in service.view_text().lines)
@@ -2968,7 +2970,9 @@ class _ReadyWaitOnAFakeClock(wire.ClientConnection):
         return 'closed'
 
 
-def test_the_default_deadlines_of_a_teleop_policy_outlast_a_five_minute_wait_for_ready(runtime):
+def test_the_default_deadlines_of_a_teleop_policy_outlast_a_five_minute_wait_for_ready(
+    runtime: Executor, statics: dict[str, Any]
+):
     """A run of ``cfg.policy.teleop`` with its default deadlines starts when Ready comes after five minutes."""
     clock = _FakeTime()
     ready_at = TELEOPERATOR_GETS_READY_SEC + ModelServer.WAITING_INTERVAL_SEC
@@ -2979,7 +2983,7 @@ def test_the_default_deadlines_of_a_teleop_policy_outlast_a_five_minute_wait_for
     ):
         run = start_policy(runtime, policy)
     try:
-        assert runtime.metadata_snapshot()[policy_keys.SESSION_ID] == 'teleop'
+        assert statics[policy_keys.SESSION_ID] == 'teleop'
         assert clock.now == ready_at
     finally:
         run.close()

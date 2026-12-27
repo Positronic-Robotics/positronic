@@ -287,7 +287,7 @@ Separate startup requirements, episode facts and telemetry:
 | Information | Consumer | Consequence for the design |
 | --- | --- | --- |
 | Needs and pose frames learned during preparation | [Harness](../harness.py) and [selector](../selector.py) before control starts | Expose a run's requirements at startup, even without recording. |
-| Effective server parameters and session identity | Episode readers | Preserve the facts needed to interpret an episode, including on early termination. |
+| Remote settings and session identity | Episode readers | Publish static values at startup. Replace the session ID only once a reconnected session answers. |
 | Source outcome | [DAgger dataset](../../dagger/reader.py) | Publish the source and its end with `telemetry.set_static` when the selector returns, not while a driver waits for handback. |
 | Skipped samples and schedule statistics | Episode records and profiling | Publish the latest totals with `telemetry.set_static` before cleanup. |
 | LLM usage and transcript | Episode and server records | Publish cumulative usage and the local transcript as static values. Keep the served transcript in the session record. |
