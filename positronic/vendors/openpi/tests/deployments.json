@@ -70,7 +70,6 @@
      "image.wrist",
      "image.exterior"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    },
    "action_horizon_sec": 0.25,
@@ -320,7 +319,6 @@
      "image.wrist",
      "image.exterior"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    },
    "action_horizon_sec": 0.25,
@@ -569,7 +567,6 @@
      "image.wrist_left",
      "image.exterior_2"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    },
    "action_horizon_sec": 0.25,

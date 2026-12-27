@@ -9,6 +9,7 @@ from positronic.dataset.serializers import Serializers
 from positronic.drivers.recording import REQUESTED_JOINTS
 from positronic.drivers.recording.ds_writer_agent import DsWriterAgent
 from positronic.drivers.roboarm import JointTargetCommands
+from positronic.drivers.roboarm.arm_to_arm import connect_shared_space
 from positronic.eval import ROBOT_STATIC_META, Embodiment
 from positronic.policy.harness import Harness
 
@@ -106,6 +107,7 @@ def wire_embodiment(
         world.connect(source, harness.camera_meta_in[image_signal])
     for receiver in embodiment.idle_park_inputs:
         world.connect(harness.between_episodes, receiver)
+    connect_shared_space(world, embodiment.control_systems)
     if done is not None:
         world.connect(done, harness.done)
 

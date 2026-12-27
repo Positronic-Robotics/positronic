@@ -466,7 +466,9 @@ def test_images_use_client_selection_and_explicit_output_paths(serving, image_ar
             session.close()
 
 
-def test_remote_policy_derives_client_metadata_without_changing_the_server_report(serving):
+def test_remote_policy_derives_client_metadata_without_changing_the_server_report(
+    serving: Callable, statics: dict[str, object]
+):
     with serving(EchoModel) as (client, address):
         policy = RemotePolicy(client.NAME, address)
         runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
@@ -474,7 +476,7 @@ def test_remote_policy_derives_client_metadata_without_changing_the_server_repor
             start_policy(runtime, policy).close()
         finally:
             runtime.close()
-        metadata = flatten_dict(runtime.metadata_snapshot())
+        metadata = flatten_dict(statics)
         assert metadata[ACTION_FPS] == 20
         assert f'{policy_keys.SERVER}.{ACTION_FPS}' not in metadata
         assert metadata[f'{policy_keys.SERVER}.{keys.EFFECTIVE_PARAMS}.fps'] == 20

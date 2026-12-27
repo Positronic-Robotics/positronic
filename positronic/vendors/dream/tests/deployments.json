@@ -39,7 +39,6 @@
      "image.wrist_left",
      "image.wrist_right"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    }
   },
@@ -132,7 +131,6 @@
      "image.wrist_left",
      "image.wrist_right"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    }
   },
@@ -225,7 +223,6 @@
      "image.wrist_left",
      "image.wrist_right"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    }
   },
@@ -274,7 +271,6 @@
      "image.wrist_left",
      "image.wrist_right"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    }
   },
@@ -409,7 +405,6 @@
      "image.wrist_left",
      "image.wrist_right"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    }
   },
@@ -458,7 +453,6 @@
      "image.wrist_left",
      "image.wrist_right"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    }
   },

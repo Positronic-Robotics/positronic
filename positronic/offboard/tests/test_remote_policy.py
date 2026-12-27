@@ -1137,7 +1137,9 @@ def test_background_console_sends_remote_policy_rollouts_and_receives_their_resu
 @pytest.mark.parametrize('transport', ['websocket', 'grpc'])
 @pytest.mark.parametrize('resize_first', [False, True])
 @pytest.mark.parametrize('lead_sec', [0.0, 0.05])
-def test_remote_chunk_cadence_and_fresh_episode_state(served, transport, resize_first, lead_sec):
+def test_remote_chunk_cadence_and_fresh_episode_state(
+    served: Callable[..., tuple], transport: str, resize_first: bool, lead_sec: float, statics: dict[str, Any]
+):
     resize = TransformImages(8, 8, mode=ResizeMode.BOUND)
     schedule = Sequential(
         TrajectoryPlayer(replan_on_error=True),
@@ -1185,7 +1187,7 @@ def test_remote_chunk_cadence_and_fresh_episode_state(served, transport, resize_
             run.close()
         assert len(model.ended_sessions) == episode + 1
         assert model.session_ids[-2:] == [model.ended_sessions[-1]] * 2
-        episode_meta = flatten_dict(runtime.metadata_snapshot())
+        episode_meta = flatten_dict(statics)
         assert episode_meta['server.model_name'] == 'fixed'
         assert episode_meta['server.action_fps'] == 10
         assert episode_meta['server.action_horizon_sec'] == 0.2
@@ -1264,7 +1266,9 @@ class DeclaredPromptModel(FixedModel):
         return {'model_name': 'fixed', 'prompt': 'A prompt this deployment declares.'}
 
 
-def test_a_declared_prompt_is_in_episode_meta_and_the_task_reaches_the_model_unchanged(served):
+def test_a_declared_prompt_is_in_episode_meta_and_the_task_reaches_the_model_unchanged(
+    served: Callable[..., tuple], statics: dict[str, Any]
+):
     """A ``prompt`` in the handshake appears unchanged in the episode metadata, under the server block. The task an
     episode sends reaches the model unchanged, with no prompt beside it."""
     address, model, _ = served(model=DeclaredPromptModel())
@@ -1278,7 +1282,7 @@ def test_a_declared_prompt_is_in_episode_meta_and_the_task_reaches_the_model_unc
     finally:
         runtime.close()
         run.close()
-    server_meta = runtime.metadata_snapshot()[policy_keys.SERVER]
+    server_meta = statics[policy_keys.SERVER]
     assert server_meta['prompt'] == 'A prompt this deployment declares.'
     assert model.observations[-1][keys.TASK] == 'the task this episode sends'
     assert 'prompt' not in model.observations[-1]
@@ -2130,19 +2134,20 @@ def test_the_configured_jpeg_quality_reaches_the_encoder(runtime, monkeypatch):
 
 
 @pytest.mark.parametrize('compressed', [False, True])
-def test_a_run_records_the_jpeg_quality_only_when_images_are_compressed(runtime, compressed):
+def test_a_run_records_the_jpeg_quality_only_when_images_are_compressed(
+    runtime: Executor, compressed: bool, statics: dict[str, Any]
+):
     policy = RemotePolicy('websocket', _address('localhost', 0), jpeg_quality=75)
     policy._client = MagicMock()
     policy._client.new_session.return_value = _mock_session({**CHUNKED_STACK, policy_keys.COMPRESS_IMAGES: compressed})
     start_policy(runtime, policy).close()
-    meta = runtime.metadata_snapshot()
     if compressed:
-        assert meta[policy_keys.JPEG_QUALITY] == 75
+        assert statics[policy_keys.JPEG_QUALITY] == 75
     else:
-        assert policy_keys.JPEG_QUALITY not in meta
+        assert policy_keys.JPEG_QUALITY not in statics
 
 
-def test_a_run_records_its_session_and_the_session_a_reconnect_opens(runtime):
+def test_a_run_records_its_session_and_the_session_a_reconnect_opens(runtime: Executor, statics: dict[str, Any]):
     session = _mock_session(CHUNKED_STACK)
     session.session_id = 'first'
 
@@ -2156,17 +2161,19 @@ def test_a_run_records_its_session_and_the_session_a_reconnect_opens(runtime):
     policy._client.new_session.return_value = session
     run = start_policy(runtime, policy)
     try:
-        assert runtime.metadata_snapshot()[policy_keys.SESSION_ID] == 'first'
+        assert statics[policy_keys.SESSION_ID] == 'first'
         run.send({})
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
         run.send({})
-        assert runtime.metadata_snapshot()[policy_keys.SESSION_ID] == 'reopened'
+        assert statics[policy_keys.SESSION_ID] == 'reopened'
     finally:
         runtime.close()
         run.close()
 
 
-def test_a_run_keeps_the_dropped_session_when_the_reopened_one_never_answers(runtime):
+def test_a_run_keeps_the_dropped_session_when_the_reopened_one_never_answers(
+    runtime: Executor, statics: dict[str, Any]
+):
     session = _mock_session(CHUNKED_STACK)
     session.session_id = 'first'
 
@@ -2184,7 +2191,7 @@ def test_a_run_keeps_the_dropped_session_when_the_reopened_one_never_answers(run
             run.send({})
             runtime.wait(timeout_sec=5)
             run.send({})
-        assert runtime.metadata_snapshot()[policy_keys.SESSION_ID] == 'first'
+        assert statics[policy_keys.SESSION_ID] == 'first'
     finally:
         runtime.close()
         run.close()
@@ -2276,7 +2283,9 @@ def test_a_server_built_for_the_franka_hand_frame_states_its_poses_at_the_franka
 @pytest.mark.parametrize(
     ('first', 'second'), [('model-terms', 'model-terms'), ('restricted', 'model-terms'), ('model-terms', 'restricted')]
 )
-def test_a_mixed_client_stack_cannot_replace_a_license(runtime, first, second):
+def test_a_mixed_client_stack_cannot_replace_a_license(
+    runtime: Executor, first: str, second: str, statics: dict[str, Any]
+):
     stack = spec.sequence(
         Metadata({policy_keys.LICENSE: first}).to_spec(),
         Metadata({policy_keys.LICENSE: second}).to_spec(),
@@ -2289,7 +2298,7 @@ def test_a_mixed_client_stack_cannot_replace_a_license(runtime, first, second):
             start_policy(runtime, policy)
     else:
         start_policy(runtime, policy).close()
-        assert runtime.metadata_snapshot()[policy_keys.LICENSE] == first
+        assert statics[policy_keys.LICENSE] == first
 
 
 def test_client_stack_cannot_declare_a_server_license(runtime):
@@ -2514,6 +2523,30 @@ def test_a_run_records_the_needs_that_the_server_or_its_declared_stack_states(
     assert runtime.metadata_snapshot()[policy_keys.NEEDS] == needs_entry(WRIST_NEEDS)[policy_keys.NEEDS]
 
 
+@pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
+def test_legacy_empty_helpers_in_server_and_stack_preserve_observation_needs(
+    runtime: Executor, version: protocol.ProtocolVersion
+):
+    stack_meta = {policy_keys.NEEDS: {'observations': [keys.WRIST_IMAGE], 'helpers': []}}
+    server_needs = {'observations': [keys.TASK], 'helpers': []}
+    stack = spec.sequence(Metadata(stack_meta).to_spec(), spec.component('chunked_schedule', version=2, fps=10))
+    policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack, policy_keys.NEEDS: server_needs})
+    session.protocol_version = version
+    start_policy(runtime, policy).close()
+    assert stated_needs(runtime.metadata_snapshot()) == Needs(observations=(keys.TASK, keys.WRIST_IMAGE))
+    assert 'helpers' not in runtime.metadata_snapshot()[policy_keys.NEEDS]
+    assert server_needs['helpers'] == []
+
+
+def test_a_remote_policy_refuses_a_legacy_helper_requirement_before_inference(runtime: Executor):
+    policy, session = _policy_stating_needs()
+    session.metadata[policy_keys.NEEDS] = {'helpers': ['manager']}
+    with pytest.raises(PolicyCommandError, match='helpers'):
+        start_policy(runtime, policy)
+    session.infer.assert_not_called()
+    session.close.assert_called_once()
+
+
 def test_a_run_records_no_needs_for_a_server_that_states_none(runtime):
     policy, _ = _policy_stating_needs()
     start_policy(runtime, policy).close()
@@ -2700,18 +2733,19 @@ def test_waiting_for_the_server_opens_no_session():
     client.new_session.assert_not_called()
 
 
-def test_a_run_with_an_invalid_v3_stack_records_no_metadata(runtime):
+def test_a_run_with_an_invalid_v3_stack_records_no_metadata(runtime: Executor, statics: dict[str, Any]):
     policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: spec.component('unknown_processor')})
     session.protocol_version = protocol.ProtocolVersion.V3
 
     with pytest.raises(ValueError, match='Unknown local-stack entry'):
         start_policy(runtime, policy)
+    assert statics == {}
     assert runtime.metadata_snapshot() == {}
     assert session.close.call_count == 1
 
     session.metadata = CHUNKED_STACK
     start_policy(runtime, policy).close()
-    assert runtime.metadata_snapshot()[ACTION_FPS] == 10
+    assert statics[ACTION_FPS] == 10
     assert session.close.call_count == 2
 
 

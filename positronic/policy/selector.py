@@ -136,10 +136,10 @@ class Selector(Policy):
     """Run each source on each observation and give the rig the commands that ``pick`` names.
 
     Each step records the source that drives, or ``MIX`` with the mix, the outputs of each source under its name, and
-    the commands of each other source as its shadow (see ``control``). A source gets the names of the other helpers as
-    its helpers. The loop calls a source that states ``pause_while_not_driving`` only on a step where it has a share of
-    the rig's commands (see ``docs/needs.md``). A driver asks a helper for help with a ``Help`` in its commands. While
-    the request waits and only drivers drive, the rig gets no commands, and the loop does not call a driver that pauses.
+    the commands of each other source as its shadow (see ``control``). The loop calls a source that states
+    ``pause_while_not_driving`` only when it has a share of the rig's commands (see ``docs/needs.md``).
+    A driver asks a helper for help with a ``Help`` in its commands. While the request waits and only drivers drive,
+    the rig gets no commands, and the loop does not call a driver that pauses.
     """
 
     TYPE = 'selector'
@@ -187,12 +187,12 @@ class Selector(Policy):
                 needs={name: child.needs for name, (child, _) in children.items()},
             )
 
-    def _check_needs(self, observations: frozenset[str], started: _Started) -> None:
-        helpers = {name for name, source in self._sources.items() if source.role is Role.HELPER}
+    @staticmethod
+    def _check_needs(observations: frozenset[str], started: _Started) -> None:
         missing = [
             f'  {name}: {item}'
             for name, stated in started.needs.items()
-            for item in unmet(stated, observations - started.withheld[name], helpers - {name})
+            for item in unmet(stated, observations - started.withheld[name])
         ]
         if missing:
             raise UnmetNeeds(
@@ -200,7 +200,6 @@ class Selector(Policy):
                     'This run does not give what the sources of the selector need.',
                     *missing,
                     f'The run gives the observations: {", ".join(sorted(observations)) or "none"}',
-                    f'The selector gives the helpers: {", ".join(sorted(helpers)) or "none"}',
                 ])
             )
 

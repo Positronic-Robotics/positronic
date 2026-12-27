@@ -48,7 +48,6 @@
      "image.exterior",
      "image.wrist"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    },
    "action_fps": 15.0,
@@ -462,7 +461,6 @@
      "image.exterior",
      "image.wrist"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    },
    "action_fps": 15.0,
@@ -876,7 +874,6 @@
      "image.exterior",
      "image.wrist"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    },
    "action_fps": 15.0,
@@ -1290,7 +1287,6 @@
      "image.exterior_2",
      "image.wrist_left"
     ],
-    "helpers": [],
     "pause_while_not_driving": false
    },
    "action_fps": 10,
