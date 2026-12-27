@@ -293,6 +293,7 @@ def trossen(
     clip_self_collision=True,
     slide_along_sides=False,
     slide_approach_per_s=None,
+    keep_arms_apart=False,
     slide_along_own_links=False,
     heat_limits=positronic.cfg.hardware.roboarm.yam_heat_limits,
     joint1_range={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
@@ -337,6 +338,7 @@ def yam_bimanual(
     clip_self_collision: bool,
     slide_along_sides: bool,
     slide_approach_per_s: float | None,
+    keep_arms_apart: bool,
     slide_along_own_links: bool,
     heat_limits: 'HeatLimits',
     joint1_range: dict[str, tuple[float, float] | None],
@@ -352,6 +354,8 @@ def yam_bimanual(
     ``clip_self_collision``, the guard of an arm also keeps its links, gripper and attachments clear of each other. With
     ``slide_along_sides``, a side of the box takes only the part of a move toward it, so the arm goes on along the side,
     and a part nears a side at most at ``slide_approach_per_s`` times its distance to it; None is the driver rate.
+    With ``keep_arms_apart``, each arm stops before a part of it comes within 25 mm of a part of the other arm, but a
+    finger may touch a finger, and the right arm makes way where each arm holds the other (``SharedSpace``).
     With ``slide_along_own_links``, which needs ``slide_along_sides``, two parts of an arm at the limit of their
     clearance also take only the part of a move toward each other.
     ``heat_limits`` are the motor temperatures at which each arm stops, and opens again. ``joint1_range[side]`` is the
@@ -379,6 +383,7 @@ def yam_bimanual(
             clip_self_collision=clip_self_collision,
             slide_along_sides=slide_along_sides,
             slide_approach_per_s=slide_approach_per_s,
+            shared_space=SharedSpace(goes_back=side == keys.RIGHT_ARM) if keep_arms_apart else None,
             slide_along_own_links=slide_along_own_links,
             heat_limits=heat_limits,
             joint1_range=joint1_range[side],

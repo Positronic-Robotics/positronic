@@ -1752,8 +1752,8 @@ class Robot(ParkingArm):
             from it. False stops the whole move there. True needs ``slide_along_sides``. The arm meta carries it, False
             with no guard.
         :param shared_space: How the arm shares its work space with one other arm: each arm needs one, and its ``pose``
-            connects to the ``other_pose`` of the other arm. None runs no arm-to-arm guard. It needs
-            ``shared_kinematics``, as a box does.
+            connects to the ``other_pose`` of the other arm (``connect_shared_space``). None runs no arm-to-arm
+            guard. It needs ``shared_kinematics``, as a box does.
         :param heat_limits: The motor temperatures at which the driver parks the arm and powers it off, and opens it
             again. The state gives the temperatures of each motor. A chain that reads no temperatures, such as i2rt's
             sim chain, runs no heat guard and gives none.
