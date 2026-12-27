@@ -69,8 +69,7 @@
     "observations": [
      "image.wrist",
      "image.exterior"
-    ],
-    "pause_while_not_driving": false
+    ]
    },
    "action_horizon_sec": 0.25,
    "ee_frames": {
@@ -318,8 +317,7 @@
     "observations": [
      "image.wrist",
      "image.exterior"
-    ],
-    "pause_while_not_driving": false
+    ]
    },
    "action_horizon_sec": 0.25,
    "ee_frames": {
@@ -566,8 +564,7 @@
     "observations": [
      "image.wrist_left",
      "image.exterior_2"
-    ],
-    "pause_while_not_driving": false
+    ]
    },
    "action_horizon_sec": 0.25,
    "ee_frames": {

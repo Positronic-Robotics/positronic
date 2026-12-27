@@ -51,9 +51,10 @@ server license. Any additional license on that source must also be allowed.
 Use a single string for each license. The reader rejects structured terms.
 
 Each continuous run of `manager` steps with one instruction becomes one episode.
-A model step or a hold (`none`) ends the run. A step that the manager marks as a hold (`policy.manager.hold`) is no
-correction, and it also ends the run. Each correction keeps the original `record_uid`
-and uses the instruction for that run as its `task`.
+A model step, a hold (`none`) or a paused manager ends the run. The latest `policy.log.manager.hold`
+at or before the step tells whether the manager is paused, even when several steps reuse one teleop reply.
+In older recordings `policy.manager.hold` marks only the individual steps to exclude.
+Each correction keeps the original `record_uid` and uses the instruction for that run as its `task`.
 
 Each label needs exactly one sample per step. Each observation uses its last sample at or before the step.
 The reader raises an error for missing samples. It keeps the step number and aligns `harness.world`

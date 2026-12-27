@@ -43,10 +43,6 @@ class Source:
     policy: Policy
     shadow: bool = field(default=True, kw_only=True)
 
-    def check_shadowing(self, needs: Needs) -> None:
-        if self.shadow and needs.pause_while_not_driving:
-            raise ValueError(f'Source {self.name!r} must not pause when shadowed, but requires pause_while_not_driving')
-
 
 @dataclass(frozen=True)
 class Mix:
@@ -167,8 +163,6 @@ class Selector(Policy):
             raise ValueError(f'A source has the name {control.MIX!r}, which the record gives to a mixed step')
         if control.NO_SOURCE in self._sources:
             raise ValueError(f'A source has the name {control.NO_SOURCE!r}, which the record gives to a held step')
-        for source in sources:
-            source.check_shadowing(stated_needs(source.policy.meta()))
         self._pick = pick
 
     def meta(self) -> dict[str, Any]:
@@ -185,7 +179,6 @@ class Selector(Policy):
                     run = source.policy.run(child)
                     next(run)
                 runs.callback(telemetry.scope(name)(run.close))
-                source.check_shadowing(child.needs)
                 children[name] = (child, run)
                 frames = merge_compatible(frames, child.frames, EE_FRAMES)
             if frames:

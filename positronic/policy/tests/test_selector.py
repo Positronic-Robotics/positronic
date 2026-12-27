@@ -417,19 +417,6 @@ def test_a_source_is_checked_for_the_needs_of_its_meta_and_the_needs_its_run_wri
     assert f'model: observation {keys.TASK}' not in str(error.value)
 
 
-def test_a_remote_source_that_requires_a_pause_cannot_be_shadowed(runtime: Executor):
-    model = RecordingNeeds('model', [], needs=Needs(pause_while_not_driving=True))
-    with pytest.raises(ValueError, match='model.*pause_while_not_driving'):
-        start_policy(runtime, Selector(Source('model', Role.DRIVER, model), pick=min))
-
-
-def test_a_remote_source_that_requires_a_pause_can_run_without_shadowing(runtime: Executor):
-    model = RecordingNeeds('model', [], Step({'joint': 1}, 10), needs=Needs(pause_while_not_driving=True))
-    selector = Selector(Source('model', Role.DRIVER, model, shadow=False), pick=lambda steps: 'model')
-    with closing(start_policy(runtime, selector)) as run:
-        assert run.send({}) == Step({'joint': 1}, 10, {SOURCE: 'model'})
-
-
 def test_a_source_with_the_name_of_a_held_step_fails():
     with pytest.raises(ValueError, match='held step'):
         Selector(Source(control.NO_SOURCE, Role.DRIVER, Script('a', [])), pick=min)

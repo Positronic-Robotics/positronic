@@ -38,8 +38,7 @@
      "image.exterior",
      "image.wrist_left",
      "image.wrist_right"
-    ],
-    "pause_while_not_driving": false
+    ]
    }
   },
   "model_input": {
@@ -130,8 +129,7 @@
      "image.exterior",
      "image.wrist_left",
      "image.wrist_right"
-    ],
-    "pause_while_not_driving": false
+    ]
    }
   },
   "model_input": {
@@ -222,8 +220,7 @@
      "image.exterior",
      "image.wrist_left",
      "image.wrist_right"
-    ],
-    "pause_while_not_driving": false
+    ]
    }
   },
   "model_input": {
@@ -270,8 +267,7 @@
      "image.exterior",
      "image.wrist_left",
      "image.wrist_right"
-    ],
-    "pause_while_not_driving": false
+    ]
    }
   },
   "model_input": {
@@ -404,8 +400,7 @@
      "image.exterior",
      "image.wrist_left",
      "image.wrist_right"
-    ],
-    "pause_while_not_driving": false
+    ]
    }
   },
   "model_input": {
@@ -452,8 +447,7 @@
      "image.exterior",
      "image.wrist_left",
      "image.wrist_right"
-    ],
-    "pause_while_not_driving": false
+    ]
    }
   },
   "model_input": {

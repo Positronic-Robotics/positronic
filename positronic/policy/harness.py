@@ -52,7 +52,7 @@ from positronic.utils.opening import cancel_opening_if
 POLL_PERIOD_SEC = 0.1
 MIN_POLL_PERIOD_SEC = 0.005
 MAX_POLL_PERIOD_SEC = 1.0
-# The most time that one pass of the episode loop spends to move logged values into the recording.
+# Stop starting best-effort writes this long after the drain began.
 LOG_DRAIN_BUDGET_NS = 1_000_000
 
 
@@ -495,8 +495,8 @@ class Harness(pimm.ControlSystem):
     ``policy_keys.PRIVILEGED_FAULTS``, the time it held an error under ``policy_keys.PRIVILEGED_FAULT_NS`` and its
     recorded samples under ``policy_keys.PRIVILEGED_SAMPLES``. Harness appends commands after emission and waits for
     writer finalization before answering the rollout. Without a writer, profiling keeps static values but no series.
-    Each pass of the episode loop moves values reported with ``telemetry.append`` into the recording for at most
-    ``LOG_DRAIN_BUDGET_NS``, and the episode end moves the rest. A ``done`` payload that names an item outside
+    Each pass writes pending lossless series, then best-effort series until ``LOG_DRAIN_BUDGET_NS`` has elapsed
+    since the drain began. Episode end writes the rest. A ``done`` payload that names an item outside
     ``eval_keys.NAMESPACE`` fails the episode.
 
     Each ``perform_task`` call runs one ``Rollout`` until its deadline, a truthy ``done`` signal, an ending fault, or
@@ -1067,7 +1067,7 @@ class Harness(pimm.ControlSystem):
             self._record_wait = _RecordWait()
 
     def _drain_log(self, log: EpisodeLog | None, budget_ns: int | None) -> None:
-        """Move the values of ``log`` into the recording for ``budget_ns`` at most, or all of them for ``None``."""
+        """Drain the log, limiting best-effort writes only when a budget is given."""
         if log is None or self._writer is None or not log:
             return
         with self._record_io_span():

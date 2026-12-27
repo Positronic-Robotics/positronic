@@ -15,6 +15,8 @@ class Control(StrEnum):
     CONFIRM = 'confirm'
     # A press is Cancel or No, and a hold is Give up.
     CANCEL = 'cancel'
+    # A dedicated button releases control instead of a short tap on Confirm.
+    RELEASE = 'release'
 
 
 def hand_back_tap_sec(hold_sec: float) -> float:
@@ -26,6 +28,7 @@ def hand_back_tap_sec(hold_sec: float) -> float:
 class ControlSample:
     """One sample of the controls of a device: the controls that are down, and the press count of each control. With
     ``restarted``, the device counts from 0 again, so the counts of this sample are the counts to count from.
+    Include only the controls the device provides. A dedicated Release control replaces handback by Confirm.
     A handback tap needs a nonzero confirm count on both edges. A device that cancels a tap, for example on
     focus loss or stale input, sends zero. A scripted pulse keeps the Ready count to avoid answering Yes."""
 

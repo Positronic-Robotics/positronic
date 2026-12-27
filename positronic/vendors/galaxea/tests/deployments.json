@@ -47,8 +47,7 @@
     "observations": [
      "image.exterior",
      "image.wrist"
-    ],
-    "pause_while_not_driving": false
+    ]
    },
    "action_fps": 15.0,
    "action_horizon_sec": 1.0666666666666667
@@ -460,8 +459,7 @@
     "observations": [
      "image.exterior",
      "image.wrist"
-    ],
-    "pause_while_not_driving": false
+    ]
    },
    "action_fps": 15.0,
    "action_horizon_sec": 1.0666666666666667
@@ -873,8 +871,7 @@
     "observations": [
      "image.exterior",
      "image.wrist"
-    ],
-    "pause_while_not_driving": false
+    ]
    },
    "action_fps": 15.0,
    "action_horizon_sec": 1.0666666666666667
@@ -1286,8 +1283,7 @@
     "observations": [
      "image.exterior_2",
      "image.wrist_left"
-    ],
-    "pause_while_not_driving": false
+    ]
    },
    "action_fps": 10,
    "action_horizon_sec": 0.8
