@@ -56,6 +56,7 @@ from positronic.policy.compatibility import (
     pack_observation_fields_v1,
     restrict_image_size_v1,
     unpack_action_chunk_v1,
+    without_empty_helpers,
 )
 from positronic.policy.processors import EndOnField, HoldLatestCommands, InferenceSchedule, Periodic, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
@@ -79,7 +80,6 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         BinarizeGripTraining,
         BinarizeGripInference,
         FlipGrip,
-        Metadata,
         TransformImages,
         ChangeEEFrame,
         ConvertPose,
@@ -101,6 +101,7 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
 
 
 COMPONENTS.update({
+    Metadata.WIRE_NAME: {Metadata.WIRE_VERSION: Version(lambda values: Metadata(without_empty_helpers(values)))},
     BIMANUAL_CARTESIAN_ACTION: {1: Version(bimanual_cartesian_action_v1)},
     BIMANUAL_JOINTS_ACTION: {1: Version(bimanual_joints_action_v1)},
     PauseOnUnavailable.WIRE_NAME: {PauseOnUnavailable.WIRE_VERSION: Version(PauseOnUnavailable.from_spec_args)},

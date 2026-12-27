@@ -327,7 +327,8 @@ required episode records remain open.
    children need different inputs. What must be checked before either child runs? How should pose frames
    be checked without `meta()`? Does any policy need rig information before its first observation?
 7. **Who advances a child?** Compare a suspended program with a model producing shadow predictions during
-   takeover. Revisit helper dependencies, `pause_while_not_driving`, handback and commands withheld by a parent.
+   takeover. Revisit `pause_while_not_driving`, handback and commands withheld by a parent. The selector assigns
+   roles. A child does not require siblings by name.
 
 ## Migration plan
 

@@ -950,7 +950,7 @@ class Harness(pimm.ControlSystem):
                     return None
                 obs = OverlayMapping(obs, add=runtime.start_tick())
                 if due_ns is None:
-                    check(needs, obs.keys(), helpers=())
+                    check(needs, obs.keys())
                 started_at_ns = obs[OBS.TIME_NS]
                 if span.is_recording():
                     self._signal_ages(obs, step_ms)
