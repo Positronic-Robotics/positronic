@@ -92,6 +92,7 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked
 
+      # 4 workers, one per vCPU: `-n auto` counts physical cores, and the suite waits on processes and sockets.
       # A change to the roboarm drivers or guards runs every random seed of the Trossen follow tests;
       # any other pull request runs the tests' default few seeds.
       - name: Run tests (shard ${{ matrix.shard }}/2)
@@ -105,7 +106,7 @@ jobs:
           --ignore positronic/drivers/roboarm/tests/test_yam_guard.py
           --ignore positronic/drivers/roboarm/tests/test_yam_harness.py
           --ignore positronic/drivers/roboarm/tests/test_yam_clearance.py
-          -- --timeout=300 -o faulthandler_timeout=240 --durations=30 --durations-min=30
+          -- -n 4 --timeout=300 -o faulthandler_timeout=240 --durations=30 --durations-min=30
           --enforce-time-budget --time-budget-runner=github-ubuntu
           --time-budget-report=test-evidence/timings.json --junitxml=test-evidence/tests.xml
 
