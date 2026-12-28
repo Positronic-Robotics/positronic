@@ -30,13 +30,13 @@ if TYPE_CHECKING:
     import shared_kinematics as sk
 
     from positronic import geom
+    from positronic.drivers.gripper.grasp import GraspTuning
     from positronic.drivers.roboarm.guard import Attachment
     from positronic.drivers.roboarm.motion import Motion
     from positronic.drivers.roboarm.obstacles import Obstacles
     from positronic.drivers.roboarm.trossen import heat as trossen_heat
     from positronic.drivers.roboarm.trossen import pace as trossen_pace
     from positronic.drivers.roboarm.yam.compensation import Compensation
-    from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.heat import HeatLimits
     from positronic.drivers.roboarm.yam.settle import SettleTuning
     from positronic.drivers.roboarm.yam.stream import StreamTuning

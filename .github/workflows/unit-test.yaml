@@ -60,6 +60,7 @@ jobs:
               - utilities/check_model_server_package.py
             yam:
               - *dependencies
+              - positronic/drivers/gripper/grasp.py
               - positronic/drivers/roboarm/**
               - positronic/drivers/faults.py
               - positronic/drivers/utils.py

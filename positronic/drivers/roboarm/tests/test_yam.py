@@ -33,6 +33,7 @@ from positronic.cfg.eval.real import yam as yam_eval
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.faults import DeviceFault, FaultKind
+from positronic.drivers.gripper.grasp import Grasp, GraspTuning
 from positronic.drivers.roboarm import MotorTemperatures, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm import yam as yam_package
@@ -59,7 +60,7 @@ from positronic.drivers.roboarm.tests.yam_obstacle_reference import bounded_step
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import heat as yam_heat
 from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade, GravityModel
-from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
+from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, MAX_GRASP_STEP_S
 from positronic.drivers.roboarm.yam.kinematics import (
     CLEAR_BODIES,
     FINGER_JOINT_NAMES,
@@ -7257,7 +7258,7 @@ PEN_AT_RAD = 0.4  # where the fingers meet a pen
 @pytest.mark.parametrize('rate', [1.0, 2.0])
 def test_a_gripper_closes_on_nothing_in_about_a_stroke_over_its_close_rate(monkeypatch, rate, step_s):
     monkeypatch.setattr(GripperMotors, 'STEP_S', step_s)
-    tuning = GraspTuning(close_rate_per_s=rate)
+    tuning = dataclasses.replace(DEFAULT_GRASP, close_rate_per_s=rate)
     closed_s = _free_close_s(monkeypatch, SQUEEZE_CAP_N, tuning)
     assert (1 - FREE_CLOSE_REL_TOL) / rate <= closed_s <= (1 + FREE_CLOSE_REL_TOL) / rate + tuning.launch_s
 
@@ -7300,7 +7301,7 @@ def test_a_target_of_the_i2rt_limiter_behind_the_fingers_does_not_end_a_hold(mon
 @pytest.mark.extra('yam')
 @pytest.mark.parametrize('cap_n', [SQUEEZE_CAP_N, None])
 def test_a_closing_gripper_motor_runs_not_much_faster_than_the_close_rate(monkeypatch, cap_n):
-    tuning = GraspTuning(close_rate_per_s=2.0)
+    tuning = dataclasses.replace(DEFAULT_GRASP, close_rate_per_s=2.0)
     rate_rad_s = tuning.close_rate_per_s * GRIPPER_OPEN_RAD
     assert np.max(_free_close(monkeypatch, cap_n, tuning).closing_speeds()) <= 1.05 * rate_rad_s
     assert np.max(_i2rt_alone(monkeypatch, CHAIN_CLOSED, stop_at=0.0).closing_speeds()) > 1.3 * rate_rad_s
@@ -7351,12 +7352,16 @@ def test_under_a_hold_below_the_friction_a_close_that_pauses_reads_a_touch_and_s
 
 HOLD_NM = DEFAULT_GRASP.touch_effort_nm / 2
 # The torque that the longest step of the target ramp adds to the next reading
-LONGEST_STEP_NM = GRIPPER_KP * DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD * Grasp._MAX_STEP_S
+LONGEST_STEP_NM = GRIPPER_KP * DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD * MAX_GRASP_STEP_S
 # past the touch effort and the torque of a target step; a closing effort is negative
 TOUCHING_EFFORT_NM = -2 * DEFAULT_GRASP.touch_effort_nm - LONGEST_STEP_NM
 BELOW_TOUCH_EFFORT_NM = -0.9 * DEFAULT_GRASP.touch_effort_nm
 # a close at the close rate; a closing speed is negative
 CLOSING_DQ = -DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD
+
+
+def _grasp(tuning: GraspTuning = DEFAULT_GRASP) -> Grasp:
+    return Grasp(tuning, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD, max_step_s=MAX_GRASP_STEP_S)
 
 
 def _target(
@@ -7382,7 +7387,7 @@ def _touch(grasp: Grasp, now: float, request: float = 0.0) -> float:
 
 def _held_grasp() -> tuple[Grasp, float]:
     """A grasp that holds the object after a touch, and the time of the touch."""
-    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp()
     _asked_nm(grasp, 0.0)
     touched = (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
     assert _touch(grasp, touched) == pytest.approx(HOLD_NM)
@@ -7410,7 +7415,7 @@ def test_a_request_well_behind_the_motor_ends_the_hold():
 
 
 def test_a_closing_effort_in_the_launch_does_not_read_as_a_touch():
-    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp()
     _asked_nm(grasp, 0.0)
     _asked_nm(grasp, DEFAULT_GRASP.launch_s / 2, TOUCHING_EFFORT_NM)
     after_launch = (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
@@ -7433,7 +7438,7 @@ def test_a_hold_lets_a_motor_close_on_at_speed_and_caps_it_at_the_reading_that_s
 def _after_a_launch() -> tuple[Grasp, float]:
     """A grasp that closed for one launch with the motor at rest at the object, and the time of its first update after
     the launch."""
-    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp()
     for i in range(LAUNCH_STEPS + 1):
         _asked_nm(grasp, i * GripperMotors.STEP_S)
     return grasp, (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
@@ -7469,7 +7474,7 @@ def test_a_reading_that_repeats_for_more_updates_than_a_reread_reads_a_touch():
 def test_the_effort_that_a_step_of_the_target_adds_reads_no_touch(step_s):
     """A free motor reports its friction and the torque of the last target step, which passes the touch effort at the
     update period of a rig."""
-    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp()
     asked, efforts = 0.0, [0.0]
     # The target stays short of the request, so it does not rest
     for i in range(round((DEFAULT_GRASP.launch_s + 0.1) / step_s)):
@@ -7480,7 +7485,7 @@ def test_the_effort_that_a_step_of_the_target_adds_reads_no_touch(step_s):
 
 
 def test_a_close_that_pauses_and_goes_on_reads_its_new_launch_as_no_touch():
-    grasp, step = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), GripperMotors.STEP_S
+    grasp, step = _grasp(), GripperMotors.STEP_S
     q, now, paused_at = GRIPPER_OPEN_RAD, 0.0, GRIPPER_OPEN_RAD - 1.0
     while q > paused_at:
         q = _target(grasp, now, q, CLOSING_DQ, paused_at, 0.0)  # the fingers follow the target
@@ -7501,7 +7506,7 @@ def test_a_close_that_pauses_and_goes_on_reads_its_new_launch_as_no_touch():
 def test_the_grasp_reads_a_touch_while_the_target_rests():
     """The target can reach a request a little past the object before the fingers meet the object. The request can
     then fall a little behind the fingers."""
-    grasp, step = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), GripperMotors.STEP_S
+    grasp, step = _grasp(), GripperMotors.STEP_S
     past_object = OBJECT_AT_RAD - 0.01
     for i in range(LAUNCH_STEPS + 5):
         _asked_nm(grasp, i * step, request=past_object)
@@ -7513,7 +7518,7 @@ def test_the_grasp_reads_a_touch_while_the_target_rests():
 
 def test_a_target_that_rests_before_a_touch_asks_for_the_hold_or_less_at_any_motor_speed():
     """The speed in a reply can show the motor still moving after it stopped."""
-    grasp, now = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), 0.0
+    grasp, now = _grasp(), 0.0
     past_object = OBJECT_AT_RAD - 2 * HOLD_NM / GRIPPER_KP  # the P-D loop asks for twice the hold at this target
     while grasp.target(now, OBJECT_AT_RAD, CLOSING_DQ, past_object, 0.0, GRIPPER_KP, 0.0, HOLD_NM) != past_object:
         now += GripperMotors.STEP_S
@@ -7530,7 +7535,7 @@ REQUEST_STEP_S = 0.066  # a policy gives a new request about 15 times per second
 def test_a_request_that_closes_in_steps_passes_the_hold_no_more_after_a_launch_that_pressed_the_object(step_s: float):
     """The target reaches each request before the grasp reads a touch, so the next request starts a launch. The fingers
     swing on the object: no reading shows a motor that stands, and no two readings in a row pass the touch effort."""
-    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp()
     q, now, request = OBJECT_AT_RAD + 0.5, 0.0, OBJECT_AT_RAD - 0.1
     while q > OBJECT_AT_RAD:
         q = max(OBJECT_AT_RAD, _target(grasp, now, q, CLOSING_DQ, request, 0.0))  # the fingers follow the target
@@ -7553,7 +7558,7 @@ def _grip_of_a_late_motor(requests: list[float], step_s: float) -> np.ndarray:
     # command uses the reply before the last one. The object gives way by 0.1 rad per Nm.
     torque_lag_s, speed_lag_s, inertia, friction_nm, object_nm_per_rad = 0.008, 0.004, 1.7e-3, 0.07, 10.0
     loop_s, cap_nm = GripperMotors.LOOP_S, _gripper_torque_nm(SQUEEZE_CAP_N)
-    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp()
     q, dq, reported_dq, torque = OBJECT_AT_RAD + 0.3, 0.0, 0.0, 0.0
     replies, closing = [(q, dq, torque)] * 2, []
     for i, request in enumerate(requests):
@@ -7594,7 +7599,7 @@ def test_a_request_that_closes_further_in_a_hold_brings_the_hold_force_back_in_a
 def test_a_launch_against_the_friction_of_a_motor_that_never_moved_reads_no_touch(stand_speed_rad_s: float):
     """A first request too small to move the motor gives a rest, so the full close after it starts a new launch."""
     tuning = dataclasses.replace(DEFAULT_GRASP, stand_speed_rad_s=stand_speed_rad_s)
-    grasp = Grasp(tuning, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp(tuning)
     closing = [0.0]
     for i in range(3 * LAUNCH_STEPS):
         request = GRIPPER_OPEN_RAD - 0.01 if i < LAUNCH_STEPS else 0.0
@@ -7606,7 +7611,7 @@ def test_a_launch_against_the_friction_of_a_motor_that_never_moved_reads_no_touc
 def _closing_after_a_stop(launch_dq: float, tuning: GraspTuning = DEFAULT_GRASP) -> list[float]:
     """The closing torques of a close to closed that runs three launches long, with the motor at the object and an
     effort below the touch effort. The motor speed is ``launch_dq`` in the launch, and 0 after it."""
-    grasp = Grasp(tuning, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp(tuning)
     speeds = [launch_dq if i <= LAUNCH_STEPS else 0.0 for i in range(3 * LAUNCH_STEPS)]
     return [_asked_nm(grasp, i * GripperMotors.STEP_S, BELOW_TOUCH_EFFORT_NM, dq=dq) for i, dq in enumerate(speeds)]
 
@@ -7651,13 +7656,13 @@ def test_an_opened_gripper_closes_again_on_nothing_near_the_default_close_rate(m
 @pytest.mark.parametrize('value', [-1.0, math.nan, math.inf])
 def test_a_grasp_tuning_value_that_is_negative_or_not_finite_is_refused(field, value):
     with pytest.raises(ValueError, match=field):
-        GraspTuning(**{field: value})
+        dataclasses.replace(DEFAULT_GRASP, **{field: value})
 
 
 @pytest.mark.parametrize('field', ['close_rate_per_s', 'touch_effort_nm', 'pressing_share', 'damping_lag_s'])
 def test_a_grasp_tuning_value_that_must_be_positive_is_refused_at_zero(field: str):
     with pytest.raises(ValueError, match=field):
-        GraspTuning(**{field: 0.0})
+        dataclasses.replace(DEFAULT_GRASP, **{field: 0.0})
 
 
 @pytest.mark.extra('yam')
