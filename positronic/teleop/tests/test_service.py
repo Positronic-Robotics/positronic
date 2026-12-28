@@ -645,10 +645,6 @@ def _drive(
     return steps, None
 
 
-def _moves(steps: list[Step]) -> list[Step]:
-    return [step for step in steps if keys.ROBOT_COMMAND in step.commands]
-
-
 def _is_move(step: Step) -> bool:
     return keys.ROBOT_COMMAND in step.commands
 

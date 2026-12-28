@@ -63,7 +63,6 @@ from positronic.teleop.tests.test_service import (
     _is_move,
     _joints,
     _map,
-    _moves,
     _policy,
     _press_a,
     _readied_connection,
@@ -417,7 +416,7 @@ def test_the_scripted_headset_takes_over_from_the_model_and_hands_back_in_each_h
     assert [source for source, _ in intervals] == [BASE, MANAGER, BASE, MANAGER, BASE]
     for source, interval in intervals:
         if source == MANAGER:
-            moves = [_target(step).translation for step in _moves(interval)]
+            moves = [_target(step).translation for step in interval if _is_move(step)]
             assert moves and np.ptp(moves, axis=0).max() > 0.01
 
 
