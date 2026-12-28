@@ -45,6 +45,12 @@ For example, `Async(Remote(model))` and `Async(model)` should look alike to a sc
 loaded weights across runs. Opening a session starts a run; sending another request advances that same run.
 Discarding an answer does not roll back a resumption. Drain work before closing resources it uses.
 
+### The parent decides when to advance a child
+
+The same child can run in the background in one composition and stay suspended in another. To suspend a child,
+the parent simply does not advance its generator. This neither stops the decision clock nor cancels submitted work.
+The selector assigns roles; a child does not require siblings by name.
+
 ### One observation, one view of the world
 
 > A worker finishing between two lines of policy code must not change the decision halfway through it.
@@ -296,9 +302,9 @@ Separate startup requirements, episode facts and telemetry:
 > changing its computation.
 
 Separate the responsibilities of `meta()` before replacing it. A remote run can learn its inputs only when
-its session opens. Whether that calls for a startup handshake is open. [Episode series](../DESIGN.md#recording-and-logging)
-can drop samples, so they cannot carry facts that determine whether data qualifies for training. Static values
-bypass that queue. Neither channel supplies control inputs.
+its session opens. Whether that calls for a startup handshake is open. Use a [lossless series](../DESIGN.md#recording-and-logging)
+for per-step facts that determine whether data qualifies for training, and static values for episode-wide facts.
+Neither channel supplies control inputs.
 
 For server reporting, distinguish what belongs in a reply from what belongs in a diagnostic stream. The
 [LLM server](../../vendors/llm/server.py) returns cumulative usage with each reply and writes a separate session
@@ -326,9 +332,7 @@ required episode records remain open.
 6. **Which inputs need declarations?** Test a field renamed before a remote call and a selector whose
    children need different inputs. What must be checked before either child runs? How should pose frames
    be checked without `meta()`? Does any policy need rig information before its first observation?
-7. **Who advances a child?** Compare a suspended program with a model producing shadow predictions during
-   takeover. Revisit `pause_while_not_driving`, handback and commands withheld by a parent. The selector assigns
-   roles. A child does not require siblings by name.
+7. **What does a child observe on handback?** Test an interrupted trajectory and commands withheld by a parent.
 
 ## Migration plan
 
@@ -374,5 +378,8 @@ removing the `Runtime` argument. Keep the public signature change separate from 
     Replace `Model.usage()` with generic telemetry propagation across the remote boundary. Start with
     cumulative usage; keep transcripts on the server. Decide which fields cross, how scopes compose and
     how to represent timestamps from different clocks.
+11. **Optional: splitting episodes for training.** Explore a dataset transform that maps one recording to zero
+    or more episodes. Use [DAgger corrections](../../dagger/README.md) to test whether generic filtering,
+    splitting and sample alignment can leave only the correction rules in `DaggerDataset`.
 
 Revisit buffer optimizations, `SERVER` charging and cross-machine notifications separately.

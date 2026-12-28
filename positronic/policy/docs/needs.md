@@ -12,64 +12,34 @@ def meta(self):
     return needs_entry(Needs(observations=(keys.WRIST_IMAGE, keys.TASK)))
 ```
 
-- `observations`: the keys that each observation must hold.
-- `pause_while_not_driving`: do not call the policy on a step that it does not drive. [The pause](#the-pause) tells
-  which policy sets it.
-
-A policy with no `needs` entry needs nothing, and the default `Needs()` states the same. A policy states only its
-own needs. A policy that combines other policies reads their needs, and does not set them.
+`observations` names the keys that each observation must hold.
+A policy with no `needs` entry needs nothing, and the default `Needs()` states the same.
 
 ## The pause
 
-A selector runs a base and a manager, and on each step one of them drives. By default, the selector calls each
-policy on each step. The record then keeps the commands of the policy that does not drive, as its shadow.
+The parent decides when to advance a child. `Dagger(base, manager)` advances both policies and records the
+commands of the one that does not drive as its shadow. `Dagger(base, manager, shadow_base=False)` leaves the
+base suspended during intervention. It resumes the same generator with a fresh observation on handback.
 
-An open-loop program, such as the ASPIRE bridge, sets `pause_while_not_driving=True`. Each call moves the clock of
-the program and judges its open move. If the selector calls the program while a person moves the arm, a move of the
-program can end as stopped or timed out. With the pause, the selector does not call the program while it does not
-drive, and the record has no shadow of the program on those steps. "No shadow" does not mean that the program agreed.
-
-A model states nothing and keeps the default. The loop calls it on each step and records its shadow.
-
-### The loop
-
-On each step the loop does these operations in this sequence:
-
-1. It calls each helper, then each driver that does not pause.
-2. It gives the steps of those sources to the pick rule.
-3. If the rule picks a source that pauses, or a `Mix` that gives such a source a share, the loop calls that source
-   with the observation of this step.
-
-So a source that pauses gets a fresh observation when it drives, and it gets no call on a step that it does not
-drive. A source drives a mixed step when it has a share of the commands. At a hand back it continues from the call
-where it stopped.
-
-While a help request holds the rig, the loop does not do operation 3 on a step that only drivers drive (see
-[`help.md`](help.md)). The rig gets no commands on that step, so a call would use up a move of the program.
-
-A pick rule does not get a step for a source that pauses. It can return the name of that source, or a `Mix` that
-gives it a share. The rule of `Dagger` reads the commands of the manager on each step, so `Dagger` refuses a manager
-that pauses. The rule of `Blend` reads the steps of the base and the manager, so `Blend` refuses a base or a manager
-that pauses.
-
-[`examples/pause.py`](../examples/pause.py) runs a program in `Dagger`, with a person who drives the second and the
-third step. With the pause, the program drives its second waypoint at the hand back. Without the pause, it drives its
-fourth waypoint, and the record has its shadow on the steps of the person:
+[`examples/pause.py`](../examples/pause.py) runs the same waypoint program twice. A person drives steps two and
+three. With `shadow_base=False`, the program gives its second waypoint on handback. With the default, it gives
+its fourth, and the recording has the second and third as shadow commands.
 
 ```bash
 uv run --locked python positronic/policy/examples/pause.py
 uv run --locked pytest positronic/policy/examples/tests/test_pause_example.py
 ```
 
-### Limits
+A custom selector chooses per source with `Source(name, role, policy, shadow=False)`. The pick rule sees the
+steps of the shadowed sources only. It can still select any source by name or give it a share of a `Mix`.
+The selector advances an unshadowed source only if selected. While a [help request](help.md) holds the rig,
+it skips unshadowed drivers until handback or the step after an answer.
 
-The pause stops the calls. It does not change what the program has in progress. A program that plays a chunk must
-plan its open move again from the measured state at the hand back, so that no part of an old chunk goes to the arm.
+`Dagger` always needs the manager's commands to choose who drives. `Blend` needs both steps.
 
-A selector reads the pause only from `meta()` ([The check in a run](#the-check-in-a-run)). It
-raises `ValueError` as it starts when the run of a source writes the pause and the `meta()` of the source does not
-state it. A local wrapper around a remote source, such as `Metadata(needs_entry(Needs(pause_while_not_driving=True)))`
-in a `Sequential`, states the pause.
+Suspension stops calls, not elapsed time or outstanding work. A trajectory player may need to replan from the
+measured state on handback. In either shadowing mode, `SwitchHold` checks commands after selection. Withholding
+a command does not suspend the selected source.
 
 ## The check
 
@@ -87,8 +57,8 @@ A policy that learns its needs only as it starts writes its `needs` entry with `
 before its first yield. Only one run on a runtime may write `needs`: a second write replaces the first.
 `RemotePolicy` writes the needs that its server and the declared client stack state, as one entry, when its session
 opens. A client fails with `PolicyCommandError` on a server `needs` entry that it cannot read.
-The client accepts `"helpers": []` in published server and stack metadata, but rejects a nonempty list rather than
-ignore a requirement. Every other join raises pydantic's `ValidationError` on a `needs` value that `Needs` does not accept.
+A client accepts `"helpers": []` and `"pause_while_not_driving": false` in legacy server and stack metadata,
+but rejects active requirements it cannot enforce. Other joins raise Pydantic's `ValidationError` on invalid entries.
 
 Each output of a camera travels on ask (`keys.travels_on_ask`), for example a depth image or a right stereo view. So
 does the meta of a camera, `camera_meta.<camera>`. The declared stack, and so the server, gets an output or a meta only
@@ -119,9 +89,8 @@ This run does not give what the policy needs.
 The run gives the observations: descriptor, robot_state.dq, robot_state.q, robot_state.status
 ```
 
-A `Sequential` joins the needs of its components: each observation once, and the pause when any
-component states it. The harness, a selector, a server and codecs composed with `|` or `&` join two statements in the
-same way.
+A `Sequential` joins the observations its components require, keeping each key once in the order first stated.
+The harness, selector, server and codecs composed with `|` or `&` join requirements in the same way.
 
 The harness leaves out each pose whose frame the policy does not state, so a policy that needs `robot_state.ee_pose`
 must also state its frame.

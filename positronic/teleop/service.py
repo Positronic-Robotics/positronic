@@ -60,10 +60,9 @@ from positronic.policy.codecs import (
 from positronic.policy.codecs.image import image_observation
 from positronic.policy.codecs.metadata import ACTION
 from positronic.policy.control import CONTROL_GRIP, CONTROL_WAITING_HELP
-from positronic.policy.dagger import HOLD
 from positronic.policy.help import AnswerPress, HelpAnswer, HelpKind, WaitingHelp
 from positronic.policy.keys import END
-from positronic.policy.needs import Needs, needs_entry
+from positronic.policy.needs import observations_entry
 from positronic.policy.processors import EndOnField, HoldLatestCommands
 from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_nonnegative, check_finite_positive
@@ -76,6 +75,7 @@ from .protocol import (
     EE_POSE,
     EE_WRENCH,
     GRIP,
+    HOLD,
     JOINTS,
     STATUS,
     TASK,
@@ -97,6 +97,8 @@ class Button(IntEnum):
     gamepad layout."""
 
     TRIGGER = 0
+    # The phone pad uses the otherwise unused squeeze slot.
+    RELEASE = 1
     STICK = 3
     A = 4
     B = 5
@@ -116,7 +118,7 @@ class Event(StrEnum):
     # Answer the approve request that waits.
     YES = 'yes'
     NO = 'no'
-    # Give the arms back to the model on release of a short tap.
+    # Release the arms on an explicit press or a short confirm tap.
     HAND_BACK = 'hand_back'
 
 
@@ -153,18 +155,17 @@ class HeadsetControls:
             or len(previous) != len(buttons.presses)
             or any(now < before for now, before in zip(buttons.presses, previous, strict=True))
         )
+        layout = self._layout if buttons.touch is None else {**self._layout, Control.RELEASE: Button.RELEASE}
         return ControlSample(
-            frozenset(
-                control for control, button in self._layout.items() if buttons.values[button] >= self._hold_threshold
-            ),
-            {control: buttons.presses[button] for control, button in self._layout.items()},
+            frozenset(control for control, button in layout.items() if buttons.values[button] >= self._hold_threshold),
+            {control: buttons.presses[button] for control, button in layout.items()},
             restarted,
             {}
             if buttons.press_views is None
-            else {control: buttons.press_views[button] for control, button in self._layout.items()},
+            else {control: buttons.press_views[button] for control, button in layout.items()},
             held_ms={}
             if buttons.held_ms is None
-            else {control: buttons.held_ms[button] for control, button in self._layout.items()},
+            else {control: buttons.held_ms[button] for control, button in layout.items()},
         )
 
 
@@ -215,7 +216,7 @@ class ControlMap:
 
     - The clutch: control on or off.
     - Confirm: Ready while the service waits for it, and Yes while an approve request waits. A hold in the trial is
-      Complete. A short tap in a takeover hands back on release.
+      Complete. A short tap in a takeover hands back unless the device provides a dedicated Release button.
     - Cancel: Cancel while the service waits for Ready, and No while an approve request waits. A hold is Give up.
 
     A press is a step of the press count of the control, and a hold is a control that is down for ``hold_sec``.
@@ -318,7 +319,10 @@ class ControlMap:
         # A pause can replace the prompt between the two edges of a valid tap.
         count = sample.presses.get(Control.CONFIRM)
         accepted = press is not None and count == press
-        if hand_back and not answers and not sample.restarted and (accepted or Control.CONFIRM not in unseen):
+        if Control.RELEASE in sample.presses:
+            if hand_back and not answers and Control.RELEASE in new_presses and Control.RELEASE not in unseen:
+                events.append(Event.HAND_BACK)
+        elif hand_back and not answers and not sample.restarted and (accepted or Control.CONFIRM not in unseen):
             if Control.CONFIRM in sample.down:
                 # WebXR resets the count to zero for stale input. A script retains its Ready count
                 # without adding a new press that could approve a request.
@@ -388,7 +392,7 @@ class TrialState:
     valid_until: float | None = None
     # The time until the key clutch holds, 0 while it holds, or None while it is off (`KeyClutch`)
     key_clutch_in: float | None = None
-    # Only an ordinary trial with one relative controller accepts touch samples with this identifier.
+    # Only a trial with one relative controller accepts touch samples with this identifier.
     touch_trial: str | None = None
     touch_grip: float | None = None
     # A headset takeover can hold the arms while the wearer moves their hands. None outside this mode.
@@ -1012,7 +1016,7 @@ class TeleopService:
                     or now_ns / 1e9 >= self._mono_until(shown)
                 )
             if lost_touch or stop_only:
-                self._release_touch()
+                self._pause_touch()
             leaders = self._trial_input.uses_leaders
             pedal_lost = leaders and (pedal is None or RIGHT in lost or silent)
             if leaders:
@@ -1114,10 +1118,8 @@ class TeleopService:
             unseen = self._pedal_unseen.copy()
             self._pedal_unseen.intersection_update(state.down)
             return unseen
-        if touch is None:
-            return {control for control in state.presses if state.press_views.get(control) != self._button_view}
-        unseen: set[Control] = set()
-        if self._confirm_tap() is Event.YES:
+        unseen = {control for control in state.presses if state.press_views.get(control) != self._button_view}
+        if touch is not None and self._confirm_tap() is Event.YES:
             after = max(self._touch_after, self._help_after)
             for control, image in ((Control.CONFIRM, touch.confirm_image), (Control.CANCEL, touch.cancel_image)):
                 if stop_only or image is None or touch.image is None or not after < image <= touch.image:
@@ -1163,6 +1165,8 @@ class TeleopService:
                 if touch is None:
                     self._touch_trial = None
                 else:
+                    # Touch always keeps control on pause, even without a selector.
+                    self._takeover = {RIGHT: None}
                     # Only the mono feed carries delivery numbers. Buffered stereo pairs can outlive a stopped camera.
                     self._stereo_camera = None
             self._ready = answer
@@ -1210,13 +1214,19 @@ class TeleopService:
         else:
             control_map.observe(state, now_ns)
 
-    def _release_touch(self) -> None:
+    def _pause_touch(self) -> None:
         """Discard pending clutch presses even when control has yet to turn on. Hold the lock."""
-        self._events = [(source, event) for source, event in self._events if event is not Event.CLUTCH]
+        self._events = [
+            (source, event) for source, event in self._events if event not in (Event.CLUTCH, Event.HAND_BACK)
+        ]
+        self._control_maps[RIGHT].cancel_confirm()
         self._clutched.discard(RIGHT)
-        if self._touch_trial is not None and (tracker := self._trackers.get(None)) is not None and tracker.on:
-            tracker.turn_off()
-            self._log('arm off (phone released)')
+        tracker = self._trackers.get(None)
+        if self._touch_trial is None or tracker is None or not tracker.on:
+            return
+        # Only the next robot frame has the measured pose to freeze at.
+        self._clutched.add(RIGHT)
+        self._events.append((RIGHT, Event.CLUTCH))
 
     def _check_takeover_controllers(
         self, poses: Mapping[str, geom.Transform3D | None], tracked: dict[str, ControllerButtons], lost: Collection[str]
@@ -1232,6 +1242,12 @@ class TeleopService:
                 pose is None
                 or not np.isfinite(pose.as_vector(QUAT)).all()
                 or (state is not None and not np.isfinite(state.values).all())
+                or (
+                    self._ready is ReadyAnswer.READY
+                    and self._touch_trial is not None
+                    and state is not None
+                    and state.touch is None
+                )
             ):
                 tracked.pop(controller, None)
             if self._ready is ReadyAnswer.READY and (controller not in tracked or stale or controller in lost):
@@ -1463,7 +1479,8 @@ class TeleopService:
                 self._touch_after = self._shown_image_count
                 right = self._sample.buttons.get(RIGHT)
                 if right is not None and right.touch is not None:
-                    self._release_touch()
+                    self._button_view += 1
+                    self._pause_touch()
 
     def camera_image(self, name: str) -> np.ndarray:
         """The last image of camera ``name``. Raise ``KeyError`` for a camera that the run does not send."""
@@ -1814,7 +1831,7 @@ class TeleopService:
         lines: list[str | Badge] = [] if snapshot.state.waiting_for_robot else [snapshot.state.task]
         if snapshot.help is not None:
             lines.extend((self._help_badge(snapshot.help), snapshot.help.request.reason))
-            if snapshot.state.confirm_tap is Event.YES and not snapshot.takeover:
+            if snapshot.state.confirm_tap is Event.YES:
                 lines.append('Tap Complete for Yes or Give up for No')
         image = snapshot.images.get(shown)
         rendered, fits = self._view(image, lines)
@@ -1926,6 +1943,8 @@ class TeleopService:
         names = snapshot.trial_input.names
         cancel_name = names.get(Control.CANCEL)
         confirm = names[Control.CONFIRM]
+        if snapshot.state.touch_trial:
+            return f'Hold {self.hold_sec:g} s: Complete or Give up'
         if snapshot.takeover:
             give_up = '' if cancel_name is None else f', {cancel_name} to give up'
             return f'Press {self.hold_sec:g} s: {confirm} to complete{give_up}'
@@ -1943,6 +1962,14 @@ class TeleopService:
     def _driving_lines(self, snapshot: _ViewSnapshot) -> list[str | Badge]:
         """Show a handback hint only when a tap is free to hand back."""
         trial_input = snapshot.trial_input
+        if snapshot.state.touch_trial:
+            if snapshot.state.handing_back:
+                return [Badge('Releasing control.', self.WAIT_COLOUR)]
+            if snapshot.state.paused:
+                return [Badge('Paused. Tap Resume.', self.WAIT_COLOUR)]
+            if snapshot.state.control:
+                return [Badge('You have control. Tap Pause.', self.CONTROL_ON_COLOUR)]
+            return [Badge('Not controlling. Tap Take control.', self.CONTROL_OFF_COLOUR)]
         if snapshot.state.handing_back:
             return [Badge('Returning control to the model.', self.WAIT_COLOUR)]
         remaining = snapshot.state.key_clutch_in
@@ -2098,12 +2125,7 @@ class TeleopService:
             if self._takeover == {RIGHT: None}:
                 self._takeover_start = time.monotonic_ns()
             self._ready = None
-            if (
-                not leaders
-                and not settings.takeover
-                and settings.arms is Arms.ONE
-                and settings.operator_position is not None
-            ):
+            if not leaders and settings.arms is Arms.ONE and settings.operator_position is not None:
                 self._touch_trial = str(time.monotonic_ns())
             self._trial_cameras, self._headset_camera = settings.cameras, settings.headset_camera
             self._stereo_camera = settings.stereo_camera
@@ -2383,7 +2405,7 @@ class TeleopService:
                 self._button_view += 1
             if self._touch_trial is not None:
                 grip = self._grips.get(None)
-                self._touch_grip = robot[None].grip if grip is None else grip.command
+                self._touch_grip = robot[None].grip if grip is None or not self._taken else grip.command
             if self._new_contact_sense is not None:
                 self._sense_contacts(request, self._new_contact_sense, robot, targets)
             self._frames += 1
@@ -2483,11 +2505,12 @@ class TeleopService:
             tracker.change_turn_mapping(target, pose, tool)
             self._log(f'{name} turn: {self._turn_name(tool)} (the shown camera changed)')
         engaged = False
+        held = None
         for source, event in events:
             if event is Event.HAND_BACK:
                 self._holds.pop(arm, None)
                 tracker.turn_off()
-                self._log(f'{name} handed back to the model')
+                self._log(f'{name} control released')
                 continue
             if umi or source != controller or event is not Event.CLUTCH:
                 continue
@@ -2495,10 +2518,11 @@ class TeleopService:
                 tracker.turn_off()
                 if self._takeover:
                     # Freeze once at the measured pose. The last requested pose can lie beyond a contact.
-                    self._holds[arm] = np.append(robot.pose.as_vector(QUAT), robot.grip)
+                    grip = self._grips[arm].command if self._touch_trial and arm in self._grips else robot.grip
+                    self._holds[arm] = np.append(robot.pose.as_vector(QUAT), grip)
                 change = 'off'
             elif pose is not None:
-                self._holds.pop(arm, None)
+                held = self._holds.pop(arm, None)
                 tracker.turn_on(robot.pose, pose, tool)
                 engaged = True
                 target = tracker.update(pose)
@@ -2523,6 +2547,8 @@ class TeleopService:
             # Each change of control starts the grip again.
             if engaged or arm not in self._grips:
                 start = robot.grip if self._takeover or arm not in self._grips else self._grips[arm].command
+                if engaged and self._touch_trial and held is not None:
+                    start = float(held[-1])
                 self._grips[arm] = self._Grip(start, trigger, self._grip_catch)
             return target, self._grips[arm].update(trigger)
         return None
@@ -2722,9 +2748,7 @@ class TeleopModel(Model):
         if touch:
             deliveries = tuple(keys.camera_delivery(name) for name in settings.cameras)
             fields = SelectObservationFields({name: name for name in deliveries})
-            # The phone integrates motion while its clutch is down. It cannot run in the background as a manager.
-            needs = Needs(observations=deliveries, pause_while_not_driving=True)
-            observation &= Metadata(needs_entry(needs)) | fields
+            observation &= Metadata(observations_entry(deliveries)) | fields
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
         codec = frame | (observation & action & EndCommand() & HelpFields()) | images

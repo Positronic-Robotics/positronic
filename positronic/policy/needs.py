@@ -13,17 +13,11 @@ from positronic.policy import keys as policy_keys
 
 
 class Needs(BaseModel):
-    """What a policy needs from a run. A policy states its own needs in its ``meta()``.
-
-    ``observations`` are the keys that each observation must hold. ``pause_while_not_driving`` is for a policy
-    with its own clock, such as an open-loop program: each call moves that clock, so a selector must not call it
-    on a step that another policy drives.
-    """
+    """The observation keys that a policy requires from a run."""
 
     model_config = ConfigDict(frozen=True, extra='forbid')
 
     observations: tuple[str, ...] = ()
-    pause_while_not_driving: bool = False
 
 
 class UnmetNeeds(RuntimeError):
@@ -46,12 +40,8 @@ def stated_needs(meta: Mapping[str, Any]) -> Needs:
 
 
 def joined_needs(*statements: Needs) -> Needs:
-    """The needs of all ``statements``: each observation once, in the order first stated, and the pause
-    when any statement states it."""
-    return Needs(
-        observations=tuple(dict.fromkeys(key for needs in statements for key in needs.observations)),
-        pause_while_not_driving=any(needs.pause_while_not_driving for needs in statements),
-    )
+    """Each required observation once, in the order first stated."""
+    return Needs(observations=tuple(dict.fromkeys(key for needs in statements for key in needs.observations)))
 
 
 def joined_needs_entry(*metas: Mapping[str, Any]) -> dict[str, Any]:

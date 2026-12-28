@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import partial
 from typing import Any
@@ -36,9 +36,12 @@ class Role(StrEnum):
 
 @dataclass(frozen=True)
 class Source:
+    """A selector input. With ``shadow=False``, only advance it when the pick gives it a share."""
+
     name: str
     role: Role
     policy: Policy
+    shadow: bool = field(default=True, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -136,8 +139,8 @@ class Selector(Policy):
     """Run each source on each observation and give the rig the commands that ``pick`` names.
 
     Each step records the source that drives, or ``MIX`` with the mix, the outputs of each source under its name, and
-    the commands of each other source as its shadow (see ``control``). The loop calls a source that states
-    ``pause_while_not_driving`` only when it has a share of the rig's commands (see ``docs/needs.md``).
+    the commands of each other source as its shadow (see ``control``). The pick rule sees only the steps of sources
+    with ``shadow=True``. The selector calls the others only when the rule gives them a share (see ``docs/needs.md``).
     A driver asks a helper for help with a ``Help`` in its commands. While the request waits and only drivers drive,
     the rig gets no commands, and the loop does not call a driver that pauses.
     """
@@ -275,7 +278,6 @@ class Selector(Policy):
         self,
         runs: Mapping[str, Callable[[Obs], Step | PolicyEnd]],
         order: Sequence[str],
-        paused: set[str],
         ended: dict[str, PolicyEnd],
         obs: Obs,
         holding: bool,
@@ -286,7 +288,7 @@ class Selector(Policy):
         steps: dict[str, Step] = {}
         asked: dict[str, Help | None] = {}
         pressed: dict[str, AnswerPress | None] = {}
-        calls = [name for name in order if name not in ended and name not in paused]
+        calls = [name for name in order if name not in ended and self._sources[name].shadow]
         if helper_end := self._call(runs, calls, obs, steps, ended):
             return helper_end
         self._take_help_fields(steps, asked, pressed)
@@ -294,7 +296,7 @@ class Selector(Policy):
         choice, uses = self._after_ends(picked, ended)
         if holding and all(self._sources[name].role is Role.DRIVER for name in uses):
             return _Turn(steps, asked, pressed, choice, uses)
-        if waking := [name for name in order if name in uses and name in paused and name not in ended]:
+        if waking := [name for name in order if name in uses and not self._sources[name].shadow and name not in ended]:
             if helper_end := self._call(runs, waking, obs, steps, ended):
                 return helper_end
             self._take_help_fields(steps, asked, pressed)
@@ -319,19 +321,13 @@ class Selector(Policy):
             requests = Requests()
             helped = False
             order = sorted(self._sources, key=lambda name: self._sources[name].role is Role.DRIVER)
-            paused = {n for n, s in self._sources.items() if stated_needs(s.policy.meta()).pause_while_not_driving}
-            # ``Dagger`` and ``Blend`` check the pause of their sources when they are built, before any run starts.
-            if late := sorted(
-                {name for name, stated in started.needs.items() if stated.pause_while_not_driving} - paused
-            ):
-                raise ValueError(f'The sources {late} state pause_while_not_driving as they start, not in meta()')
             obs = yield
             self._check_needs(frozenset(obs.keys()), started)
             while True:
                 # A request holds the rig, except on a step of drivers after a helper's share: that step hands back.
                 holding = requests.waiting is not None and not helped
                 turn = self._choose(
-                    started.runs, order, paused, ended, OverlayMapping(obs, add=self._observed(requests)), holding
+                    started.runs, order, ended, OverlayMapping(obs, add=self._observed(requests)), holding
                 )
                 if isinstance(turn, tuple):
                     source, end = turn

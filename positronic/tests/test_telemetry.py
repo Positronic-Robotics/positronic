@@ -145,7 +145,7 @@ class _Recorder:
         self.events: list[tuple[str, Any]] = []
         self.statics: dict[str, Any] = {}
 
-    def append(self, name: str, value: Any) -> None:
+    def append(self, name: str, value: Any, *, lossless: bool = False) -> None:
         self.events.append((name, value))
 
     def set_static(self, name: str, value: Any) -> None:
