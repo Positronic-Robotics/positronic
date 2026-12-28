@@ -39,7 +39,7 @@ def introduces_config(payload: dict) -> bool:
                 for edit in edits
             )
         case 'Write':
-            path = Path(payload.get(hook_payload.CWD) or Path.cwd()) / target
+            path = hook_payload.cwd(payload) / target
             try:
                 before = path.read_text()
             except FileNotFoundError:

@@ -103,7 +103,8 @@ def _run_native(bench: mapping.BenchmarkPath, episode_index: int, seed: int, max
         env=_native_env(),
         check=True,
     )
-    return dict(np.load(out_path, allow_pickle=False))
+    with np.load(out_path, allow_pickle=False) as npz:
+        return dict(npz)
 
 
 def _assert_parity(native: dict, remote: dict, max_steps: int) -> None:

@@ -1,0 +1,3 @@
+# Waivers for lines that cannot take a gitleaks:allow comment, as file:rule:line.
+# A Dockerfile ARG line takes no trailing comment. This value is the Hugging Face commit of the tokenizer.
+positronic/vendors/dreamzero/Dockerfile.serve-droid:generic-api-key:9

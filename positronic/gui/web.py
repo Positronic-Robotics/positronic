@@ -68,6 +68,11 @@ class InstructionBody(BaseModel):
     override: str | None
 
 
+class EpisodeInstructionBody(BaseModel):
+    generation: int
+    text: str
+
+
 class EndBody(BaseModel):
     verdict: Verdict
 
@@ -123,6 +128,7 @@ class StationConsole(pimm.ControlSystem):
         self._port = port
         self.cameras = pimm.ReceiverDict(self)
         self.perform_task = pimm.calls.ControlSystemCaller[Rollout, dict[str, Any]](self)
+        self.instruction = pimm.ControlSystemEmitter[str](self)
         self.done = pimm.ControlSystemEmitter[dict[str, Any]](self)
         # The open episode's answer.
         self._episode: pimm.calls.Answer[dict[str, Any]] | None = None
@@ -182,7 +188,8 @@ class StationConsole(pimm.ControlSystem):
                 task = tasks.get_nowait()
             except queue.Empty:
                 break
-            self._episode = self.perform_task(Rollout(task, self._policy, self._writer))
+            rollout = Rollout(task, self._policy, self._writer)
+            self._episode = self.perform_task(rollout)
         if self._episode is None or not self._episode.done():
             return
         episode, self._episode = self._episode, None
@@ -238,7 +245,15 @@ class StationConsole(pimm.ControlSystem):
 
         @app.post('/episode/start')
         async def start() -> Status:
-            submit(station.start(clock.now()))
+            task = station.start(clock.now())
+            self.instruction.emit(task.instruction)
+            submit(task)
+            return status()
+
+        @app.post('/episode/instruction')
+        async def update_instruction(body: EpisodeInstructionBody) -> Status:
+            station.update_instruction(body.generation, body.text)
+            self.instruction.emit(body.text)
             return status()
 
         @app.post('/episode/end')

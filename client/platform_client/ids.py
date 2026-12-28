@@ -80,6 +80,12 @@ class SubmissionId(Id64):
     __slots__ = ()
 
 
+class ShareId(Id64):
+    """One share link, as the platform names it. The id opens nothing."""
+
+    __slots__ = ()
+
+
 class LeaderboardVersionId(Id64):
     """One version of a leaderboard. The numbers of a published version do not change."""
 
@@ -93,6 +99,9 @@ TransactionKey = NewType('TransactionKey', str)
 # An organisation's slug, as the platform names it. The platform resolves it against the caller's
 # memberships and refuses one it does not know.
 OrgSlug = NewType('OrgSlug', str)
+
+# One delivered report of a run, as the platform names it.
+ReportVersionId = NewType('ReportVersionId', str)
 
 PurchaseId = NewType('PurchaseId', str)
 PackageId = NewType('PackageId', str)

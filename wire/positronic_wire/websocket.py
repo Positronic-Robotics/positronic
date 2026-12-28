@@ -10,7 +10,8 @@ import ssl
 import stat
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from functools import partial
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
@@ -18,22 +19,48 @@ from pathlib import Path
 from typing import Any, ClassVar, Generic
 
 from positronic_wire import wire
-from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidMessage, InvalidStatus
-from websockets.sync.client import connect, unix_connect
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidMessage, InvalidStatus, ProxyError
+from websockets.proxy import Proxy, get_proxy, parse_proxy, prepare_connect_request
+from websockets.sync.client import connect, connect_socks_proxy, read_connect_response, unix_connect
 from websockets.sync.connection import Connection
+from websockets.sync.utils import Deadline
+from websockets.uri import WebSocketURI, parse_uri
 
 
 class WebsocketClientConnection(wire.ClientConnection):
-    """A client's end of one websocket session."""
+    """A client's end of one websocket session. With ``ping_every``, it pings the server at that interval, waits for
+    no pong, and stops at its close."""
 
-    def __init__(self, websocket: Connection):
+    def __init__(self, websocket: Connection, ping_every: float | None = None):
         self._websocket = websocket
+        self._closed = threading.Event()
+        if ping_every is not None:
+            threading.Thread(target=self._ping, args=(ping_every,), name='websocket-ping', daemon=True).start()
 
-    def send(self, message: bytes) -> None:
-        try:
-            self._websocket.send(message)
-        except ConnectionClosed as e:
-            raise wire.PeerDisconnected(str(e)) from e
+    def _ping(self, every: float) -> None:
+        while not self._closed.wait(every):
+            try:
+                self._websocket.ping()
+            except ConnectionClosed:
+                return
+
+    def response_headers(self, timeout: float) -> Mapping[str, str]:
+        response = self._websocket.response
+        assert response is not None, 'The WebSocket handshake has not completed'
+        return {key.lower(): value for key, value in response.headers.raw_items()}
+
+    def send(self, message: bytes, timeout: float | None = None) -> None:
+        # The socket blocks, so a write to a peer that reads nothing waits until the kernel gives up on the
+        # connection, many minutes later.
+        with _shut_down_after(self._websocket.socket, timeout) as expired:
+            try:
+                self._websocket.send(message)
+            except ConnectionClosed as e:
+                if expired.is_set():
+                    raise TimeoutError(f'The peer took no more of the message within {timeout}s') from e
+                raise wire.PeerDisconnected(str(e)) from e
+        if expired.is_set():
+            raise TimeoutError(f'The peer took the message only after {timeout}s')
 
     def recv(self, timeout: float | None = None) -> bytes:
         try:
@@ -44,6 +71,7 @@ class WebsocketClientConnection(wire.ClientConnection):
         return message
 
     def close(self, timeout: float | None = None) -> str:
+        self._closed.set()
         state_before_close = self._websocket.state.name
         bound = self._websocket.close_timeout
         if timeout is not None and (bound is None or timeout < bound):
@@ -77,6 +105,9 @@ def refusal_of(raised: OSError | InvalidHandshake | ConnectionClosed) -> wire.Re
         return wire.Refusal.FINAL
     if isinstance(raised, socket.gaierror) and raised.errno == socket.EAI_AGAIN:
         return wire.Refusal.UNRESOLVED
+    if isinstance(raised, ProxyError):
+        # The proxy refused the tunnel, or answered in something that is not HTTP: no server answered.
+        return wire.Refusal.SILENT
     if isinstance(raised, InvalidHandshake) and not isinstance(raised, InvalidMessage):
         # An answer that is not a valid upgrade: a backend that is not ready.
         return wire.Refusal.COLD
@@ -97,6 +128,9 @@ class _WebsocketWire(wire.ClientWire[wire.AddressT], Generic[wire.AddressT]):
 
     # The URL scheme this wire writes for a session.
     SCHEME: ClassVar[str]
+    # A proxy closes a connection it has read nothing from, often after 60 s, and one inference sends nothing until it
+    # answers. Pings at this interval keep a session open.
+    PING_INTERVAL_S: ClassVar[float] = 20.0
 
     def _refusal(self, raised: OSError | InvalidHandshake | ConnectionClosed, address: wire.AddressT) -> wire.Refusal:
         """What a handshake that did not open says about the server, in this wire's terms."""
@@ -148,7 +182,7 @@ class _WebsocketWire(wire.ClientWire[wire.AddressT], Generic[wire.AddressT]):
         except HTTPException as e:
             # The connection opened, and no answer the call can read came before the close or the deadline.
             raise wire.ConnectRefused(wire.Refusal.SILENT, f'{e} (calling {where})') from e
-        except OSError as e:
+        except (OSError, ProxyError) as e:
             raise wire.ConnectRefused(self._refusal(e, address), f'{e} (calling {where})') from e
         finally:
             connection.close()
@@ -170,20 +204,20 @@ class _WebsocketWire(wire.ClientWire[wire.AddressT], Generic[wire.AddressT]):
         """A client's end of one session on ``address``. Raises ``wire.ConnectRefused`` when it does not open."""
         url = self.session_url(address)
         try:
-            # A proxy closes a connection it has read nothing from, often after 60 s, and one inference sends
-            # nothing until it answers. The pings keep it open.
+            # The connection pings on its own timer: the library's keepalive closes a session on a late pong, or
+            # pings with no pause after one. Some servers answer a ping only when they read their next message.
             websocket = self._connect(
                 address,
                 open_timeout=open_timeout,
                 additional_headers=headers,
-                ping_interval=20.0,
+                ping_interval=None,
                 max_size=wire.MAX_MESSAGE_BYTES,
                 # Deflate costs ~100 ms of sender CPU on three raw 640x400 frames; compress_images makes them small.
                 compression=None,
             )
         except (OSError, InvalidHandshake, ConnectionClosed) as e:
             raise wire.ConnectRefused(self._refusal(e, address), f'{e} (connecting to {url})') from e
-        return WebsocketClientConnection(websocket)
+        return WebsocketClientConnection(websocket, ping_every=self.PING_INTERVAL_S)
 
     def probe(
         self, address: wire.AddressT, headers: Mapping[str, str] | None, open_timeout: float
@@ -261,6 +295,41 @@ def connected_socket(host: str, port: int, timeout: float) -> socket.socket:
     raise failure
 
 
+def _http_tunnel(proxy: Proxy, uri: WebSocketURI, timeout: float) -> socket.socket:
+    """A CONNECT tunnel to the server of ``uri`` through the HTTP ``proxy``, open within ``timeout`` seconds.
+
+    FOOTGUN: ``connect_http_proxy`` arms its timeout once per address of the proxy, so this opens the socket to the
+    proxy with ``connected_socket`` and does the rest of its exchange.
+    """
+    deadline = Deadline(timeout)
+    sock = connected_socket(proxy.host, proxy.port, timeout)
+    try:
+        if proxy.scheme == 'https':
+            sock.settimeout(deadline.timeout())
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=proxy.host)
+        sock.sendall(prepare_connect_request(proxy, uri))
+        read_connect_response(sock, deadline)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def connected_socket_to(url: str, timeout: float) -> socket.socket:
+    """A TCP socket to the server of the websocket ``url``, as ``connect`` opens one: through the proxy that the
+    environment names for ``url``, which resolves the server's name, else ``connected_socket``.
+
+    ``timeout`` covers every step through an HTTP proxy. A SOCKS proxy gets the bound that ``connect`` gives it.
+    """
+    uri = parse_uri(url)
+    if (named := get_proxy(uri)) is None:
+        return connected_socket(uri.host, uri.port, timeout)
+    proxy = parse_proxy(named)
+    if proxy.scheme.startswith('socks'):
+        return connect_socks_proxy(proxy, uri, Deadline(timeout))
+    return _http_tunnel(proxy, uri, timeout)
+
+
 class _HTTPConnectionOn(HTTPConnection):
     """An HTTP connection on the socket ``open_socket`` opens with the seconds left before ``deadline``.
 
@@ -276,11 +345,11 @@ class _HTTPConnectionOn(HTTPConnection):
         self.sock = self._open_socket(_seconds_until(self._deadline))
 
 
-def tls_socket(host: str, port: int, timeout: float) -> socket.socket:
-    """A TLS socket to the edge on ``host:port``. ``timeout`` covers the name lookup, the connect and the TLS
-    handshake."""
+def _tls_on(open_socket: Callable[[float], socket.socket], host: str, timeout: float) -> socket.socket:
+    """A TLS socket to the edge named ``host``, on the socket that ``open_socket`` opens in the seconds it gets.
+    ``timeout`` covers the open and the TLS handshake."""
     deadline = time.monotonic() + timeout
-    sock = connected_socket(host, port, timeout)
+    sock = open_socket(timeout)
     try:
         sock.settimeout(_seconds_until(deadline))
         # No context named: the socket verifies the edge against the system's own roots.
@@ -290,11 +359,49 @@ def tls_socket(host: str, port: int, timeout: float) -> socket.socket:
         raise
 
 
+def tls_socket(host: str, port: int, timeout: float) -> socket.socket:
+    """A TLS socket to the edge on ``host:port``. ``timeout`` covers the name lookup, the connect and the TLS
+    handshake."""
+    return _tls_on(partial(connected_socket, host, port), host, timeout)
+
+
 def https_connection(address: wire.HostPortAddress, default_port: int, deadline: float) -> HTTPConnection:
     """An unopened HTTPS connection to the edge on ``address``, which opens its socket before ``deadline``."""
     return _HTTPConnectionOn(
         wire.netloc(address, default_port), partial(tls_socket, address.host, address.port), deadline
     )
+
+
+@contextmanager
+def _shut_down_after(sock: socket.socket, timeout: float | None) -> Iterator[threading.Event]:
+    """Shut ``sock`` down once ``timeout`` seconds pass, which ends a read or a write blocked on it.
+
+    The event says whether the shutdown came. With ``None`` nothing shuts the socket down.
+    """
+    expired = threading.Event()
+    if timeout is None:
+        yield expired
+        return
+
+    def shut_down() -> None:
+        expired.set()
+        try:
+            # The plain socket's call: `ssl.SSLSocket.shutdown` also drops its TLS state, which a read uses.
+            socket.socket.shutdown(sock, socket.SHUT_RDWR)
+        except OSError as e:
+            # The peer or a close ended the connection first, and with it the read or the write.
+            if e.errno not in (errno.ENOTCONN, errno.EBADF):
+                raise
+
+    timer = threading.Timer(timeout, shut_down)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield expired
+    finally:
+        timer.cancel()
+        # `join` waits out a shutdown already running, so none runs after this returns.
+        timer.join()
 
 
 def post_within(
@@ -307,30 +414,12 @@ def post_within(
     deadline. A timer shuts the socket down at the deadline instead.
     """
     connection.connect()
-    sock = connection.sock
-
-    def shut_down() -> None:
-        try:
-            # The plain socket's call: `ssl.SSLSocket.shutdown` also drops its TLS state, which a read uses.
-            socket.socket.shutdown(sock, socket.SHUT_RDWR)
-        except OSError as e:
-            # ENOTCONN: the peer ended the connection first, and with it the read.
-            if e.errno != errno.ENOTCONN:
-                raise
-
-    timer = threading.Timer(max(0.0, deadline - time.monotonic()), shut_down)
-    timer.daemon = True
-    timer.start()
-    try:
+    with _shut_down_after(connection.sock, max(0.0, deadline - time.monotonic())):
         connection.request('POST', path, headers=dict(headers or {}))
         # Closed here: the answer holds the socket open past the connection's own close.
         with connection.getresponse() as answer:
             succeeded = HTTPStatus.OK <= answer.status < HTTPStatus.MULTIPLE_CHOICES
             return answer.status, answer.read(max_body_bytes) if succeeded else b''
-    finally:
-        timer.cancel()
-        # `join` waits out a shutdown already running, so none runs after this returns.
-        timer.join()
 
 
 class WebsocketClientWire(_WebsocketWire[wire.HostPortAddress]):
@@ -354,7 +443,7 @@ class WebsocketClientWire(_WebsocketWire[wire.HostPortAddress]):
         return connect(self.handshake_url(address), **settings)
 
     def _open_socket(self, address: wire.HostPortAddress, timeout: float) -> socket.socket:
-        return connected_socket(address.host, address.port, timeout)
+        return connected_socket_to(self.handshake_url(address), timeout)
 
     def _api_connection(self, address: wire.HostPortAddress, deadline: float) -> HTTPConnection:
         return _HTTPConnectionOn(wire.netloc(address, self.DEFAULT_PORT), partial(self._open_socket, address), deadline)
@@ -368,7 +457,10 @@ class WebsocketTlsClientWire(WebsocketClientWire):
     SCHEME = 'wss'
 
     def _api_connection(self, address: wire.HostPortAddress, deadline: float) -> HTTPConnection:
-        return https_connection(address, self.DEFAULT_PORT, deadline)
+        opened = partial(self._open_socket, address)
+        return _HTTPConnectionOn(
+            wire.netloc(address, self.DEFAULT_PORT), partial(_tls_on, opened, address.host), deadline
+        )
 
 
 class WebsocketUnixClientWire(_WebsocketWire[wire.UnixSocketAddress]):

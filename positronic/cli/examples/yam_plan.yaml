@@ -1,5 +1,5 @@
-# A plan for the bimanual YAM: `rig_shape: yam` runs every task of the plan on a two-arm rig.
-rig_shape: yam
+# A plan for the bimanual YAM with D405 cameras: `rig_shape: yam_d405` runs every task of the plan on that rig.
+rig_shape: yam_d405
 tasks:
   - pass-the-cube-across
   - fold-the-shirt-in-half

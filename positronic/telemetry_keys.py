@@ -37,15 +37,50 @@ ATTR_EPISODE_INDEX = 'episode.index'
 ATTR_EPISODE_STEPS = 'episode.steps'
 ATTR_EPISODE_VIRTUAL_S = 'episode.virtual_s'
 ATTR_EPISODE_PARTIAL = 'episode.partial'
+# On `episode`: the count of harness steps that start N ms or more after their due time (`steps_late_ge_<N>ms`),
+# the count of the episode's `policy.encode` spans, the count of those that take more than N ms
+# (`encodes_gt_<N>ms`), and the sum of their durations.
+ATTR_EPISODE_STEPS_LATE_GE_1MS = 'episode.steps_late_ge_1ms'
+ATTR_EPISODE_STEPS_LATE_GE_2MS = 'episode.steps_late_ge_2ms'
+ATTR_EPISODE_STEPS_LATE_GE_5MS = 'episode.steps_late_ge_5ms'
+ATTR_EPISODE_STEPS_LATE_GE_10MS = 'episode.steps_late_ge_10ms'
+ATTR_EPISODE_STEPS_LATE_GE_20MS = 'episode.steps_late_ge_20ms'
+ATTR_EPISODE_STEPS_LATE_GE_50MS = 'episode.steps_late_ge_50ms'
+ATTR_EPISODE_ENCODES = 'episode.encodes'
+ATTR_EPISODE_ENCODES_GT_5MS = 'episode.encodes_gt_5ms'
+ATTR_EPISODE_ENCODES_GT_10MS = 'episode.encodes_gt_10ms'
+ATTR_EPISODE_ENCODES_GT_15MS = 'episode.encodes_gt_15ms'
+ATTR_EPISODE_ENCODES_GT_30MS = 'episode.encodes_gt_30ms'
+ATTR_EPISODE_ENCODES_GT_60MS = 'episode.encodes_gt_60ms'
+ATTR_EPISODE_ENCODES_SUM_MS = 'episode.encodes_sum_ms'
+# On `episode`: the camera frame reads of the steps, the count of those whose frame waits N ms or more after its
+# hand-off, and the sum of the waits. Then the camera frames whose driver stamps a capture time, the count of those
+# whose driver takes N ms or more from capture to hand-off, and the sum of the driver times.
+ATTR_EPISODE_FRAME_READS = 'episode.frame_reads'
+ATTR_EPISODE_FRAME_READS_WAIT_GE_5MS = 'episode.frame_reads_wait_ge_5ms'
+ATTR_EPISODE_FRAME_READS_WAIT_GE_10MS = 'episode.frame_reads_wait_ge_10ms'
+ATTR_EPISODE_FRAME_READS_WAIT_GE_20MS = 'episode.frame_reads_wait_ge_20ms'
+ATTR_EPISODE_FRAME_READS_WAIT_GE_50MS = 'episode.frame_reads_wait_ge_50ms'
+ATTR_EPISODE_FRAME_READS_WAIT_GE_100MS = 'episode.frame_reads_wait_ge_100ms'
+ATTR_EPISODE_FRAME_READS_WAIT_SUM_MS = 'episode.frame_reads_wait_sum_ms'
+ATTR_EPISODE_FRAMES_DRIVER_TIMED = 'episode.frames_driver_timed'
+ATTR_EPISODE_FRAMES_DRIVER_GE_10MS = 'episode.frames_driver_ge_10ms'
+ATTR_EPISODE_FRAMES_DRIVER_GE_20MS = 'episode.frames_driver_ge_20ms'
+ATTR_EPISODE_FRAMES_DRIVER_GE_50MS = 'episode.frames_driver_ge_50ms'
+ATTR_EPISODE_FRAMES_DRIVER_GE_100MS = 'episode.frames_driver_ge_100ms'
+ATTR_EPISODE_FRAMES_DRIVER_GE_200MS = 'episode.frames_driver_ge_200ms'
+ATTR_EPISODE_FRAMES_DRIVER_SUM_MS = 'episode.frames_driver_sum_ms'
 ATTR_PASS_FAILED = 'pass.failed'
 
 # What the server reported, stamped on `policy.infer` under this prefix — `served.infer_ms`, its sibling
 # durations and the instants `served.received_ns` and `served.sent_ns`, straight from the answer's own `timing` block.
 ATTR_SERVED_PREFIX = 'served.'
 
-# On `policy.submit`: the age in milliseconds of the newest frame of each camera that the harness reads, the oldest
-# of them, when the call starts. The history frames of a temporal stack do not count.
-ATTR_OBS_AGE_MS = 'obs.age_ms'
+# Time from observation selection to entry into the scheduled inference call, in episode milliseconds.
+ATTR_SAMPLE_AGE_MS = 'inference.sample_age_ms'
+# On `policy.submit`, in a sim that charges server time: the milliseconds of episode time that the call costs. It is the
+# server's own compute time, or the wall time from submission to completion for a call that reports none.
+ATTR_CHARGED_MS = 'charged_ms'
 
 # Which codec a `policy.encode` span timed, and how many bytes the observation took on the wire.
 ATTR_CODEC = 'codec'
@@ -77,24 +112,26 @@ ATTR_STEP_EMIT_MS = 'step.emit_ms'
 ATTR_STEP_GC_WAIT_MS = 'step.gc_wait_ms'
 ATTR_STEP_GC_MS = 'step.gc_ms'
 ATTR_STEP_GC_GENERATION = 'step.gc_generation'
+ATTR_STEP_RECORD_WAIT_MS = 'step.record_wait_ms'
 # The signal's name follows each prefix.
 ATTR_STEP_READ_MS_PREFIX = 'step.read_ms.'
 ATTR_STEP_CONVERT_MS_PREFIX = 'step.convert_ms.'
+ATTR_SIGNAL_AGE_MS_PREFIX = 'step.signal_age_ms.'
 # The two parts of a camera frame's age at the step's read: the wait from the driver's hand-off on the runtime clock,
 # and the driver's own time from capture to hand-off on the camera clock.
 ATTR_STEP_FRAME_WAIT_MS_PREFIX = 'step.frame_wait_ms.'
 ATTR_STEP_FRAME_DRIVER_MS_PREFIX = 'step.frame_driver_ms.'
 
-# One episode's waypoint account, totalled over its command channels. ``DROPPED`` counts a waypoint that
-# came due and went out on no round.
-ATTR_WAYPOINTS_SCHEDULED = 'episode.waypoints.scheduled'
-ATTR_WAYPOINTS_EMITTED = 'episode.waypoints.emitted'
-ATTR_WAYPOINTS_DROPPED = 'episode.waypoints.dropped'
-ATTR_WAYPOINTS_LATE_SUM_MS = 'episode.waypoints.late_sum_ms'
-ATTR_WAYPOINTS_LATE_MAX_MS = 'episode.waypoints.late_max_ms'
+# Legacy episode spans store the schedule under this prefix instead of the recorded policy field names.
+ATTR_WAYPOINTS_PREFIX = 'episode.waypoints.'
+ATTR_WAYPOINTS_SCHEDULED = f'{ATTR_WAYPOINTS_PREFIX}scheduled'
+ATTR_WAYPOINTS_EMITTED = f'{ATTR_WAYPOINTS_PREFIX}emitted'
+ATTR_WAYPOINTS_DROPPED = f'{ATTR_WAYPOINTS_PREFIX}dropped'
+ATTR_WAYPOINTS_LATE_SUM_MS = f'{ATTR_WAYPOINTS_PREFIX}late_sum_ms'
+ATTR_WAYPOINTS_LATE_MAX_MS = f'{ATTR_WAYPOINTS_PREFIX}late_max_ms'
 # The total and the longest time in milliseconds that the arm holds its last target between two chunks.
-ATTR_WAYPOINTS_HOLD_SUM_MS = 'episode.waypoints.hold_sum_ms'
-ATTR_WAYPOINTS_HOLD_MAX_MS = 'episode.waypoints.hold_max_ms'
+ATTR_WAYPOINTS_HOLD_SUM_MS = f'{ATTR_WAYPOINTS_PREFIX}hold_sum_ms'
+ATTR_WAYPOINTS_HOLD_MAX_MS = f'{ATTR_WAYPOINTS_PREFIX}hold_max_ms'
 
 # One command that a driver takes: from the tick that reads it to the moment the driver makes it the device's target.
 SPAN_DRIVER_COMMAND = 'driver.command'

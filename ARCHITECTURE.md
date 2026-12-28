@@ -108,9 +108,8 @@ often its own interpreter — a helper two of them need belongs in core.
 What the goals and principles force. Each is stated with what forces it —
 revisit a decision only by revisiting its premises.
 
-**One runtime owns policy time.** A policy reads `runtime.time_ns`, which uses the
-world's clock in simulation and on hardware. Sensor values carry no shared current-time
-field. Submitted work becomes available according to the runtime's timing rules, so
+**One clock governs policy time.** The harness supplies the episode time and tick in
+each observation. Submitted work becomes available according to the runtime's timing rules, so
 simulation can include inference latency without exposing its clock implementation.
 
 **The scheduling processor owns and plays the plan; the driver executes commands.**
@@ -133,9 +132,11 @@ sees the misbehaviour, and only the caller knows when a repair is safe: a repair
 device.
 
 **Inference cost is a fact of the trial, owned by the harness.** The policy submits
-ordinary functions through its runtime. A simulated task can request
-`charge_inference_time=False`; otherwise answer availability includes queueing and
-execution time. The runtime exposes one clock to the policy, without revealing whether
+ordinary functions through its runtime. A simulated task states its
+`inference_charge`: `wall` (the default) makes answer availability include queueing and
+execution time, `server` only the compute time that the server reports, and `none` holds the world until the
+answer arrives. A rollout can also cap the rate of its clock (`max_real_time_factor`), so one task can run
+against several policies at different rates. The runtime exposes one clock to the policy, without revealing whether
 that clock is simulated. Scheduling processors read it when they anchor a chunk.
 
 **Recordings are canonical; codecs bind the dialect late.** The dataset records every run in the

@@ -12,8 +12,18 @@ from collections import Counter
 from pathlib import Path
 from typing import Annotated, ClassVar, Generic, Literal, Self
 
-from platform_client.enums import CameraVantage, EndpointKind, Placement, RequestType, RigShape, StartPose, Wire
-from platform_client.ids import OrgSlug, TransactionKey
+from platform_client.enums import (
+    CameraVantage,
+    EndpointKind,
+    Placement,
+    RequestType,
+    RigShape,
+    StartPose,
+    StationName,
+    TeleopOperator,
+    Wire,
+)
+from platform_client.ids import OrgSlug, SubmissionId, TransactionKey
 from platform_client.model_config import INPUT_MODEL_CONFIG
 from platform_client.policy_images import PolicyImage
 from platform_client.tasks import TaskRef
@@ -26,6 +36,8 @@ from pydantic import (
     SecretStr,
     SerializationInfo,
     SerializerFunctionWrapHandler,
+    StrictBool,
+    StringConstraints,
     field_serializer,
     model_serializer,
     model_validator,
@@ -72,7 +84,7 @@ class Cascade(BaseModel):
 
     # A dump leaves out each of these while it holds None, so a plan that states none of them reads the same to a
     # platform that does not declare them.
-    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = ('scene_seed',)
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = ('scene_seed', 'clutter_objects')
 
     # Episodes each endpoint of each task under this level takes.
     episodes_per_endpoint: int | None = Field(default=None, ge=1)
@@ -83,10 +95,18 @@ class Cascade(BaseModel):
     # Per external camera the task defines, keyed by the mount name the task gives it.
     external_cameras: dict[str, Slugged[Placement]] = Field(default_factory=dict)
     clutter: Clutter | None = None
+    # Kit objects, by their kit names, that go on the table of each run beside the task's own. The draw adds the
+    # `clutter` count on top of them.
+    clutter_objects: list[Annotated[str, Field(min_length=1)]] | None = Field(default=None, min_length=1)
     # Later plans of the organization with this seed replay the sides recorded for a task, and the table recorded for
     # a task and the `clutter` block the plan states, or none; another block draws its own table (`README.md`).
     scene_seed: str | None = Field(default=None, min_length=1)
     start_pose: Slugged[StartPose] | None = None
+
+    @model_validator(mode='after')
+    def _each_clutter_object_is_named_once(self) -> Self:
+        _require_unique_names(self.clutter_objects or [], 'clutter_objects')
+        return self
 
     @model_serializer(mode='wrap')
     def _without_unstated_optional_fields(self, handler: SerializerFunctionWrapHandler):
@@ -213,7 +233,7 @@ ADDRESS_OF_WIRE: dict[Wire, type[EndpointAddress]] = {
 REVEAL_SECRETS = 'reveal_secrets'
 
 
-def _dumped(secret: SecretStr, info: SerializationInfo) -> str:
+def dump_secret(secret: SecretStr, info: SerializationInfo) -> str:
     """`secret` as a JSON dump writes it: plaintext under `REVEAL_SECRETS`, masked in every other dump."""
     return secret.get_secret_value() if (info.context or {}).get(REVEAL_SECRETS) else str(secret)
 
@@ -234,7 +254,7 @@ class RegistryCredential(BaseModel):
 
     @model_serializer(mode='plain', when_used='json')
     def _dump(self, info: SerializationInfo) -> dict[str, str]:
-        return {'username': self.username, 'password': _dumped(self.password, info)}
+        return {'username': self.username, 'password': dump_secret(self.password, info)}
 
 
 class RegistryCredentialFile(BaseModel):
@@ -295,6 +315,9 @@ def credential_from_file(username: str, password_file: Path) -> RegistryCredenti
 _ENDPOINT_OVERRIDES = frozenset({'episodes_per_endpoint', 'cap_per_episode_sec', 'policy_preset'})
 _PER_TASK_ONLY = frozenset(Cascade.model_fields) - _ENDPOINT_OVERRIDES
 
+# The most new tries of one episode that an endpoint states.
+MAX_RETRIES_PER_EPISODE = 10
+
 
 class _EndpointBase(Cascade):
     """One policy to run, where it comes from, and the wire a session with it runs over.
@@ -316,9 +339,11 @@ class _EndpointBase(Cascade):
     _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (
         *Cascade._OMITTED_WHEN_NONE,
         'max_concurrent_sessions',
+        'retries_per_episode',
         'min_vram_gb',
         'query',
         'policy_spec',
+        'teleop',
     )
 
     name: str = Field(min_length=1)
@@ -332,6 +357,8 @@ class _EndpointBase(Cascade):
     image: PolicyImage | None = None
     # The most sessions the platform holds open to the policy at once. None leaves the count to the platform.
     max_concurrent_sessions: int | None = Field(default=None, ge=1)
+    # The new tries of an episode after a failure on the policy side. None takes the platform's default.
+    retries_per_episode: int | None = Field(default=None, ge=0, le=MAX_RETRIES_PER_EPISODE)
     # The least GPU memory an image needs, in GB of 10**9 bytes. The platform gives the run a GPU slice that
     # holds it. None takes the published slice.
     min_vram_gb: int | None = Field(default=None, ge=1)
@@ -339,6 +366,8 @@ class _EndpointBase(Cascade):
     query: SessionQuery | None = Field(default=None, min_length=1)
     # The `spec` of the policy that the server at a remote endpoint's address serves, as a served endpoint names it.
     policy_spec: str | None = Field(default=None, min_length=1)
+    # Who drives the arm through the teleop server at a remote endpoint's address, in place of a policy.
+    teleop: Slugged[TeleopOperator] | None = None
 
     @model_validator(mode='before')
     @classmethod
@@ -427,6 +456,15 @@ class _EndpointBase(Cascade):
         return self
 
     @model_validator(mode='after')
+    def _retries_recover_an_endpoint_that_names_its_policy(self) -> Self:
+        if self.retries_per_episode is not None and not self.names_a_locator:
+            raise ValueError(
+                f'endpoint {self.name!r} states retries_per_episode and names no address, spec or image: state '
+                'it on the plan endpoint this label names'
+            )
+        return self
+
+    @model_validator(mode='after')
     def _a_memory_need_sizes_an_image(self) -> Self:
         if self.min_vram_gb is None:
             return self
@@ -463,6 +501,14 @@ class _EndpointBase(Cascade):
         if self.policy_spec is not None:
             self._refuse_off_a_remote_address(
                 'policy_spec', 'a served endpoint names its policy in `spec`, and an image endpoint in `image`'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _a_teleop_server_is_a_remote_address(self) -> Self:
+        if self.teleop is not None:
+            self._refuse_off_a_remote_address(
+                'teleop', 'a person drives the arm through a teleop server at an address the caller provides'
             )
         return self
 
@@ -548,7 +594,7 @@ class Endpoint(_EndpointBase):
 
     @field_serializer('auth_token', when_used='json')
     def _dump_token(self, token: SecretStr | None, info: SerializationInfo) -> str | None:
-        return None if token is None else _dumped(token, info)
+        return None if token is None else dump_secret(token, info)
 
     @property
     def states_an_image_credential(self) -> bool:
@@ -650,6 +696,9 @@ class Sample(BaseModel):
         return self
 
 
+MAX_PROMPT_CHARS = 500
+
+
 class TaskNode(Cascade, Generic[EndpointForm]):
     """One task of a plan, by its catalogue id, and what this plan changes for it.
 
@@ -658,8 +707,14 @@ class TaskNode(Cascade, Generic[EndpointForm]):
     by its place in the plan's list, not by `task_id`: a plan may carry two nodes of one task.
     """
 
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'prompt')
+
     task_id: TaskRef
     endpoints: list[EndpointForm] | None = Field(default=None, min_length=1)
+    # The instruction the policy gets in each episode of this node, in place of the catalogue task's.
+    prompt: (
+        Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_PROMPT_CHARS)] | None
+    ) = None
 
     @model_validator(mode='before')
     @classmethod
@@ -679,15 +734,25 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     The plan states the count once. A task may override it for that task, and an endpoint for that
     endpoint; an endpoint may also state its own episode window and preset. It either states its own
     tasks or names an eval the platform offers, and the catalogue expands that name into the same
-    tasks. The plan carries no client field: the gateway reads the client from the key's grant.
+    tasks. The plan carries no client field: a plan that states its own tasks runs for the organization
+    that `request_type` names.
     """
 
-    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (*Cascade._OMITTED_WHEN_NONE, 'sample')
+    _OMITTED_WHEN_NONE: ClassVar[tuple[str, ...]] = (
+        *Cascade._OMITTED_WHEN_NONE,
+        'sample',
+        'dagger',
+        'dagger_operator',
+        'resumes',
+        'station',
+    )
 
     # The rules, the approvals and the board this plan runs under.
     request_type: PlanRequestType
     # The rig shape a plan that states its tasks runs on.
-    rig_shape: Slugged[RigShape] = RigShape.franka
+    rig_shape: RigShape = RigShape.franka
+    # The one station of `rig_shape` that runs the plan. None lets each station of that shape run it.
+    station: StationName | None = None
     tasks: list[TaskNode[EndpointForm]] = Field(default_factory=list)
     # The eval whose tasks this plan runs. The catalogue expands it, so a plan states `tasks` or
     # names an eval, and both arrive at the same set.
@@ -703,6 +768,25 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     transaction_key: TransactionKey | None = Field(default=None, min_length=1)
     # The trials of the named eval this run takes. None runs every trial.
     sample: Sample | None = None
+    # The headset wearer may take over and hand control back to the model in each episode.
+    dagger: StrictBool | None = None
+    dagger_operator: Slugged[TeleopOperator] | None = None
+    # The failed run, of the same eval or tasks, whose remaining trials this run takes. None runs every trial.
+    resumes: SubmissionId | None = None
+
+    @model_validator(mode='after')
+    def _dagger_fits_the_plan(self) -> Self:
+        if self.dagger_operator is not None and not self.dagger:
+            raise ValueError('dagger_operator requires dagger: true')
+        if self.dagger and (not isinstance(self.request_type, PrivateEval) or self.names_an_eval):
+            raise ValueError('DAgger needs a private plan with explicit tasks')
+        if self.dagger:
+            entries = [*self.endpoints, *(entry for task in self.tasks for entry in task.endpoints or [])]
+            if any(entry.teleop is not None for entry in entries):
+                raise ValueError(
+                    'DAgger needs model endpoints. Remove endpoint teleop. Use dagger_operator for the wearer.'
+                )
+        return self
 
     @property
     def names_an_eval(self) -> bool:
@@ -725,8 +809,17 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
         # Refuse only a shape other than the default: a dump carries every field, the default included.
         if self.names_an_eval and self.rig_shape is not RigShape.franka:
             raise ValueError(
-                f'the plan names the eval {str(self.eval)!r} and the {slug_of(self.rig_shape)} rig shape: an eval runs '
+                f'the plan names the eval {str(self.eval)!r} and the {self.rig_shape} rig shape: an eval runs '
                 'on the embodiment it pins, and `rig_shape` names the embodiment of a plan that states its tasks'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _only_a_plan_that_states_its_tasks_names_a_station(self) -> Self:
+        if self.station is not None and self.names_an_eval:
+            raise ValueError(
+                f'the plan names the eval {str(self.eval)!r} and the station {str(self.station)!r}: only a plan that '
+                'states its tasks names a station'
             )
         return self
 
@@ -753,6 +846,38 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
             raise ValueError(
                 f'a nebius_competition plan states max_concurrent_sessions on {", ".join(limited)}: the run opens '
                 'the published count of sessions'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _only_a_private_run_of_a_named_eval_retries_an_episode(self) -> Self:
+        entries = [*self.endpoints, *(entry for task in self.tasks for entry in task.endpoints or [])]
+        retried = sorted({entry.name for entry in entries if entry.retries_per_episode is not None})
+        if not retried:
+            return self
+        if isinstance(self.request_type, NebiusCompetition):
+            raise ValueError(
+                f'a nebius_competition plan states retries_per_episode on {", ".join(retried)}: the run tries '
+                'each episode once'
+            )
+        if not self.names_an_eval:
+            raise ValueError(
+                f'the plan states retries_per_episode on {", ".join(retried)} and states its tasks: only a plan '
+                'that names an eval reads it'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def _only_a_private_run_of_every_trial_resumes_a_run(self) -> Self:
+        if self.resumes is None:
+            return self
+        if isinstance(self.request_type, NebiusCompetition):
+            raise ValueError(
+                f'a nebius_competition plan resumes the run {self.resumes}: only a private_eval plan resumes one'
+            )
+        if self.sample is not None:
+            raise ValueError(
+                f'the plan states a sample and resumes the run {self.resumes}: a resume takes every remaining trial'
             )
         return self
 

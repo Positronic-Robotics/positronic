@@ -12,7 +12,16 @@ import pimm
 from pimm.world import SystemClock
 from positronic.eval import Task
 from positronic.gui.station import Episode, Outcome, Phase, RunView, Station, terminal_payload
-from positronic.gui.web import STATIC_DIR, CameraFeed, CameraView, EndBody, InstructionBody, StationConsole, Status
+from positronic.gui.web import (
+    STATIC_DIR,
+    CameraFeed,
+    CameraView,
+    EndBody,
+    EpisodeInstructionBody,
+    InstructionBody,
+    StationConsole,
+    Status,
+)
 from positronic.policy import Policy, PolicyEnd
 from positronic.policy import keys as policy_keys
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
@@ -47,16 +56,18 @@ class _Console:
     def __init__(self):
         self.tasks: list[Task] = []
         self.done = RecordingEmitter[dict[str, Any]]()
+        self.instruction = RecordingEmitter[str]()
         self.feed = CameraFeed()
         self.should_stop = ManualCommandReceiver[bool]()
         self.should_stop.push(False)
         self.station = Station(_trial)
         console = StationConsole(_trial, _Policy(), None, host='127.0.0.1', port=0)
         console.done._bind(self.done, clock=SystemClock())
+        console.instruction._bind(self.instruction, clock=SystemClock())
         app = console.build_app(self.station, {CAMERA: self.feed}, self.tasks.append, SystemClock(), self.should_stop)
         self.client = TestClient(app)
 
-    def post(self, path: str, body: EndBody | InstructionBody | None = None) -> Status:
+    def post(self, path: str, body: EndBody | InstructionBody | EpisodeInstructionBody | None = None) -> Status:
         response = self.client.post(path, json=None if body is None else body.model_dump(mode='json'))
         response.raise_for_status()
         return Status.model_validate(response.json())
@@ -123,11 +134,44 @@ def test_the_page_offers_only_the_operator_verdicts(console):
     assert len(console.tasks) == 1
 
 
-def test_the_instruction_is_refused_while_an_episode_runs(console):
+def test_the_persistent_override_is_refused_while_an_episode_runs(console):
     console.post('/episode/start')
     response = console.client.post('/instruction', json=InstructionBody(override=OVERRIDE).model_dump())
     assert response.status_code == 409
     assert console.station.view(now=0.0).override is None
+
+
+@pytest.mark.parametrize('override', [None, OVERRIDE])
+def test_live_edits_only_reach_the_episode_shown_on_the_page(console, override):
+    console.post('/instruction', InstructionBody(override=override))
+    running = console.post('/episode/start').run
+    initial = running.episodes[-1].instruction
+    original_generation = running.generation
+    for text in (initial, 'pick up the box', 'close the drawer'):
+        edit = EpisodeInstructionBody(generation=running.generation, text=text)
+        running = console.post('/episode/instruction', edit).run
+        assert running.episodes[-1].instruction == text
+        assert running.episodes[-1].overridden == (override is not None or text != initial)
+        assert running.override == override
+        assert console.instruction.emitted[-1][1] == text
+
+    stale = EpisodeInstructionBody(generation=original_generation, text='old tab')
+    assert console.client.post('/episode/instruction', json=stale.model_dump()).status_code == 409
+    stale = EpisodeInstructionBody(generation=running.generation, text='old episode')
+    console.post('/episode/end', EndBody(verdict=Outcome.PASS))
+    assert console.client.post('/episode/instruction', json=stale.model_dump()).status_code == 409
+    console.station.close(Outcome.PASS, now=2.0)
+    assert console.client.post('/episode/instruction', json=stale.model_dump()).status_code == 409
+    second = console.post('/episode/start').run
+    assert console.client.post('/episode/instruction', json=stale.model_dump()).status_code == 409
+    assert second.episodes[-1].instruction == (override or CONFIGURED)
+    assert [value for _, value in console.instruction.emitted] == [
+        initial,
+        initial,
+        'pick up the box',
+        'close the drawer',
+        override or CONFIGURED,
+    ]
 
 
 def test_end_run_is_refused_while_an_episode_runs_and_ends_the_run_after_it(console):
@@ -267,15 +311,21 @@ def test_the_page_names_the_phases_and_outcomes_the_server_sends():
     assert set(re.findall(r"'([^']*)'", _script_object('OUTCOME'))) == {outcome.value for outcome in Outcome}
 
 
-def test_the_page_sends_the_request_fields_the_server_reads():
-    sent = set(re.findall(r'\(\{ (\w+):', _script_object('REQUEST')))
-    assert sent == set(InstructionBody.model_fields) | set(EndBody.model_fields)
+@pytest.mark.parametrize(
+    ('request_name', 'model'),
+    [('instruction', InstructionBody), ('episodeInstruction', EpisodeInstructionBody), ('end', EndBody)],
+)
+def test_the_page_sends_the_request_fields_the_server_reads(request_name, model):
+    fields = re.search(rf'\b{request_name}:.*?=>\s*\(\s*\{{([^}}]*)\}}', _script_object('REQUEST'), re.DOTALL)
+    assert fields is not None
+    assert {field.split(':')[0].strip() for field in fields[1].split(',')} == set(model.model_fields)
 
 
-def test_the_page_reads_every_status_field_the_server_sends():
+def test_the_page_reads_fields_present_in_the_server_status():
     reader = _script_part(r'^function readStatus\(answer\) \{(.*?)^\}$', re.MULTILINE | re.DOTALL)
     read = set(re.findall(r'\b(?:answer|run|e|c)\.(\w+)', reader))
-    assert read == {field for model in (Status, RunView, Episode, CameraView) for field in model.model_fields}
+    served = {field for model in (Status, RunView, Episode, CameraView) for field in model.model_fields}
+    assert read == served - {'override_since'}
 
 
 def test_the_page_calls_the_routes_the_server_serves(console):

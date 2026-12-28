@@ -18,6 +18,7 @@ services:
     volumes:
       - ${CACHE_ROOT:-${HOME}}/.cache:/root/.cache
       - ${CACHE_ROOT:-${HOME}}/.aws:/root/.aws:ro
+      - ${CACHE_ROOT:-${HOME}}/.config/pos3:/root/.config/pos3:ro
       - ${CACHE_ROOT:-${HOME}}/.local/share/uv:/root/.local/share/uv
 
     # Set HOME inside container to match the mount expectations
@@ -48,6 +49,7 @@ services:
     volumes:
       - ${CACHE_ROOT:-${HOME}}/.cache:/root/.cache
       - ${CACHE_ROOT:-${HOME}}/.aws:/root/.aws:ro
+      - ${CACHE_ROOT:-${HOME}}/.config/pos3:/root/.config/pos3:ro
       - ${CACHE_ROOT:-${HOME}}/.local/share/uv:/root/.local/share/uv
 
     # Set HOME inside container to match the mount expectations
@@ -175,6 +177,7 @@ services:
     volumes:
       - ${CACHE_ROOT:-${HOME}}/.cache:/root/.cache
       - ${CACHE_ROOT:-${HOME}}/.aws:/root/.aws:ro
+      - ${CACHE_ROOT:-${HOME}}/.config/pos3:/root/.config/pos3:ro
       # Keep image-owned uv interpreters visible; do not mount /root/.local/share/uv here.
 
     # Set HOME inside container to match the mount expectations
@@ -223,6 +226,7 @@ services:
     volumes:
       - ${CACHE_ROOT:-${HOME}}/.cache:/root/.cache
       - ${CACHE_ROOT:-${HOME}}/.aws:/root/.aws:ro
+      - ${CACHE_ROOT:-${HOME}}/.config/pos3:/root/.config/pos3:ro
 
     # Set HOME inside container to match the mount expectations
     environment:
@@ -272,6 +276,7 @@ services:
     volumes:
       - ${CACHE_ROOT:-${HOME}}/.cache:/root/.cache
       - ${CACHE_ROOT:-${HOME}}/.aws:/root/.aws:ro
+      - ${CACHE_ROOT:-${HOME}}/.config/pos3:/root/.config/pos3:ro
     ports:
       - "127.0.0.1:8000:8000"
 
@@ -298,6 +303,7 @@ services:
     volumes:
       - ${CACHE_ROOT:-${HOME}}/.cache:/root/.cache
       - ${CACHE_ROOT:-${HOME}}/.aws:/root/.aws:ro
+      - ${CACHE_ROOT:-${HOME}}/.config/pos3:/root/.config/pos3:ro
       - ${CACHE_ROOT:-${HOME}}/.local/share/uv:/root/.local/share/uv
 
     # Set HOME inside container to match the mount expectations

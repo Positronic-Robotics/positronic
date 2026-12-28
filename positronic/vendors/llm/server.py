@@ -17,11 +17,13 @@ import configuronic as cfn
 from positronic_model_server import server_wire
 
 from pimm.logging import init_logging
+from positronic import telemetry
 from positronic.offboard import server as offboard_server
 from positronic.offboard.server import serve_model
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, PolicyEnd
+from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.processors import ChunkedSchedule, EndOnField, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 from positronic.utils import check_finite_positive
@@ -37,9 +39,10 @@ class _Session:
 
     def __init__(self, policy: LLMPolicy):
         self._resources = ExitStack()
-        self.client = self._resources.enter_context(policy.endpoint.open())
-        self.metadata: dict[str, Any] = {}
-        self.conversation = Conversation(policy, self.metadata.__setitem__)
+        self.request = self._resources.enter_context(policy.endpoint.open())
+        self.log = EpisodeLog()
+        with telemetry.scope(None), telemetry.records_to(self.log):
+            self.conversation = Conversation(policy)
         self.pending: deque[list[dict[str, Any]]] = deque()
         self.end: PolicyEnd | None = None
         self.failure: Exception | None = None
@@ -57,9 +60,12 @@ class LLMModel(Model):
     passes ``decision_timeout`` seconds before its next model call, fails the session, and every later call of the
     session raises. A session writes ``<sessions_dir>/<session_id>.json`` when it ends or fails and when it closes.
     The file holds the policy meta and the values the conversation writes, as the episode of a local run records them.
+    Each answer carries the token usage that the conversation has summed so far.
     A session opens its client, and draws its API key, at its first call. It closes the client when it ends, fails or
     closes.
     """
+
+    independent_sessions = True
 
     def __init__(self, policy: LLMPolicy, sessions_dir: Path, decision_timeout: float):
         check_finite_positive(decision_timeout, 'decision_timeout')
@@ -81,7 +87,7 @@ class LLMModel(Model):
             messages = conversation.request(obs, time.monotonic_ns())
             if isinstance(messages, PolicyEnd):
                 return messages
-            decision = conversation.respond(session.client.request(messages, self._policy.tools))
+            decision = conversation.respond(session.request(messages, self._policy.tools))
             if decision is not None:
                 return conversation.accept(*decision, obs, time.monotonic_ns())
             follow_up = True
@@ -96,7 +102,8 @@ class LLMModel(Model):
             if session.pending:
                 return session.pending.popleft()
             try:
-                decided = self._decide(session, obs)
+                with telemetry.scope(None), telemetry.records_to(session.log):
+                    decided = self._decide(session, obs)
             except Exception as failure:
                 # The outcome latches before the record, so a failed write cannot let a later call ask the API again.
                 session.failure = failure
@@ -116,15 +123,14 @@ class LLMModel(Model):
         return [{policy_keys.END: session.end.value}]
 
     def _settle(self, session_id: str, session: _Session) -> None:
+        session.log.close()
         try:
             self._write(session_id, session)
         finally:
             session.close()
 
     def _write(self, session_id: str, session: _Session) -> None:
-        record = {**self._policy.meta(), **session.metadata, policy_keys.SESSION_ID: session_id}
-        if session.client.api_key_fingerprints:
-            record[policy_keys.API_KEY_FINGERPRINTS] = list(session.client.api_key_fingerprints)
+        record = {**self._policy.meta(), **session.log.statics, policy_keys.SESSION_ID: session_id}
         path = self._sessions_dir / f'{session_id}.json'
         pending = path.with_suffix('.json.tmp')
         pending.write_text(json.dumps(record))
@@ -133,6 +139,10 @@ class LLMModel(Model):
     def end_session(self, session_id: str) -> None:
         if (session := self._sessions.pop(session_id, None)) is not None:
             self._settle(session_id, session)
+
+    def usage(self, session_id: str) -> dict[str, Any] | None:
+        session = self._sessions.get(session_id)
+        return None if session is None else session.log.statics.get(policy_keys.USAGE)
 
     def meta(self) -> dict[str, Any]:
         return self._policy.meta()

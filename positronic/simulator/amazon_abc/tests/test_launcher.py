@@ -1,27 +1,33 @@
 """What the launcher hands its env-server subprocess, and which assets it asks for."""
 
 import re
-import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from positronic.simulator.amazon_abc import launcher
+from positronic.simulator.env_server import launcher as env_launcher
 
 
 @pytest.fixture
 def spawned(monkeypatch):
     """The subprocess environment and the asset commands ``_spawn`` runs, for a platform and a task selection."""
 
-    def build(platform: str, tasks=('put_plastic_bottles_in_bin',)):
+    def build(platform: str, tasks=('put_plastic_bottles_in_bin',), **hook):
         runs: list[list[str]] = []
         captured: dict[str, str] = {}
         monkeypatch.setattr(sys, 'platform', platform)
         monkeypatch.setattr(launcher, 'ensure_pinned_checkout', lambda *args, **kwargs: Path('/abc/src'))
-        monkeypatch.setattr(subprocess, 'run', lambda command, **kwargs: runs.append([str(c) for c in command]))
-        monkeypatch.setattr(subprocess, 'Popen', lambda command, env: captured.update(env))
-        launcher._spawn('localhost', 4242, tasks)
+        stub = SimpleNamespace(
+            run=lambda command, **kwargs: runs.append([str(c) for c in command]),
+            Popen=lambda command, env: captured.update(env, command=command),
+        )
+        # The shared launcher runs the venv and the install.
+        monkeypatch.setattr(launcher, 'subprocess', stub)
+        monkeypatch.setattr(env_launcher, 'subprocess', stub)
+        launcher._spawn('localhost', 4242, tasks, **hook)
         return captured, runs
 
     return build
@@ -64,6 +70,21 @@ def test_a_sweep_over_the_catalogue_downloads_every_package_with_the_robocasa_pa
 def test_named_tasks_leave_the_robocasa_choice_to_their_own_asset_map(spawned):
     _, runs = spawned('linux', tasks=['put_plastic_bottles_in_bin'])
     assert '--sim-robocasa' not in runs[-1]
+
+
+def test_the_server_gets_no_scene_hook_unless_one_is_named(spawned):
+    env, _ = spawned('linux')
+    assert '--scene-hook' not in env['command']
+
+
+def test_a_named_scene_hook_reaches_the_server_with_its_keyword_arguments(spawned):
+    env, _ = spawned('linux', scene_hook='/lib/standing.py:install', scene_hook_kwargs={'bin_kind': 'rig_bin'})
+    assert env['command'][-4:] == [
+        '--scene-hook',
+        '/lib/standing.py:install',
+        '--scene-hook-kwargs',
+        '{"bin_kind": "rig_bin"}',
+    ]
 
 
 def _pins(constraints: Path) -> dict[str, str]:

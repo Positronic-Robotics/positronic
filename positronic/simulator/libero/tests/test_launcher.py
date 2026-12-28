@@ -4,9 +4,9 @@ Nothing here clones LIBERO or spawns it: the checkout and ``Popen`` are stubbed,
 choice ``_spawn`` makes rather than the rendering it leads to.
 """
 
-import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -21,7 +21,7 @@ def spawn_env(monkeypatch):
         captured: dict[str, str] = {}
         monkeypatch.setattr(sys, 'platform', platform)
         monkeypatch.setattr(launcher, '_ensure_libero_src', lambda: Path('/libero/src'))
-        monkeypatch.setattr(subprocess, 'Popen', lambda command, env: captured.update(env))
+        monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(Popen=lambda command, env: captured.update(env)))
         launcher._spawn('localhost', 4242)
         return captured
 

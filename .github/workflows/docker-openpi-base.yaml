@@ -27,27 +27,15 @@ jobs:
   openpi-base:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-    # Two callers on one push wait for each other, so the second finds the build published and skips it.
+    # The jobs of one ref run one at a time, so a job after the first finds the build published and skips it.
+    # The default queue keeps one waiting job. A new job cancels it, and the caller of that job builds no image.
     concurrency:
       group: openpi-base-${{ github.ref }}
+      queue: max
       cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      # The image is about 9 GB compressed, on a CUDA development base.
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/lib/jvm /usr/local/.ghcup \
-            /usr/share/swift /usr/local/share/powershell /usr/local/share/boost /usr/local/share/chromium \
-            /usr/local/lib/node_modules /opt/az /opt/microsoft /opt/google /opt/pipx /usr/lib/google-cloud-sdk \
-            /usr/share/miniconda "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}"
-          docker system prune -af --volumes > /dev/null
-          df -h /
-
-      - name: Build
-        if: ${{ !inputs.push }}
-        run: make -C docker build-openpi-base
 
       - name: Log in to Docker Hub
         if: inputs.push
@@ -55,6 +43,32 @@ jobs:
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Check whether base image is already published
+        id: check
+        run: |
+          if make -C docker check-openpi-base-published; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The image is about 9 GB compressed, on a CUDA development base. Skip cleanup when Docker Hub already holds it.
+      - name: Free disk space
+        if: steps.check.outputs.published != 'true'
+        run: |
+          printf '%s\0' \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/lib/jvm /usr/local/.ghcup \
+            /usr/share/swift /usr/local/share/powershell /usr/local/share/boost /usr/local/share/chromium \
+            /usr/local/lib/node_modules /opt/az /opt/microsoft /opt/google /opt/pipx /usr/lib/google-cloud-sdk \
+            /usr/share/miniconda "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}" \
+            | sudo xargs -0 -P 4 -n 1 rm -rf --
+          docker system prune -af --volumes > /dev/null
+          df -h /
+
+      - name: Build
+        if: ${{ !inputs.push }}
+        run: make -C docker build-openpi-base
 
       # Only main moves `latest`. Any other ref, such as a release tag, pushes the commit tag alone.
       - name: Build and push

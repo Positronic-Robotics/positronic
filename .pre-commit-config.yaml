@@ -20,6 +20,15 @@ repos:
         always_run: true
         pass_filenames: false
         stages: [pre-commit]
+      - id: int-enum-zero
+        name: integer enums keep 0 for INVALID
+        # Reads every tracked module, so takes no filenames. Runs on every commit: a deleted enum is in no
+        # staged file, and its entry must leave the exception list too.
+        entry: uv run --locked python -m utilities.check_int_enum_zero
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit]
       - id: code-complexity
         name: complexity signals (review candidates)
         entry: uv run --locked ruff check --config utilities/code_smells.toml
@@ -102,3 +111,12 @@ repos:
         stages: [post-commit]
         always_run: true
         pass_filenames: false
+
+  # Secret scan of the staged changes, with the rules in .gitleaks.toml
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+        # gitleaks 8.30.1 reads no changes from git output it colors (color.ui or color.diff set to
+        # always), and then passes. Turn git color off for its run.
+        entry: env GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=color.ui GIT_CONFIG_VALUE_0=never GIT_CONFIG_KEY_1=color.diff GIT_CONFIG_VALUE_1=never gitleaks git --pre-commit --redact --staged --verbose

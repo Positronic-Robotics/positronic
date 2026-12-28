@@ -1,4 +1,4 @@
-"""Legacy v1/v2 encoding and robot-command interpretation.
+"""Legacy v2 encoding and robot-command interpretation.
 
 A served command arrives either inside the ``__cmd__`` envelope or as the bare ``to_wire`` mapping at a
 command channel, and nothing but the channel tells that mapping from any other dict.
@@ -18,8 +18,10 @@ from positronic.drivers.roboarm import command
 from positronic.utils.versions import Version
 
 CURRENT_VERSION = ProtocolVersion.V2
-VERSIONS = {version.value: Version(version) for version in (ProtocolVersion.V1, ProtocolVersion.V2)}
+VERSIONS = {ProtocolVersion.V2.value: Version(ProtocolVersion.V2)}
 MESSAGE = 'message'
+# The answer field beside ``result`` that holds the running totals of what the session spent so far.
+USAGE = 'usage'
 
 
 _CMD = b'__cmd__'

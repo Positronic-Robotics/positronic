@@ -23,7 +23,7 @@ OpenPI supports multiple codecs for different use cases:
 - **`ee`**: The primary codec. Handles both training data generation (LeRobot format) and inference (OpenPI format) automatically.
 - **`ee_joints`**: Same as `ee` but includes joint positions in the observation for richer state feedback.
 - **`_traj` variants**: Train on actual robot trajectory instead of commanded targets, with binarized grip signals.
-- **`droid`**: Inference-only codec for pretrained DROID checkpoints. The model predicts per-step joint velocities; the codec scales each into a `JointDelta` command (grip binarized) and the client scheduler executes DROID's 8-step open-loop horizon. The driver applies each delta to the live measured joints (`set_target_joints(st.q + delta)`), reproducing the DROID controller. Serve with `droid` and run inference normally.
+- **`droid`**: Inference-only codec for pretrained DROID checkpoints. The model predicts per-step joint velocities; the codec scales each into a `JointDelta` command (grip binarized) and the client scheduler executes DROID's 8-step open-loop horizon. While the arm moves, the driver applies each delta to the live measured joints (`set_target_joints(st.q + delta)`), reproducing the DROID controller; a Franka arm at rest takes it from the target it settled at (see `JointDelta`). Serve with `droid` and run inference normally.
 - **`droid_jointpos`**: Inference-only codec for openpi's `*_droid_jointpos` checkpoints — the policies RoboLab's leaderboard evaluates. The model emits absolute joint-position chunks; the codec decodes each step into a `JointPosition` command (grip binarized at 0.5) and the client scheduler executes the whole chunk before replanning, matching RoboLab's client cadence (`open_loop_horizon` = the model's `action_horizon`). Serve with `droid_jointpos`.
 
 Both DROID codecs execute each chunk under DROID's impedance gains (`codecs.droid_execution`; see [Control mode](../../policy/codecs/README.md#control-mode)).
@@ -62,6 +62,26 @@ docker compose run --rm -v ~/datasets:/data lerobot-0_3_3-convert convert \
 - `--dataset.codec`: OpenPI codec that defines observation/action encoding (see table above)
 - `--output_dir`: Destination for the converted LeRobot dataset (can be local or `s3://bucket/path`)
 - `--fps`: (Optional) Override frames per second (defaults to codec's `training_fps`)
+
+### Bimanual YAM recordings in the ABC-130k layout
+
+The `yam_abc` [training recipe](recipes.py) writes the columns of the ABC-130k dataset at 30 fps, so that a
+checkpoint trained on ABC-130k can train on your recordings too. It needs recordings that hold the setpoints of
+both arms (`robot_setpoint.{side}.q` and `robot_setpoint.{side}.grip`).
+
+```bash
+docker compose run --rm -v ~/datasets:/data lerobot-convert convert \
+  --dataset=@positronic.cfg.ds.transform \
+  --dataset.base=@positronic.cfg.ds.local \
+  --dataset.base.path=/data/recordings \
+  --dataset.transforms='["@positronic.vendors.openpi.recipes.yam_abc"]' \
+  --output_dir=/data/my_yam_data
+```
+
+- State: per arm, left first, the 6 measured joints and the gripper width (1 is open).
+- Action: the setpoint one frame later, in the same order.
+- Images: each whole view, padded to 224x224.
+- The still time before the first motion and after the last one is cut.
 
 ## 2. Generate Assets
 
@@ -147,6 +167,13 @@ emits absolute `JointPosition` chunks executed at RoboLab's leaderboard cadence 
   speaks the DROID flange. `None` states a checkpoint that speaks joints only. The joint-space pipelines set `None`
   themselves
 - `--model.checkpoint`: (Optional) Specific checkpoint step to load. If omitted, loads the latest checkpoint
+- `--model.license`: Set this only for the exact checkpoint that the terms cover.
+  Supply the agreed identifier as one nonempty string. In a shell, quote the string as in `--model.license='"test-only#1"'`.
+  If the identifier starts with `@`, double the first `@`. For example, `--model.license='"@@terms"'` sends `@terms`.
+  The server sends the string unchanged as `license` in each handshake.
+  By default, the server omits this field. A client cannot set it.
+  [DAgger recordings](../../dagger/README.md) store it as `inference.policy.base.server.license`.
+  The declaration grants no rights.
 - `--model.config_name`: (Optional) OpenPI config name; overrides the pipeline's pairing (base pipelines use `pi05_positronic_lowmem`)
 - `--websocket.served_address.port`: (Optional) WebSocket wire port (default: 8000)
 - `--websocket.served_address=@positronic.offboard.server.socket_at --websocket.served_address.uds=<path>`: (Optional) bind the
@@ -286,10 +313,10 @@ A `droid` server emits `JointDelta` commands; the driver applies each to the liv
 
 ### Subprocess startup timeout
 
-**Problem:** "OpenPI subprocess did not become ready within 300s"
+**Problem:** "OpenPI subprocess did not become ready within 1800.0s"
 
 **Solutions:**
 1. First startup may be slow (model download, loading weights)
 2. Check available GPU memory (OpenPI requires ~8GB VRAM)
-3. Set a larger `max_wait` in the `wait_for_subprocess_ready` call in server.py
+3. The wait is `WARMUP_DEADLINE_S` (`platform_client.policy_container`), the published start deadline of a policy image
 4. Check OpenPI subprocess logs for slow operations

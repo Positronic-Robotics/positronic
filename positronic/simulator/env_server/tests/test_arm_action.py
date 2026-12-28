@@ -1,6 +1,6 @@
 """One arm's wire command as absolute joint targets, checked without any benchmark runtime."""
 
-import logging
+from typing import Any
 
 import numpy as np
 import pytest
@@ -101,16 +101,18 @@ def test_unknown_command_names_the_canonical_contract():
 
 _POSE = np.concatenate([np.zeros(3), np.eye(3).reshape(-1)])
 
+_WELL_FORMED = {
+    protocol.JOINT_POS: {protocol.COMMAND_JOINT_POS: np.zeros(_JOINTS)},
+    protocol.JOINT_DELTA: {protocol.COMMAND_JOINT_DELTA: np.zeros(_JOINTS)},
+    protocol.HOLD: {},
+    protocol.CARTESIAN: {protocol.COMMAND_POSE: _POSE},
+    protocol.CARTESIAN_DELTA: {protocol.COMMAND_DELTA: _POSE},
+}
+
 
 @pytest.mark.parametrize('command_type', protocol.CANONICAL_COMMAND_TYPES)
 def test_every_canonical_command_type_converts_to_joint_targets(command_type):
-    payload = {
-        protocol.JOINT_POS: {protocol.COMMAND_JOINT_POS: np.zeros(_JOINTS)},
-        protocol.JOINT_DELTA: {protocol.COMMAND_JOINT_DELTA: np.zeros(_JOINTS)},
-        protocol.HOLD: {},
-        protocol.CARTESIAN: {protocol.COMMAND_POSE: _POSE},
-        protocol.CARTESIAN_DELTA: {protocol.COMMAND_DELTA: _POSE},
-    }[command_type]
+    payload = _WELL_FORMED[command_type]
 
     target = _action(
         {protocol.COMMAND_TYPE: command_type, **payload},
@@ -143,6 +145,8 @@ def test_every_canonical_command_type_converts_to_joint_targets(command_type):
         ),
         ({protocol.COMMAND_TYPE: protocol.CARTESIAN, protocol.COMMAND_POSE: _POSE}, 'no IK solution'),
         ({protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA, protocol.COMMAND_DELTA: _POSE}, 'no IK solution'),
+        ({protocol.COMMAND_TYPE: protocol.CARTESIAN, protocol.COMMAND_POSE: np.full(12, np.nan)}, 'not finite'),
+        ({protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA, protocol.COMMAND_DELTA: np.full(12, np.inf)}, 'not finite'),
     ],
     ids=[
         'delta too wide',
@@ -151,26 +155,20 @@ def test_every_canonical_command_type_converts_to_joint_targets(command_type):
         'target not finite',
         'pose with no IK solution',
         'pose delta with no IK solution',
+        'pose not finite',
+        'pose delta not finite',
     ],
 )
-def test_a_command_the_env_refuses_holds_the_measured_joints_with_one_warning_that_names_the_arm(
-    command, refusal, caplog
-):
+def test_a_command_the_env_refuses_holds_the_measured_joints_and_gives_the_reason(command, refusal):
     measured = np.arange(_JOINTS, dtype=np.float32)
 
-    target = arm_action.arm_targets(command, measured, ik=lambda *_: None, read_eef=_measured_eef, arm='left')
+    target = arm_action.arm_targets(command, measured, ik=lambda *_: None, read_eef=_measured_eef)
 
     np.testing.assert_array_equal(target.q, measured)
     assert refusal in target.refusal
-    (record,) = caplog.records
-    assert record.levelno == logging.WARNING
-    assert (
-        record.getMessage()
-        == f'{command[protocol.COMMAND_TYPE]} command not applied, the left arm holds: {target.refusal}'
-    )
 
 
-def test_a_command_the_env_accepts_passes_through_with_no_log(caplog):
+def test_a_command_the_env_accepts_passes_through_with_no_refusal():
     q = np.full(_JOINTS, 0.3, dtype=np.float32)
     command = {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: q}
 
@@ -178,4 +176,48 @@ def test_a_command_the_env_accepts_passes_through_with_no_log(caplog):
 
     np.testing.assert_array_equal(target.q, q)
     assert target.refusal is None
-    assert not caplog.records
+
+
+@pytest.mark.parametrize('command_type', protocol.CANONICAL_COMMAND_TYPES)
+def test_an_env_refuses_no_well_formed_command(command_type: str):
+    assert arm_action.refusal({protocol.COMMAND_TYPE: command_type, **_WELL_FORMED[command_type]}, _JOINTS) is None
+
+
+@pytest.mark.parametrize(
+    'command',
+    [
+        {protocol.COMMAND_TYPE: protocol.JOINT_DELTA, protocol.COMMAND_JOINT_DELTA: np.zeros(1)},
+        {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: np.zeros(_JOINTS + 1)},
+        {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: np.full(_JOINTS, np.nan)},
+        {protocol.COMMAND_TYPE: protocol.JOINT_DELTA, protocol.COMMAND_JOINT_DELTA: np.full(_JOINTS, np.inf)},
+        {protocol.COMMAND_TYPE: protocol.CARTESIAN, protocol.COMMAND_POSE: np.full(12, np.nan)},
+        {protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA, protocol.COMMAND_DELTA: np.full(12, np.inf)},
+    ],
+    ids=[
+        'delta too narrow',
+        'target too wide',
+        'target not finite',
+        'delta not finite',
+        'pose not finite',
+        'pose delta not finite',
+    ],
+)
+def test_an_env_that_drives_its_own_controller_refuses_what_the_joint_target_envs_refuse(command: dict[str, Any]):
+    """LIBERO maps a command to its controller with no joint targets, and refuses the commands that ``arm_targets``
+    refuses."""
+    reason = arm_action.refusal(command, _JOINTS)
+
+    assert reason is not None
+    assert (
+        reason == arm_action.arm_targets(command, np.zeros(_JOINTS), ik=lambda *_: None, read_eef=_measured_eef).refusal
+    )
+
+
+@pytest.mark.parametrize('grip', [0.0, 0.4, 1.0])
+def test_an_env_applies_a_finite_wire_grip(grip: float):
+    assert arm_action.applied_grip(np.float32(grip), 0.7) == pytest.approx(grip)
+
+
+@pytest.mark.parametrize('grip', [np.nan, np.inf, -np.inf])
+def test_an_arm_keeps_its_last_grip_on_a_wire_grip_that_is_not_finite(grip: float):
+    assert arm_action.applied_grip(grip, 0.7) == 0.7

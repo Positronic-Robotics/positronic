@@ -1,0 +1,71 @@
+{
+  "episodes_per_endpoint": 10,
+  "cap_per_episode_sec": null,
+  "policy_preset": null,
+  "tote_placement": null,
+  "camera_vantage": null,
+  "external_cameras": {},
+  "clutter": null,
+  "start_pose": null,
+  "request_type": {
+    "type": "private_eval",
+    "org": "acme"
+  },
+  "rig_shape": "franka",
+  "tasks": [
+    {
+      "episodes_per_endpoint": null,
+      "cap_per_episode_sec": null,
+      "policy_preset": null,
+      "tote_placement": null,
+      "camera_vantage": null,
+      "external_cameras": {},
+      "clutter": null,
+      "start_pose": null,
+      "task_id": "eight-spoons-into-grey-tote",
+      "endpoints": null
+    },
+    {
+      "episodes_per_endpoint": 2,
+      "cap_per_episode_sec": null,
+      "policy_preset": null,
+      "tote_placement": null,
+      "camera_vantage": null,
+      "external_cameras": {},
+      "clutter": null,
+      "start_pose": null,
+      "task_id": "marker-in-mug",
+      "endpoints": null
+    }
+  ],
+  "eval": null,
+  "endpoints": [
+    {
+      "episodes_per_endpoint": null,
+      "cap_per_episode_sec": null,
+      "policy_preset": null,
+      "tote_placement": null,
+      "camera_vantage": null,
+      "external_cameras": {},
+      "clutter": null,
+      "start_pose": null,
+      "name": "baseline",
+      "kind": "remote",
+      "wire": "websocket",
+      "address": {
+        "host": "baseline.example",
+        "port": 8000,
+        "path": "/api/v1/session",
+        "query": ""
+      },
+      "provider": null,
+      "spec": null,
+      "image": null,
+      "image_credential": null
+    }
+  ],
+  "alias": "demo",
+  "episodes_total": null,
+  "max_cap_per_episode_sec": null,
+  "transaction_key": "k-1"
+}

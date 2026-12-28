@@ -1,6 +1,9 @@
+import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import pyarrow as pa
@@ -10,8 +13,8 @@ from eval_vocabulary.episode import LEGACY_TIME_COLUMN, TIMELINE_METADATA_KEY
 
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.local_dataset import DiskEpisode, DiskEpisodeWriter
-from positronic.dataset.signal import Kind
-from positronic.dataset.time import Time, TimeBounds
+from positronic.dataset.signal import BackgroundFile, Kind
+from positronic.dataset.time import Time, TimeBounds, covering_grid
 from positronic.dataset.transforms.signals import Join, diff, norm
 from positronic.dataset.vector import (
     RECORDED_TIME,
@@ -23,7 +26,7 @@ from positronic.dataset.vector import (
 )
 from positronic.utils.lazy import LazySequence
 
-from .utils import DummySignal, hold_parquet_writes
+from .utils import DummySignal, hold_parquet_writes, references_a_collector_follows
 
 
 def create_signal(tmp_path, data_timestamps, name='test.parquet'):
@@ -130,6 +133,69 @@ class TestSignalWriterContext:
             w.append(2, Time(**{RECORDED_TIME: 2000}))
 
 
+class TestSignalWriterNumberTypes:
+    @pytest.mark.parametrize(
+        ('first', 'later', 'recorded_type'),
+        [
+            (np.full(3, 0.25, dtype=np.float32), np.full(3, 0.5), pa.list_(pa.float32())),
+            (np.full(3, 0.25), np.full(3, 0.5, dtype=np.float32), pa.list_(pa.float64())),
+            (np.arange(3, dtype=np.int64), np.arange(3, dtype=np.int32), pa.list_(pa.int64())),
+            (np.float32(0.25), 0.5, pa.float32()),
+            (0.25, np.float32(0.5), pa.float64()),
+            (np.int8(1), 2, pa.int8()),
+        ],
+        ids=[
+            'float64_after_float32',
+            'float32_after_float64',
+            'int32_after_int64',
+            'float_after_np_float32',
+            'np_float32_after_float',
+            'int_after_np_int8',
+        ],
+    )
+    def test_a_later_value_of_the_same_kind_records_in_the_type_of_the_first(
+        self, tmp_path, first, later, recorded_type
+    ):
+        path = write_data(tmp_path, [(first, 1000), (later, 2000)])
+
+        column = pq.read_table(path).column(VALUE_COLUMN)
+        assert column.type == recorded_type
+        assert column.to_pylist() == [np.asarray(first).tolist(), np.asarray(later).tolist()]
+
+    @pytest.mark.parametrize(
+        ('first', 'later'),
+        [
+            (1, 0.5),
+            (np.arange(3), np.full(3, 0.5)),
+            (np.full(3, 0.5), np.arange(3)),
+            (np.arange(3, dtype=np.int8), np.array([1, 2, 300])),
+            (np.int8(1), 300),
+            (np.arange(3), np.arange(3, dtype=np.uint8)),
+            (True, 1),
+            (0.5, 'a'),
+            (np.full(3, 0.5), 0.5),
+            (0.5, np.full(3, 0.5)),
+        ],
+        ids=[
+            'float_after_int',
+            'float_array_after_int_array',
+            'int_array_after_float_array',
+            'int_out_of_range_of_int8',
+            'int_out_of_range_of_np_int8',
+            'unsigned_after_signed',
+            'int_after_bool',
+            'str_after_float',
+            'scalar_after_array',
+            'array_after_scalar',
+        ],
+    )
+    def test_a_later_value_of_another_kind_raises(self, tmp_path, first, later):
+        with SimpleSignalWriter(tmp_path / 'sig.parquet') as writer:
+            writer.append(first, Time(**{RECORDED_TIME: 1000}))
+            with pytest.raises(ValueError, match='expected'):
+                writer.append(later, Time(**{RECORDED_TIME: 2000}))
+
+
 @pytest.fixture
 def chunk_writer():
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -198,6 +264,14 @@ class TestSignalWriterChunking:
         for i, (value, ts) in enumerate(signal):
             np.testing.assert_array_equal(value, np.array([i, -i], dtype=np.float32))
             assert ts == Time(world=10 * i, wall=1000 + i)
+
+    def test_a_pending_row_adds_one_reference_for_a_collector_pass_to_follow(self, tmp_path: Path):
+        rows = 1000
+        with SimpleSignalWriter(tmp_path / 'signal.parquet') as writer:
+            for i in range(rows):
+                writer.append(np.array([i, -i], dtype=np.float32), Time(world=10 * i, wall=1000 + i, step=i))
+            # The value of each row stays; its times add nothing that a pass follows.
+            assert references_a_collector_follows(vars(writer)) < 2 * rows
 
 
 def _fail_parquet_writes(monkeypatch):
@@ -301,6 +375,85 @@ class TestSignalWriterChunkWrite:
         assert not path.exists()
         with pytest.raises(RuntimeError, match='aborted'):
             writer.append(3, Time(**{RECORDED_TIME: 3}))
+
+
+class TestBackgroundFile:
+    BLOCKS = [bytes([i]) * 100_000 for i in range(20)]
+
+    @pytest.fixture
+    def pipe(self, tmp_path: Path) -> Iterator[tuple[Path, BinaryIO]]:
+        """A path whose writes stand still until the test reads or closes the other end."""
+        path = tmp_path / 'pipe'
+        os.mkfifo(path)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as reader:
+            os.set_blocking(reader.fileno(), True)
+            yield path, reader
+
+    def test_write_returns_while_the_disk_stands_still_and_close_waits_for_every_byte(
+        self, pipe: tuple[Path, BinaryIO], chunk_writer: ThreadPoolExecutor
+    ):
+        path, reader = pipe
+        file = BackgroundFile(path)
+        for block in self.BLOCKS:
+            assert file.write(block) == len(block)
+        closing = chunk_writer.submit(file.close)
+        with pytest.raises(TimeoutError):
+            closing.result(timeout=0.2)
+
+        assert reader.read() == b''.join(self.BLOCKS)
+        closing.result(timeout=5)
+        file.raise_error()
+
+    def test_write_waits_while_the_limit_of_bytes_waits_for_the_disk(
+        self, pipe: tuple[Path, BinaryIO], chunk_writer: ThreadPoolExecutor
+    ):
+        path, reader = pipe
+        file = BackgroundFile(path, max_waiting_bytes=4 * len(self.BLOCKS[0]))
+        accepted = []
+
+        def write_all():
+            for block in self.BLOCKS:
+                file.write(block)
+                accepted.append(block)
+            file.close()
+
+        writing = chunk_writer.submit(write_all)
+        with pytest.raises(TimeoutError):
+            writing.result(timeout=0.5)
+        assert len(accepted) <= 4
+
+        assert reader.read() == b''.join(self.BLOCKS)
+        writing.result(timeout=5)
+
+    def test_a_write_after_a_seek_replaces_the_bytes_there(self, tmp_path: Path):
+        with BackgroundFile(tmp_path / 'file') as file:
+            file.write(b'size mdat')
+            file.seek(0)
+            file.write(b'1234')
+            assert file.tell() == 4
+            file.seek(9)
+            file.write(b' end')
+        assert (tmp_path / 'file').read_bytes() == b'1234 mdat end'
+
+    def test_a_file_with_no_write_leaves_no_file(self, tmp_path: Path):
+        BackgroundFile(tmp_path / 'file').close()
+        assert not (tmp_path / 'file').exists()
+
+    def test_a_failed_write_frees_a_write_that_waits_and_keeps_its_error(
+        self, pipe: tuple[Path, BinaryIO], chunk_writer: ThreadPoolExecutor
+    ):
+        path, reader = pipe
+        file = BackgroundFile(path, max_waiting_bytes=1)
+        file.write(self.BLOCKS[0])
+        waiting = chunk_writer.submit(file.write, self.BLOCKS[1])
+        with pytest.raises(TimeoutError):
+            waiting.result(timeout=0.2)
+
+        reader.close()
+        waiting.result(timeout=5)
+        file.close()
+        with pytest.raises(BrokenPipeError):
+            file.raise_error()
 
 
 class TestVectorInterface:
@@ -494,6 +647,37 @@ class TestCoreSignalTime:
         ]
         with pytest.raises(ValueError):
             sig_simple.time[[Time(**{RECORDED_TIME: t}) for t in [3000, 1000, 3000]]]
+
+    def test_a_covering_grid_keeps_the_last_record_that_is_between_two_times_of_the_grid(self, sig_simple):
+        grid = covering_grid(
+            Time(**{RECORDED_TIME: 1000}), Time(**{RECORDED_TIME: 5000}), Time(**{RECORDED_TIME: 1500})
+        )
+        assert list(sig_simple.time[grid]) == [
+            (10, Time(**{RECORDED_TIME: 1000})),
+            (20, Time(**{RECORDED_TIME: 2500})),
+            (40, Time(**{RECORDED_TIME: 4000})),
+            (50, Time(**{RECORDED_TIME: 5500})),
+        ]
+
+    def test_a_covering_grid_reaches_the_finish_on_each_timeline(self):
+        grid = covering_grid(Time(a=0, b=0), Time(a=10, b=100), Time(a=10, b=10))
+        assert len(grid) == 11 and grid[10] == Time(a=100, b=100)
+
+    def test_a_covering_grid_refuses_a_step_of_0_on_a_timeline_that_must_move(self):
+        with pytest.raises(ValueError, match='A step of 0'):
+            covering_grid(Time(a=0, b=0), Time(a=10, b=100), Time(a=10, b=0))
+
+    def test_a_covering_grid_refuses_a_finish_or_a_step_on_other_timelines(self):
+        with pytest.raises(ValueError, match='same timeline names'):
+            covering_grid(Time(a=0), Time(a=10, b=100), Time(a=10))
+        with pytest.raises(ValueError, match='same timeline names'):
+            covering_grid(Time(a=0), Time(a=10), Time(a=10, b=10))
+
+    def test_a_covering_grid_ends_at_the_finish_when_the_finish_is_on_the_grid(self, sig_simple):
+        grid = covering_grid(
+            Time(**{RECORDED_TIME: 1000}), Time(**{RECORDED_TIME: 5000}), Time(**{RECORDED_TIME: 1000})
+        )
+        assert [time[RECORDED_TIME] for time in grid] == [1000, 2000, 3000, 4000, 5000]
 
 
 class TestCoreSignalViews:

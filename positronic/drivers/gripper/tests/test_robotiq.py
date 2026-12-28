@@ -5,6 +5,7 @@ import logging
 from enum import Enum, auto
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 import pimm
@@ -13,7 +14,7 @@ from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.gripper import robotiq
 from positronic.drivers.gripper.robotiq import Activation, Fingers
 from positronic.drivers.roboarm.tests.fakes import StopFlag
-from positronic.drivers.utils import RecoveryOutcome
+from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 ACTIVATION_READS = 3
@@ -292,6 +293,21 @@ def test_speed_and_force_reach_their_own_bytes(monkeypatch):
     assert bus.writes[-1][2] == 10 << 8 | 200
 
 
+def test_the_position_request_follows_a_streamed_grip_in_proportion(monkeypatch: pytest.MonkeyPatch):
+    bus, clock = FakeBus(), MockClock()
+    _, requests, loop = _driven(monkeypatch, bus, clock)
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+
+    asked = []
+    for grip in sweep:
+        requests.push(float(grip))
+        _pump(loop, clock, 1)
+        asked.append(bus.writes[-1][1])
+
+    np.testing.assert_allclose(asked, sweep * 255, rtol=0, atol=1)  # the register holds whole counts
+
+
 def _readier(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[None, None]:
     """A caller on ``driver.ready``, wired for a test that pumps the driver's generator itself."""
     caller = pimm.calls.ControlSystemCaller[None, None](driver)
@@ -299,9 +315,9 @@ def _readier(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[
     return caller
 
 
-def _mover(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[float, None]:
+def _mover(world: pimm.World, driver: robotiq.Robotiq2F) -> pimm.calls.Caller[float, MoveStatus]:
     """A caller on ``driver.sync_move``, wired for a test that pumps the driver's generator itself."""
-    caller = pimm.calls.ControlSystemCaller[float, None](driver)
+    caller = pimm.calls.ControlSystemCaller[float, MoveStatus](driver)
     wire_call(world, caller, driver.sync_move)
     return caller
 
@@ -348,7 +364,7 @@ def test_a_ready_or_recover_call_reactivates_a_gripper_held_for_fingers_bound_sh
 
     move = mover(0.0)
     _pump(loop, clock, 20)
-    assert move.result() is None
+    assert move.result() is MoveStatus.ARRIVED
     assert bus.position == 0
 
 
@@ -660,3 +676,35 @@ def test_an_error_that_is_not_the_bus_ends_the_run(monkeypatch):
 
     with pytest.raises(ValueError, match='a bug in the driver'):
         _pump(loop, clock, 1)
+
+
+def test_the_gripper_emits_the_apertures_of_its_fingers_and_of_its_request(monkeypatch: pytest.MonkeyPatch):
+    clock, moves = MockClock(), RecordingEmitter()
+    driver, requests, loop = _driven(monkeypatch, FakeBus(), clock)
+    driver.move._bind(moves, clock=clock)
+    requests.push(1.0)
+    _pump(loop, clock, 20)
+    emitted = [move for _, move in moves.emitted]
+    first, last = next(move for move in emitted if move.commanded == 0.0), emitted[-1]
+    assert first.measured > 0.5
+    assert last.commanded == 0.0
+    assert last.measured == pytest.approx(1.0 - SHUT / 255)
+
+
+def test_an_activation_and_a_lost_gripper_emit_no_move(monkeypatch: pytest.MonkeyPatch, world: pimm.World):
+    clock, moves, bus = MockClock(), RecordingEmitter(), FakeBus()
+    driver, _, loop = _driven(monkeypatch, bus, clock)
+    driver.move._bind(moves, clock=clock)
+    recover = pimm.calls.ControlSystemCaller[None, RecoveryOutcome](driver)
+    wire_call(world, recover, driver.recover)
+    _pump(loop, clock, 2)
+    emitted = len(moves.emitted)
+    assert emitted > 0
+    bus.completes = False
+    recover(None)
+    _pump(loop, clock, 20)
+    assert len(moves.emitted) <= emitted + 1
+    emitted = len(moves.emitted)
+    bus.raises = OSError('the port went away')
+    _pump(loop, clock, 20)
+    assert len(moves.emitted) == emitted

@@ -6,10 +6,11 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from http import HTTPStatus
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
-from positronic_wire import roboarena, wire
+from positronic_wire import roboarena, websocket, wire
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError, InvalidHandshake, InvalidStatus
 from websockets.http11 import Response
@@ -26,7 +27,7 @@ def _refused_upgrade(status: HTTPStatus) -> InvalidStatus:
 @pytest.fixture
 def opened(monkeypatch) -> Iterator[MagicMock]:
     """Stands in for the socket a probe opens, so the handshake a test patches runs on it."""
-    with patch('positronic_wire.roboarena.connected_socket') as connected_socket:
+    with patch('positronic_wire.websocket.connected_socket') as connected_socket:
         yield connected_socket
 
 
@@ -141,12 +142,19 @@ def test_a_probe_of_a_port_nothing_answers_on_is_no_answer():
     )
 
 
+def test_a_probe_asks_the_proxy_that_the_environment_names(proxy_named_in):
+    tunnels = proxy_named_in('http_proxy', {})
+    address = roboarena.RoboarenaAddress('policy-box.invalid', 8000)
+    assert roboarena.RoboarenaClientWire().probe(address, None, 5.0) is wire.Refusal.SILENT
+    assert tunnels == ['policy-box.invalid:8000']
+
+
 def test_a_probe_whose_name_lookup_outlasts_the_timeout_is_no_answer_in_time(monkeypatch):
     def slow_lookup(*_args, **_kwargs):
         time.sleep(3.0)
         raise socket.gaierror(socket.EAI_AGAIN, 'Temporary failure in name resolution')
 
-    monkeypatch.setattr(socket, 'getaddrinfo', slow_lookup)
+    monkeypatch.setattr(websocket, 'socket', SimpleNamespace(**(vars(socket) | {'getaddrinfo': slow_lookup})))
     started = time.monotonic()
     assert roboarena.RoboarenaClientWire().probe(_ADDRESS, None, 0.3) is wire.Refusal.SILENT
     assert time.monotonic() - started < 2.0, 'the timeout did not cover the lookup'

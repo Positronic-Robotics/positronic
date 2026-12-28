@@ -1,10 +1,15 @@
+import io
+import os
+import queue
+import threading
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from enum import Enum
 from functools import cached_property
-from typing import Any, Generic, Protocol, TypeAlias, TypeVar, final, overload, runtime_checkable
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeAlias, TypeVar, final, overload, runtime_checkable
 
 import numpy as np
 from eval_vocabulary.episode import TIMELINE_METADATA_KEY as TIMELINE_METADATA_KEY
@@ -12,6 +17,9 @@ from eval_vocabulary.episode import TIMELINE_METADATA_KEY as TIMELINE_METADATA_K
 from positronic.utils.lazy import LazySequence
 
 from .time import Time, TimeBounds, TimeGrid, validate_queries, validate_timelines
+
+if TYPE_CHECKING:
+    from _typeshed import ReadableBuffer
 
 TIMELINES_KEY = 'timelines'
 
@@ -379,6 +387,126 @@ class SignalWriter(AbstractContextManager, ABC, Generic[T]):
 
     @abstractmethod
     def abort(self) -> None: ...
+
+
+class EncodeThread(Generic[T]):
+    """A thread of a signal writer that calls ``handle`` on each item, then ``finish`` once when ``stop`` comes."""
+
+    def __init__(self, name: str, handle: Callable[[T], None], finish: Callable[[], None] = lambda: None):
+        self._handle = handle
+        self._finish = finish
+        # The bound makes ``put`` wait when the thread falls behind.
+        self._items: queue.Queue[T | None] = queue.Queue(maxsize=8)
+        self.error: Exception | None = None
+        self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
+        self._thread.start()
+
+    def put(self, item: T) -> None:
+        self._items.put(item)
+
+    def stop(self) -> None:
+        """Wait until the thread handled every item and called ``finish``. The thread error is in ``error``."""
+        self._items.put(None)
+        self._thread.join()
+
+    def _loop(self) -> None:
+        item: T | None = None
+        try:
+            while (item := self._items.get()) is not None:
+                self._handle(item)
+            self._finish()
+        except Exception as e:
+            self.error = e
+            # Drain until the stop sentinel, so a blocked ``put`` unblocks. A failed ``finish`` already took it.
+            if item is not None:
+                while self._items.get() is not None:
+                    pass
+
+
+# The encoded data of one file that can wait for the disk: 35 s at 30 frames/s and 62 KiB a frame.
+MAX_WAITING_BYTES = 64 * 2**20
+
+
+class BackgroundFile(io.RawIOBase):
+    """A new file that a thread of its own writes, so ``write`` returns while the disk stands still.
+
+    ``write`` waits only while ``max_waiting_bytes`` or more wait for the disk. The first ``write`` creates the file.
+    After a failed write the file drops all later data, and ``raise_error`` raises the error.
+    """
+
+    def __init__(self, path: Path, max_waiting_bytes: int = MAX_WAITING_BYTES):
+        super().__init__()
+        self.name = str(path)  # PyAV picks the container format from it.
+        self._path = path
+        self._max_waiting_bytes = max_waiting_bytes
+        self._position = 0
+        self._blocks: queue.SimpleQueue[tuple[int, bytes] | None] = queue.SimpleQueue()
+        self._waiting_bytes = 0
+        self._error: Exception | None = None
+        # Guards the two fields above. A holder changes one of them and does no I/O.
+        self._changed = threading.Condition()
+        self._thread: threading.Thread | None = None
+
+    def writable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self._position
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET, /) -> int:
+        if whence != os.SEEK_SET:
+            raise io.UnsupportedOperation('A BackgroundFile seeks only from the start of the file')
+        self._position = offset
+        return offset
+
+    def write(self, data: 'ReadableBuffer', /) -> int:
+        block = bytes(data)
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._write_blocks, name=f'write:{self._path.name}', daemon=True)
+            self._thread.start()
+        with self._changed:
+            self._changed.wait_for(lambda: self._error is not None or self._waiting_bytes < self._max_waiting_bytes)
+            if self._error is None:
+                self._waiting_bytes += len(block)
+                self._blocks.put((self._position, block))
+        self._position += len(block)
+        return len(block)
+
+    def close(self) -> None:
+        """Wait until the thread wrote all the data and closed the file."""
+        if self.closed:
+            return
+        super().close()
+        if self._thread is not None:
+            self._blocks.put(None)
+            self._thread.join()
+
+    def raise_error(self) -> None:
+        if self._error is not None:
+            raise self._error
+
+    def _write_blocks(self) -> None:
+        try:
+            with self._path.open('wb', buffering=0) as file:
+                end = 0
+                while (block := self._blocks.get()) is not None:
+                    position, data = block
+                    if position != end:
+                        file.seek(position)
+                    pending = memoryview(data)
+                    while pending:
+                        pending = pending[file.write(pending) :]
+                    end = position + len(data)
+                    with self._changed:
+                        self._waiting_bytes -= len(data)
+                        self._changed.notify()
+        except Exception as e:
+            with self._changed:
+                self._error = e
+                self._changed.notify()
 
 
 @runtime_checkable

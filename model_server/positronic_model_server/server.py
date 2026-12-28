@@ -17,7 +17,7 @@ from uuid import uuid4
 
 from positronic_wire import wire
 
-from . import keys, protocol, serialization, server_wire, spec
+from . import keys, protocol, serialization, server_wire, spec, termination
 
 logger = logging.getLogger(__name__)
 T = TypeVar('T')
@@ -27,7 +27,8 @@ class Session(ABC):
     """A prepared, warm session that owns its state while sharing loaded weights.
 
     ``close`` releases that state. ``output_images`` selects result values for JPEG serialization.
-    ``max_in_flight`` bounds the client's outstanding calls and worker count.
+    ``max_in_flight`` bounds the client's outstanding calls and worker count for a client stack that keeps no state
+    between encodes. The client runs a stack that keeps such state one call at a time.
     """
 
     def __init__(
@@ -64,13 +65,15 @@ class Model(ABC):
     resolved values, validates their model-specific meaning and returns only once that session is warm.
     A preparation that waits for an event outside the server, such as a person, watches
     ``preparation_cancelled`` and raises ``PreparationCancelled`` when it is set. A preparation that
-    raises must release any resources it acquired before returning a session.
+    raises must release any resources it acquired before returning a session. ``session_purpose`` holds
+    only during ``prepare_session``, and a model that has no use for it ignores it.
     """
 
     def __init__(self, *, parameters: dict[str, Any] | None = None, metadata: dict[str, Any] | None = None):
         self.parameters = {} if parameters is None else parameters
         self.metadata = {} if metadata is None else metadata
         self._preparation_cancelled = threading.Event()
+        self._session_purpose: str | None = None
 
     @property
     def preparation_cancelled(self) -> threading.Event:
@@ -78,8 +81,15 @@ class Model(ABC):
         server stops. The server gives each preparation its own event."""
         return self._preparation_cancelled
 
+    @property
+    def session_purpose(self) -> str | None:
+        """The session purpose of the session that ``prepare_session`` prepares. ``None`` when the client named none,
+        and outside a preparation."""
+        return self._session_purpose
+
     @abstractmethod
-    def prepare_session(self, params: dict[str, Any]) -> Session: ...
+    def prepare_session(self, params: dict[str, Any], /, *args: Any, **kwargs: Any) -> Session:
+        """Prepare this run with its resolved URL parameters and the arguments supplied by its caller."""
 
     def close(self) -> None:
         """Release the model's resources after its sessions finish."""
@@ -105,13 +115,21 @@ class ModelServer:
     WAITING_INTERVAL_SEC = 5.0
 
     def __init__(
-        self, load_model: Callable[[], Model], *, idle_timeout_min: float | None = None, auth_token: str | None = None
+        self,
+        load_model: Callable[[], Model],
+        *,
+        idle_timeout_min: float | None = None,
+        auth_token: str | None = None,
+        argument_timeout_sec: float = 30,
     ):
         if auth_token is not None and not (auth_token and all('!' <= c <= '~' for c in auth_token)):
             raise ValueError('auth_token must be non-empty printable ASCII without spaces; pass None to serve open')
         if idle_timeout_min is not None and not 0 < idle_timeout_min < math.inf:
             raise ValueError('idle_timeout_min must be positive and finite, or None')
         self._load_model = load_model
+        if not 0 < argument_timeout_sec < math.inf:
+            raise ValueError('argument_timeout_sec must be positive and finite')
+        self._argument_timeout_sec = argument_timeout_sec
         self._auth_token = auth_token
         self._idle_seconds = None if idle_timeout_min is None else idle_timeout_min * 60
         self._model: Model | None = None
@@ -195,8 +213,7 @@ class ModelServer:
     ) -> None:
         """Run ``prepare`` and send a waiting status each interval, until it ends or ``received`` finds the opener gone.
 
-        The client sends nothing before ready, so ``received`` ends early only when the opener leaves. A message
-        that a client sends early stays in ``received`` as the first request.
+        A disconnect during preparation wakes ``received``. An early observation stays in it as the first request.
         """
         pending = asyncio.create_task(self._call(prepare))
         watched: set[asyncio.Future] = {pending, received}
@@ -220,13 +237,25 @@ class ModelServer:
             raise
         await pending
 
+    async def _receive_arguments(self, conn: server_wire.ServerConnection) -> bytes | None:
+        if conn.headers.get(wire.SESSION_ARGUMENTS_HEADER) != wire.SESSION_ARGUMENTS_VALUE:
+            return None
+        try:
+            async with asyncio.timeout(self._argument_timeout_sec):
+                return await conn.receive()
+        except TimeoutError as error:
+            raise TimeoutError('Timed out waiting for session arguments') from error
+
     @asynccontextmanager
     async def _prepared_session(
-        self, conn: server_wire.ServerConnection, params: dict[str, Any]
-    ) -> AsyncIterator[tuple[Session, asyncio.Task[bytes]]]:
-        """The prepared session, and the receive of its first request."""
+        self, conn: server_wire.ServerConnection
+    ) -> AsyncIterator[tuple[Session, asyncio.Task[bytes], dict[str, Any]]]:
+        """The warm session, the receive of its first request, and the parameters used for preparation."""
         model = self._model
         assert model is not None
+        opening = await self._receive_arguments(conn)
+        requested = spec.parse_params(conn.query_params)
+        params = spec.resolve_params(model.parameters, requested)
         session: Session | None = None
         cancelled = threading.Event()
 
@@ -235,16 +264,28 @@ class ModelServer:
             # The opener can leave while its preparation waits for the worker.
             if cancelled.is_set():
                 return
-            # Preparations run one at a time on the worker, so the event is this preparation's for its whole call.
-            model._preparation_cancelled = cancelled
-            session = model.prepare_session(json.loads(json.dumps(params, allow_nan=False)))
+            args, kwargs = [], {}
+            if opening is not None:
+                match serialization.deserialise(opening):
+                    case {protocol.ARGS: list() as args, protocol.KWARGS: dict() as kwargs}:
+                        pass
+                    case _:
+                        raise ValueError('Expected session arguments as an args array and a kwargs map')
+            # Preparations run one at a time on the worker, so the event and the purpose are this preparation's for its
+            # whole call.
+            model._preparation_cancelled, model._session_purpose = cancelled, conn.session_purpose
+            try:
+                session = model.prepare_session(json.loads(json.dumps(params, allow_nan=False)), *args, **kwargs)
+            finally:
+                model._session_purpose = None
             spec.validate(session.client_stack)
 
         received = asyncio.create_task(conn.receive())
         try:
             await self._prepare(conn, prepare, cancelled, received)
             assert session is not None
-            yield session, received
+            opening = None
+            yield session, received, {keys.SESSION_PARAMS: requested, keys.EFFECTIVE_PARAMS: params}
         finally:
             # A receive that failed with no one to await it is retrieved here, so asyncio does not log it as lost.
             if not received.cancel() and not received.cancelled():
@@ -255,17 +296,14 @@ class ModelServer:
     async def _exchange_session(self, conn: server_wire.ServerConnection) -> None:
         model = self._model
         assert model is not None
-        requested = spec.parse_params(conn.query_params)
-        params = spec.resolve_params(model.parameters, requested)
         session_id = uuid4().hex
-        async with self._prepared_session(conn, params) as (session, received):
+        async with self._prepared_session(conn) as (session, received, parameters):
             metadata = {
                 **conn.served_address.meta,
                 **model.metadata,
                 **session.metadata,
                 keys.LOCAL_STACK: session.client_stack,
-                keys.SESSION_PARAMS: requested,
-                keys.EFFECTIVE_PARAMS: params,
+                **parameters,
                 keys.MODEL_SERVER_VERSION: version('positronic-model-server'),
             }
             await conn.send(
@@ -363,12 +401,15 @@ class ModelServer:
             raise failures[0]
 
     def serve(self, wires: Sequence[server_wire.Wire], on_ready: Callable[[], None] | None = None) -> None:
-        """Load and warm once, then serve until shutdown, idle expiry, or a transport ends."""
+        """Load and warm once, then serve until shutdown, SIGTERM, idle expiry, or a transport ends."""
         if not wires:
             raise ValueError('At least one transport is required')
         if self._worker is not None:
             raise RuntimeError('This server is already running')
-        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='model') as worker:
+        with (
+            termination.sigterm_calls(self.shutdown),
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix='model') as worker,
+        ):
             self._worker = worker
             try:
                 asyncio.run(self._run(wires, on_ready))

@@ -6,12 +6,17 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import psutil
 import pynvml
 import pytest
+from opentelemetry import trace as otel
 from opentelemetry.sdk.trace import TracerProvider as SdkTracerProvider
 from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 
@@ -119,9 +124,188 @@ def test_scoped_spans_nest_without_an_episode_anchor(tmp_path):
     assert spans['outside'].parent_id is None
 
 
+def test_named_attributes_follow_the_nearest_matching_scope(tmp_path: Path):
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'named'):
+        with telemetry.span('call'):
+            with telemetry.span('call'), telemetry.span('intermediate'):
+                telemetry.set_span_attrs('call', inner=1)
+                telemetry.set_span_attrs('missing', ignored=1)
+            telemetry.set_span_attrs('call', outer=2)
+    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, HARNESS_PROCESS)))
+    [outer] = [s for s in spans if s.parent_id is None]
+    [inner] = [s for s in spans if s.parent_id == outer.span_id]
+    [intermediate] = [s for s in spans if s.name == 'intermediate']
+    assert outer.attrs == {'outer': 2}
+    assert inner.attrs == {'inner': 1}
+    assert intermediate.attrs == {}
+
+
+class _Recorder:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, Any]] = []
+        self.statics: dict[str, Any] = {}
+
+    def append(self, name: str, value: Any, *, lossless: bool = False) -> None:
+        self.events.append((name, value))
+
+    def set_static(self, name: str, value: Any) -> None:
+        self.statics[name] = value
+
+
+@pytest.mark.parametrize('level', list(telemetry.Level))
+def test_records_keep_the_same_series_with_or_without_step_spans(tmp_path: Path, level: telemetry.Level):
+    recorder = _Recorder()
+
+    @telemetry.instrument(scope='model')
+    def predict(value: int) -> None:
+        telemetry.append('prediction', value)
+
+    @telemetry.instrument(profile=telemetry.Level.STEP, scope='base')
+    def decide() -> Generator[None, int, None]:
+        telemetry.append('start', 1)
+        try:
+            value = yield
+            while True:
+                predict(value)
+                value = yield
+        finally:
+            telemetry.append('stop', 1)
+
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'scopes', level=level):
+        with telemetry.records_to(recorder), telemetry.scope('dagger'):
+            run = decide()
+            next(run)
+            run.send(2)
+            telemetry.append('between', 3)
+            run.send(4)
+            run.close()
+            telemetry.append('after', 5)
+    assert recorder.events == [
+        ('dagger.base.start', 1),
+        ('dagger.base.model.prediction', 2),
+        ('dagger.between', 3),
+        ('dagger.base.model.prediction', 4),
+        ('dagger.base.stop', 1),
+        ('dagger.after', 5),
+    ]
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, HARNESS_PROCESS))
+    expected = [('decide', 'dagger.base')] * 2 if level == telemetry.Level.STEP else []
+    assert [(s.name, s.attrs[telemetry.ATTR_SCOPE]) for s in spans] == expected
+
+
+def test_one_recorder_receives_series_and_static_values_under_the_same_scope():
+    recorder = _Recorder()
+    with telemetry.records_to(recorder), telemetry.scope('base'):
+        telemetry.set_static('plan', 1)
+        with telemetry.scope('model'):
+            with telemetry.records_to(None):
+                telemetry.set_static('disabled', 2)
+            telemetry.append('plan', 3)
+            telemetry.set_static('plan', 4)
+    telemetry.set_static('plan', 5)
+    assert recorder.statics == {'base.plan': 1, 'base.model.plan': 4}
+    assert recorder.events == [('base.model.plan', 3)]
+
+
+def test_a_root_scope_preserves_the_recorder_and_restores_the_outer_path():
+    recorder = _Recorder()
+    with telemetry.records_to(recorder), telemetry.scope('caller'):
+        with telemetry.scope(None):
+            telemetry.set_static('calls', 1)
+            with telemetry.scope('model'):
+                telemetry.append('prediction', 2)
+        telemetry.append('done', True)
+    assert recorder.statics == {'calls': 1}
+    assert recorder.events == [('model.prediction', 2), ('caller.done', True)]
+
+
+def test_scoped_recording_without_profiling_restores_the_parent_after_throw():
+    recorder = _Recorder()
+
+    @telemetry.instrument(scope='worker')
+    def work() -> Generator[None, None, None]:
+        try:
+            yield
+        except ValueError:
+            telemetry.append('failed', True)
+            raise
+
+    with telemetry.records_to(recorder):
+        run = work()
+        next(run)
+        with pytest.raises(ValueError, match='bad input'):
+            run.throw(ValueError('bad input'))
+        with telemetry.records_to(None):
+            telemetry.append('disabled', True)
+        telemetry.append('done', True)
+    telemetry.append('unbound', True)
+    assert recorder.events == [('worker.failed', True), ('done', True)]
+
+
+def test_instrument_times_calls_and_generator_resumptions_but_not_suspension(tmp_path: Path):
+    @telemetry.instrument(profile=telemetry.Level.CALL)
+    def increment(value: int) -> int:
+        return value + 1
+
+    @telemetry.instrument(profile=telemetry.Level.CALL)
+    def counter() -> Generator[str, int, int]:
+        value = yield 'ready'
+        yield str(increment(value))
+        return value
+
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'trace'):
+        run = counter()
+        assert next(run) == 'ready'
+        assert run.send(2) == '3'
+        with telemetry.span('between'):
+            pass
+        with pytest.raises(StopIteration) as done:
+            run.send(0)
+        assert done.value.value == 2
+    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, HARNESS_PROCESS)))
+    first, last = sorted((s for s in spans if s.name == 'counter'), key=lambda s: s.start_ns)
+    [child] = [s for s in spans if s.name == 'increment']
+    [between] = [s for s in spans if s.name == 'between']
+    assert child.parent_id == first.span_id
+    assert between.parent_id is None
+    assert first.end_ns <= between.start_ns <= between.end_ns <= last.start_ns
+
+
+def test_instrument_names_an_inherited_method_for_the_concrete_instance():
+    class Base:
+        @telemetry.instrument(profile=telemetry.Level.STEP)
+        def run(self) -> Generator[int, int, None]:
+            value = yield 0
+            yield value
+
+    class DerivedProcessor(Base):
+        pass
+
+    names: list[str] = []
+    with telemetry.timings_to(lambda name, *_: names.append(name)):
+        for processor in (Base(), DerivedProcessor()):
+            run = processor.run()
+            assert next(run) == 0
+            assert run.send(1) == 1
+            run.close()
+    assert names == ['base', 'derived_processor']
+
+
+def test_instrument_times_a_regular_factory_not_the_generator_it_returns():
+    def factory() -> Generator[int, None, None]:
+        return (i for i in range(2))
+
+    names: list[str] = []
+    with telemetry.timings_to(lambda name, *_: names.append(name)):
+        run = telemetry.instrument(profile=telemetry.Level.CALL)(factory)()
+        assert names == ['factory']
+        assert list(run) == [0, 1]
+        assert names == ['factory']
+
+
 def test_timing_sink_without_exporter_reports_failures_and_restores_scope(monkeypatch):
     now = 0
-    monkeypatch.setattr(telemetry.time, 'time_ns', lambda: now)
+    monkeypatch.setattr(telemetry, 'time', SimpleNamespace(time_ns=lambda: now))
     timings = []
     with telemetry.timings_to(lambda *args: timings.append(args)):
         with pytest.raises(ValueError, match='failed'):
@@ -296,7 +480,7 @@ def test_unbound_span_never_touches_global_tracer(monkeypatch):
     def _boom(*args, **kwargs):
         raise AssertionError('unbound telemetry must not consult the global tracer provider')
 
-    monkeypatch.setattr(telemetry.trace, 'get_tracer', _boom)
+    monkeypatch.setattr(otel, 'get_tracer', _boom)
     with telemetry.span('probe', index=0):
         pass
 
@@ -826,3 +1010,90 @@ def test_bind_from_env_defers_to_a_provider_already_bound(tmp_path, monkeypatch)
     assert set(_spans_by_name(path)) == {'client', 'after'}
     assert _run_id(path) == 'from-the-cli'
     assert not (tmp_path / 'ignored').exists()
+
+
+def _record_one_of_each(level):
+    """Open a call span holding a step span, and record a step span by its bounds, through each helper."""
+    with _anchored('episode'):
+        with telemetry.span('call'):
+            with telemetry.span('step', level):
+                pass
+        telemetry.record_span('recorded', time.time_ns(), time.time_ns(), level)
+        telemetry.traced('traced', level)(lambda: None)()
+        telemetry.start_span('started', level).end()
+
+
+@pytest.mark.parametrize(
+    ('bound', 'names'),
+    [
+        (telemetry.Level.CALL, ['call', 'episode']),
+        (telemetry.Level.STEP, ['call', 'episode', 'recorded', 'started', 'step', 'traced']),
+    ],
+)
+def test_a_bound_process_records_the_spans_up_to_its_level(tmp_path, bound, names):
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'levels', level=bound):
+        _record_one_of_each(telemetry.Level.STEP)
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, HARNESS_PROCESS))
+    assert sorted(span.name for span in spans) == names
+
+
+def test_a_span_above_the_level_builds_no_attributes(tmp_path):
+    """An object that json cannot encode raises when a span encodes its attributes, so a quiet run proves that
+    nothing encoded them."""
+    unencodable = object()
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'inert', level=telemetry.Level.CALL):
+        with telemetry.span('step', telemetry.Level.STEP, value=unencodable) as span:
+            telemetry.set_attrs(span, value=unencodable)
+        telemetry.record_span('step', 0, 1, telemetry.Level.STEP, value=unencodable)
+        telemetry.start_span('step', telemetry.Level.STEP, value=unencodable).end()
+        first = telemetry.span('step', telemetry.Level.STEP)
+        assert telemetry.span('other', telemetry.Level.STEP) is first
+        assert not telemetry.enabled(telemetry.Level.STEP)
+        assert telemetry.enabled(telemetry.Level.CALL)
+
+
+def test_a_call_span_inside_an_unrecorded_step_span_parents_to_the_anchor(tmp_path):
+    with telemetry.bind(tmp_path, HARNESS_PROCESS, 'parent', level=telemetry.Level.CALL):
+        with _anchored('episode'):
+            with telemetry.span('step', telemetry.Level.STEP):
+                with telemetry.span('call'):
+                    pass
+    spans = _spans_by_name(telemetry.spans_path(tmp_path, HARNESS_PROCESS))
+    assert spans['call'].parent_id == spans['episode'].span_id
+
+
+def test_a_timing_sink_outside_a_bind_gets_the_step_spans():
+    timings = []
+    with telemetry.timings_to(lambda *args: timings.append(args)):
+        with telemetry.span('step', telemetry.Level.STEP):
+            pass
+    assert [name for name, _, _ in timings] == ['step']
+
+
+def test_bind_records_every_span_unless_the_environment_names_a_level(tmp_path, monkeypatch):
+    monkeypatch.delenv(telemetry.ENV_TELEMETRY_LEVEL, raising=False)
+    with telemetry.bind(tmp_path / 'default', HARNESS_PROCESS, 'default'):
+        assert telemetry.enabled(telemetry.Level.STEP)
+    monkeypatch.setenv(telemetry.ENV_TELEMETRY_LEVEL, 'call')
+    with telemetry.bind(tmp_path / 'named', HARNESS_PROCESS, 'named'):
+        assert not telemetry.enabled(telemetry.Level.STEP)
+
+
+@pytest.mark.parametrize(('name', 'step_spans'), [(None, False), ('call', False), ('step', True)])
+def test_bind_from_env_records_the_step_spans_only_when_the_environment_asks(tmp_path, monkeypatch, name, step_spans):
+    monkeypatch.setenv(ENV_TELEMETRY_DIR, str(tmp_path))
+    if name is None:
+        monkeypatch.delenv(telemetry.ENV_TELEMETRY_LEVEL, raising=False)
+    else:
+        monkeypatch.setenv(telemetry.ENV_TELEMETRY_LEVEL, name)
+    with telemetry.bind_from_env(HARNESS_PROCESS):
+        assert telemetry.enabled(telemetry.Level.CALL)
+        assert telemetry.enabled(telemetry.Level.STEP) is step_spans
+    assert telemetry.enabled(telemetry.Level.STEP) is False
+
+
+def test_bind_from_env_refuses_a_level_name_that_is_not_valid(tmp_path, monkeypatch):
+    monkeypatch.setenv(ENV_TELEMETRY_DIR, str(tmp_path))
+    monkeypatch.setenv(telemetry.ENV_TELEMETRY_LEVEL, 'full')
+    with pytest.raises(ValueError, match='call, step'), telemetry.bind_from_env(HARNESS_PROCESS):
+        pass

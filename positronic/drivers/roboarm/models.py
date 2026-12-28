@@ -249,6 +249,11 @@ def attach_robotiq_2f85(arm_root: ET.Element, meshes: dict[str, bytes]) -> dict:
     return gripper[roboarm_keys.GRIPPER]
 
 
+FRANKA_JOINT_NAMES = tuple(f'joint{i}' for i in range(1, 8))
+# A row of one Franka, the DROID state and joint-position action: the joints and then the grip.
+FRANKA_JOINTS_GRIP_WIDTH = len(FRANKA_JOINT_NAMES) + 1
+
+
 @lru_cache(maxsize=1)
 def bundled_franka_model() -> dict:
     """FR3 and Robotiq 2F-85 model metadata."""
@@ -260,13 +265,17 @@ def bundled_franka_model() -> dict:
     return {
         roboarm_keys.URDF: ET.tostring(arm_root, encoding='unicode'),
         roboarm_keys.MESHES: meshes,
-        roboarm_keys.JOINT_NAMES: [f'joint{i}' for i in range(1, 8)],
+        roboarm_keys.JOINT_NAMES: list(FRANKA_JOINT_NAMES),
         roboarm_keys.GRIPPER: gripper,
     }
 
 
 YAM_JOINT_NAMES = ('joint1', 'joint2', 'joint3', 'joint4', 'joint5', 'joint6')
 YAM_JOINTS = len(YAM_JOINT_NAMES)
+# Where the driver parks the arm: joints 2 and 3 rest on their lower mechanical stops at zero.
+YAM_PARK_JOINTS = np.zeros(YAM_JOINTS)
+# The state and each action of a two-YAM policy: per arm, left first, the joints and then the grip.
+BIMANUAL_YAM_JOINTS_GRIP_WIDTH = (YAM_JOINTS + 1) * len(keys.BIMANUAL_ARMS)
 YAM_WRIST_LINK = 'link6'
 # The vendored YAM MJCF, relative to the package: the model the driver solves FK and IK on, at ``GRIPPER_SITE``.
 YAM_MJCF_PATH = 'assets/i2rt_yam/yam.xml'
@@ -295,10 +304,47 @@ def bundled_yam_model() -> dict:
     attach_frame(root, GRIPPER_SITE, YAM_WRIST_LINK, _GRIPPER_YAM_XYZ, _GRIPPER_YAM_RPY)
     attach_frame(root, EE_LINK, GRIPPER_SITE, *_urdf_origin(YAM_GRASP_SITE_FRAME))
     return {
-        'robot': 'i2rt_yam',
+        roboarm_keys.ROBOT: 'i2rt_yam',
         roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
         roboarm_keys.MESHES: {name: (urdf_path.parent / name).read_bytes() for name in sorted(mesh_files)},
         roboarm_keys.JOINT_NAMES: list(YAM_JOINT_NAMES),
+    }
+
+
+TROSSEN_JOINT_NAMES = ('joint_0', 'joint_1', 'joint_2', 'joint_3', 'joint_4', 'joint_5')
+TROSSEN_WRIST_LINK = 'link_6'
+# Where the driver puts the arm at the end of a run: the arm rests at all joints zero. The controller holds the arm
+# only there: set idle anywhere else, the arm falls. Rest is on the lower limit of joints 1 and 2, where half the
+# directions out of it have no solution, so a run opens by taking the arm to its home joints.
+TROSSEN_REST_JOINTS = np.zeros(len(TROSSEN_JOINT_NAMES))
+# The vendored Trossen WidowX AI MJCF, relative to the package: the model the driver solves FK and IK on, at
+# ``GRIPPER_SITE``.
+TROSSEN_MJCF_PATH = 'assets/mujoco/trossen_wxai/wxai_follower.xml'
+
+
+@lru_cache(maxsize=1)
+def bundled_trossen_model() -> dict:
+    """Trossen WidowX AI model metadata: its URDF and meshes, and its joint names."""
+    package = Path(__file__).resolve().parents[2]
+    urdf_path = package / 'assets' / 'mujoco' / 'trossen_wxai' / 'wxai_follower.urdf'
+    root = ET.fromstring(urdf_path.read_text())
+    mesh_dir = urdf_path.parent / 'assets'
+    mesh_files = {mesh.attrib['filename'] for mesh in root.iter('mesh')}
+    # The URDF gets ``GRIPPER_SITE`` from the site of the MJCF, in the same body
+    site = ET.parse(package / TROSSEN_MJCF_PATH).find(
+        f".//body[@name='{TROSSEN_WRIST_LINK}']/site[@name='{GRIPPER_SITE}']"
+    )
+    if site is None:
+        raise ValueError(f'{TROSSEN_MJCF_PATH} has no site {GRIPPER_SITE!r} in the body {TROSSEN_WRIST_LINK!r}')
+    gripper = geom.Transform3D(
+        np.fromstring(site.attrib['pos'], sep=' '), geom.Rotation.from_quat(np.fromstring(site.attrib['quat'], sep=' '))
+    )
+    attach_frame(root, GRIPPER_SITE, TROSSEN_WRIST_LINK, *_urdf_origin(gripper))
+    return {
+        roboarm_keys.ROBOT: 'trossen_wxai',
+        roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
+        roboarm_keys.MESHES: {name: (mesh_dir / name).read_bytes() for name in sorted(mesh_files)},
+        roboarm_keys.JOINT_NAMES: list(TROSSEN_JOINT_NAMES),
     }
 
 

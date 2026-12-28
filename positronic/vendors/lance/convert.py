@@ -35,7 +35,7 @@ from positronic.cfg.ds import apply_codec
 from positronic.dataset import Dataset
 from positronic.dataset.episode import Episode
 from positronic.dataset.signal import Kind
-from positronic.dataset.time import Time
+from positronic.dataset.time import Time, covering_grid
 from positronic.dataset.vector import RECORDED_TIME
 
 
@@ -83,17 +83,15 @@ def _video_columns(name: str, uri: str, meta: dict) -> dict:
 
 
 def _episode_row(episode: Episode, fps: int, output_dir: Path, row_idx: int) -> dict:
-    step_ns = int(round(1e9 / fps))
-    first, last = episode.bounds((RECORDED_TIME,))
-    ts_grid = slice(first, last + Time(**{RECORDED_TIME: 1}), Time(**{RECORDED_TIME: step_ns}))
+    grid = covering_grid(*episode.bounds((RECORDED_TIME,)), Time(**{RECORDED_TIME: round(1e9 / fps)}))
 
     row: dict[str, Any] = {_column(k): v for k, v in episode.static.items()}
-    row['trajectory_length'] = int((last - first)[RECORDED_TIME] * fps // int(1e9)) + 1
+    row['trajectory_length'] = len(grid)
     # `uuid` is opt-in (codec param). Fall back to row index for video sidecar paths.
     video_dirname = row.get('uuid') or f'{row_idx:06d}'
 
     for key, sig in episode.signals.items():
-        view = sig.time[ts_grid]
+        view = sig.time[grid]
         values = view._values_at(slice(None))
         if sig.kind is Kind.IMAGE:
             rel = Path('videos') / video_dirname / f'{_column(key)}.mp4'

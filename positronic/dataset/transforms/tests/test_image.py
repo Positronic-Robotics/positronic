@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from positronic.dataset.signal import Kind
 from positronic.dataset.time import Time
@@ -52,3 +53,9 @@ def test_image_resize_with_pad_basic():
     assert np.unique(right_col).tolist() == [0]
     assert np.unique(mid).tolist() == [255]
     assert resized.kind == Kind.IMAGE
+
+
+@pytest.mark.parametrize('box', [(0.5, 0.0, 0.5, 1.0), (-0.1, 0.0, 1.0, 1.0), (0.0, 0.0, 1.0, 1.2), (0.6, 0, 0.4, 1)])
+def test_a_crop_box_outside_the_frame_or_without_area_is_refused(box: tuple[float, float, float, float]):
+    with pytest.raises(ValueError, match='inside the frame'):
+        image.CropBox(*box)

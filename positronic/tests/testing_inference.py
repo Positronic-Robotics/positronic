@@ -136,6 +136,7 @@ def run_attended(
     operator = PageOperator(partial(script, f'http://127.0.0.1:{port}'))
     with pimm.World() as world:
         wire.wire_embodiment(world, harness, embodiment, done=console.done)
+        world.connect(console.instruction, harness.instruction)
         world.connect(console.perform_task, harness.perform_task)
         world.run([operator, harness, *embodiment.control_systems], [console])
 

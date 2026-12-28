@@ -31,6 +31,7 @@ from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
 from positronic.simulator.molmo_spaces import keys as molmo_keys
 from positronic.simulator.molmo_spaces import launcher, mapping
+from positronic.simulator.molmo_spaces.adapter import trial_benchmark
 
 FIELD_EPISODE_INDEX = 'episode_index'
 FIELD_BENCHMARK_PATH = 'benchmark_path'
@@ -56,7 +57,7 @@ def find_episode_dir(dataset_dir: Path, episode_index: int) -> Path:
 
 def benchmark_of(episode: DiskEpisode) -> mapping.BenchmarkPath:
     """The benchmark identified by the recorded trial parameters."""
-    return mapping.BenchmarkPath(*(episode.static[key] for key in molmo_keys.BENCHMARK_DIMENSIONS))
+    return trial_benchmark(episode.static)
 
 
 def sample_at(signal: Signal, timestamps: Sequence[int]) -> list:

@@ -2,6 +2,9 @@ from unittest.mock import MagicMock
 
 import configuronic as cfn
 import pytest
+import torch
+from lerobot.configs.types import FeatureType, PolicyFeature
+from lerobot.policies.act.configuration_act import ACTConfig
 from positronic_model_server import server_wire
 from positronic_wire import wire
 
@@ -9,21 +12,14 @@ from positronic import keys
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import FRANKA_HAND_FRAME, GRIPPER_SITE, PANDA_HAND_FRAME, parse_ee_frames
 from positronic.offboard.protocol import deserialise
+from positronic.offboard.server import PolicyServer
 from positronic.offboard.spec import PolicyDeployment
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs.observation import TASK_FIELD
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
-
-torch = pytest.importorskip('torch')
-pytest.importorskip('lerobot')
-
-from lerobot.configs.types import FeatureType, PolicyFeature  # noqa: E402
-from lerobot.policies.act.configuration_act import ACTConfig  # noqa: E402
-
-from positronic.offboard.server import PolicyServer  # noqa: E402
-from positronic.vendors.lerobot_0_3_3 import server as lerobot_server  # noqa: E402
-from positronic.vendors.lerobot_0_3_3.policy import LerobotModel, warm_observation  # noqa: E402
+from positronic.vendors.lerobot_0_3_3 import server as lerobot_server
+from positronic.vendors.lerobot_0_3_3.policy import LerobotModel, warm_observation
 
 STATE_FEATURE = 'observation.state'
 CAMERA_FEATURE = 'observation.images.left'

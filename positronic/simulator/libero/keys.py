@@ -2,6 +2,10 @@
 
 SIM_STATE = 'sim_state'
 
+# OSC_POSE scales a normalized [-1, 1] action to this per-step pose delta: metres, then a rotation vector in radians
+# (robosuite osc_pose.json).
+OSC_SCALE = (0.05, 0.05, 0.05, 0.5, 0.5, 0.5)
+
 # The environment variable LIBERO reads its config dir from.
 CONFIG_PATH_ENV = 'LIBERO_CONFIG_PATH'
 

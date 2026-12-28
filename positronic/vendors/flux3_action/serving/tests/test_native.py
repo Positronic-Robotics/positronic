@@ -6,11 +6,9 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
 
 from .. import keys
-
-torch = pytest.importorskip('torch', reason='Requires the native Flux3 environment')
-pytest.importorskip('flux_action', reason='Requires the native Flux3 environment')
 
 
 @pytest.fixture(params=['cpu', 'cuda'])

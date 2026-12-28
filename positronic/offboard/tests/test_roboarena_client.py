@@ -10,7 +10,8 @@ from positronic_wire import wire
 from websockets.exceptions import ConnectionClosedError
 
 from positronic.offboard import roboarena
-from positronic.offboard.client import ConnectRetries
+from positronic.offboard.client import ConnectRetries, Reply
+from positronic.offboard.tests.conftest import FakeClock
 
 
 def _client(connection) -> roboarena.RoboarenaClient:
@@ -47,6 +48,36 @@ def test_a_failed_exchange_drops_the_connection_and_raises(exchange, failure):
 
     connection.close.assert_called_once()
     assert client._connection is None
+
+
+@pytest.mark.parametrize(
+    ('exchange', 'limit'),
+    [
+        (lambda client: client.infer({}), roboarena.INFER_TIMEOUT_S),
+        (lambda client: client.reset(session_id='an-episode'), roboarena.RESET_TIMEOUT_S),
+    ],
+    ids=['infer', 'reset'],
+)
+def test_the_send_and_the_answer_of_an_exchange_share_its_timeout(exchange, limit, fake_clock):
+    """Each half fits the timeout alone, and the two together do not."""
+    connection = fake_clock.connection((limit * 0.6, serialize({})), send_s=limit * 0.6)
+
+    with pytest.raises(TimeoutError):
+        exchange(_client(connection))
+
+    assert fake_clock.now == limit
+
+
+def test_an_infer_timeout_given_to_the_client_bounds_the_send_and_the_answer_together(fake_clock):
+    limit = 15.0
+    connection = fake_clock.connection((limit * 0.6, serialize({})), send_s=limit * 0.6)
+    client = roboarena.RoboarenaClient('a-partner-host', 8000, infer_timeout=limit)
+    client._connection = connection
+
+    with pytest.raises(TimeoutError):
+        client.infer({})
+
+    assert fake_clock.now == limit
 
 
 @pytest.mark.parametrize(
@@ -92,6 +123,18 @@ def test_a_server_that_answers_no_close_ends_the_connect_by_its_deadline(unanswe
     started = time.monotonic()
     with pytest.raises(TimeoutError):
         client.connect()
+
+    assert time.monotonic() - started < 0.5 + _DEADLINE_SLACK_S
+
+
+def test_a_server_gone_after_announcing_fails_the_inference_by_the_infer_timeout(unanswering_after_announcing_port):
+    """The peer answers neither the inference nor the close that ends the failed exchange, so the close must not wait
+    past the infer timeout either."""
+    client = roboarena.RoboarenaClient('localhost', unanswering_after_announcing_port, infer_timeout=0.5)
+    client.connect()
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        client.infer({})
 
     assert time.monotonic() - started < 0.5 + _DEADLINE_SLACK_S
 
@@ -151,6 +194,13 @@ def test_an_inference_with_no_connection_dials_one_and_keeps_it():
     connection.close.assert_not_called()
 
 
+def test_infer_reply_gives_the_answer_and_the_bytes_that_carried_it():
+    answer = serialize({'actions': [0.0] * 8})
+    connection = MagicMock(**{'recv.return_value': answer})
+
+    assert _client(connection).infer_reply({}) == Reply({'actions': [0.0] * 8}, answer)
+
+
 def test_a_reset_with_no_connection_dials_one_and_sends_the_keyed_reset():
     connection = MagicMock(**{'recv.side_effect': [_ANNOUNCEMENT, serialize({'ok': True})]})
     client = roboarena.RoboarenaClient('a-partner-host', 8000)
@@ -207,7 +257,7 @@ def test_an_error_text_that_ends_with_the_acknowledgement_reaches_the_caller():
 
 def test_a_reset_the_peer_never_answered_reaches_the_caller():
     closed = ConnectionClosedError(None, None)
-    websocket = MagicMock(**{'recv.side_effect': closed})
+    websocket = MagicMock(close_timeout=10.0, **{'recv.side_effect': closed})
 
     with pytest.raises(wire.PeerDisconnected) as ended:
         _client(roboarena_wire.RoboarenaClientConnection(websocket)).reset()
@@ -241,7 +291,7 @@ def test_readiness_raises_the_text_a_server_answers_in():
     """A backend that reports a failure is not a backend still starting, so a readiness poll does not retry it."""
     client = roboarena.RoboarenaClient('a-partner-host', 8000)
 
-    with patch('positronic_wire.roboarena.connected_socket'), patch('positronic_wire.roboarena.connect') as connect:
+    with patch('positronic_wire.roboarena.connected_socket_to'), patch('positronic_wire.roboarena.connect') as connect:
         connect.return_value.recv.return_value = 'CUDA out of memory'
         with pytest.raises(roboarena_wire.TextAnswer, match='CUDA out of memory'):
             client.probe()
@@ -250,7 +300,7 @@ def test_readiness_raises_the_text_a_server_answers_in():
 def test_a_peer_that_closes_before_announcing_is_not_ready():
     client = roboarena.RoboarenaClient('a-partner-host', 8000)
 
-    with patch('positronic_wire.roboarena.connected_socket'), patch('positronic_wire.roboarena.connect') as connect:
+    with patch('positronic_wire.roboarena.connected_socket_to'), patch('positronic_wire.roboarena.connect') as connect:
         connect.return_value.recv.side_effect = ConnectionClosedError(None, None)
         assert client.probe() is wire.Refusal.COLD
 
@@ -288,16 +338,14 @@ def test_a_backend_not_up_yet_stays_not_ready_past_the_forbidden_attempts(refusa
             assert client.probe() is refusal
 
 
-def _probes_at(client: roboarena.RoboarenaClient, *answers: tuple[float, wire.Refusal | None]) -> list:
+def _probes_at(
+    clock: FakeClock, client: roboarena.RoboarenaClient, *answers: tuple[float, wire.Refusal | None]
+) -> list:
     """Probe `client` once at each instant, with the wire answering as given. Returns each probe's result."""
-    clock = [0.0]
     results = []
-    with (
-        patch('positronic.offboard.client.time.monotonic', side_effect=lambda: clock[0]),
-        patch.object(client, '_wire') as client_wire,
-    ):
+    with patch.object(client, '_wire') as client_wire:
         for now, answer in answers:
-            clock[0], client_wire.probe.return_value = now, answer
+            clock.now, client_wire.probe.return_value = now, answer
             try:
                 results.append(client.probe())
             except wire.ConnectRefused as e:
@@ -305,20 +353,21 @@ def _probes_at(client: roboarena.RoboarenaClient, *answers: tuple[float, wire.Re
     return results
 
 
-def test_readiness_raises_an_unresolved_host_at_the_limit_the_client_was_given():
+def test_readiness_raises_an_unresolved_host_at_the_limit_the_client_was_given(fake_clock):
     client = roboarena.RoboarenaClient('a-partner-host', 8000, unresolved_host_deadline=60.0)
 
-    *waiting, surfaced = _probes_at(client, *[(at, wire.Refusal.UNRESOLVED) for at in (0.0, 59.0, 60.0)])
+    *waiting, surfaced = _probes_at(fake_clock, client, *[(at, wire.Refusal.UNRESOLVED) for at in (0.0, 59.0, 60.0)])
 
     assert waiting == [wire.Refusal.UNRESOLVED] * 2
     assert isinstance(surfaced, wire.ConnectRefused) and surfaced.refusal is wire.Refusal.UNRESOLVED
 
 
-def test_a_server_that_answers_ends_the_run_of_unresolved_probes():
+def test_a_server_that_answers_ends_the_run_of_unresolved_probes(fake_clock):
     """The name resolves at 200 s and stops resolving at 250 s: the limit counts from 250 s, not from 0 s."""
     client = roboarena.RoboarenaClient('a-partner-host', 8000)
 
     results = _probes_at(
+        fake_clock,
         client,
         (0.0, wire.Refusal.UNRESOLVED),
         (200.0, None),
@@ -331,10 +380,10 @@ def test_a_server_that_answers_ends_the_run_of_unresolved_probes():
     assert isinstance(results[4], wire.ConnectRefused)
 
 
-def test_a_server_that_answers_gives_the_next_forbidden_refusals_their_full_attempts():
+def test_a_server_that_answers_gives_the_next_forbidden_refusals_their_full_attempts(fake_clock):
     client = roboarena.RoboarenaClient('a-partner-host', 8000)
     forbidden = [(0.0, wire.Refusal.FORBIDDEN)] * (ConnectRetries.MAX_FORBIDDEN_ATTEMPTS - 1)
 
-    results = _probes_at(client, *forbidden, (0.0, None), *forbidden)
+    results = _probes_at(fake_clock, client, *forbidden, (0.0, None), *forbidden)
 
     assert not any(isinstance(result, wire.ConnectRefused) for result in results)

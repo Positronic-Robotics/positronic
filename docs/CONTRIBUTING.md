@@ -160,7 +160,7 @@ uv run pytest --cov --cov-report=term-missing
 - Keep PRs focused on a single feature or bugfix
 - Include tests for new functionality
 - Update documentation as needed
-- All CI checks must pass
+- All CI checks must pass. A change to a core API also needs an API owner's approval, see [API_OWNER_REVIEW.md](../utilities/API_OWNER_REVIEW.md)
 - Follow the code style above and the named rules in [CODE_RULES.md](../CODE_RULES.md)
 
 ## Questions?

@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import Executor as WorkerExecutor
-from functools import partial
-from typing import Any, ClassVar, Generic, ParamSpec, Self
+from contextlib import closing, contextmanager
+from typing import Any, ClassVar, Generic, ParamSpec, Self, cast
 
 from attr import dataclass, field
 from eval_vocabulary.episode import PolicyEnd
 from typing_extensions import TypeAliasType, TypeVar
-
-from positronic import telemetry
 
 
 class NotAnswered(RuntimeError):
@@ -20,6 +18,20 @@ class NotAnswered(RuntimeError):
 
 
 T = TypeVar('T')
+U = TypeVar('U')
+
+
+@dataclass(frozen=True)
+class Sample(Generic[T]):
+    """A signal value and its emission and first receipt on the episode clock, where known."""
+
+    value: T
+    emitted_ns: int | None
+    received_ns: int | None
+
+    def map(self, transform: Callable[[T], U]) -> Sample[U]:
+        """Change the representation of this measurement without changing its timestamps."""
+        return Sample(transform(self.value), self.emitted_ns, self.received_ns)
 
 
 class Answer(ABC, Generic[T]):
@@ -54,6 +66,25 @@ Obs = Mapping[str, Any]
 Commands = Mapping[str, Any]
 
 
+class UnmetNeeds(RuntimeError):
+    """The caller cannot supply the observations a run requires."""
+
+
+@dataclass(frozen=True)
+class Signature:
+    """The interface of one run, expressed in the child's own observation names."""
+
+    required: tuple[str, ...] = ()
+    optional: tuple[str, ...] = ()
+
+    def resolve(self, offered: Iterable[str]) -> frozenset[str]:
+        """Select names without reading any values. Refuse a missing required input before driving the child."""
+        available = frozenset(offered)
+        if missing := sorted(set(self.required) - available):
+            raise UnmetNeeds(f'Missing required observations: {missing}')
+        return available.intersection(self.required + self.optional)
+
+
 @dataclass
 class Step:
     """Commands for the outer processor, auxiliary outputs, and the next requested call time.
@@ -65,6 +96,28 @@ class Step:
     commands: Commands
     resume_at_ns: int
     outputs: Mapping[str, Any] = field(factory=dict)
+
+
+SignatureRun = Generator[Signature | Step | None, Obs, PolicyEnd]
+
+
+@contextmanager
+def prepare(run: SignatureRun) -> Iterator[tuple[Signature | None, Generator[Step, Obs, PolicyEnd]]]:
+    """Read the first yield, return it with the same generator, and close the generator on exit.
+
+    A bare yield leaves inputs unspecified: the parent decides what to supply. ``Signature()`` declares no inputs.
+    After the first yield the child must yield only steps. Finish work using the run before leaving the context.
+    """
+    with closing(run):
+        try:
+            signature = next(run)
+        except StopIteration as end:
+            raise TypeError(f'A run returned {end.value!r} before its first yield') from None
+        if signature is not None and not isinstance(signature, Signature):
+            raise TypeError('Expected a Signature or None before the first observation')
+
+        # Generator has one yield type for both phases. Only the first yield can be a signature.
+        yield signature, cast(Generator[Step, Obs, PolicyEnd], run)
 
 
 P = ParamSpec('P')
@@ -91,70 +144,6 @@ class Runtime(ABC):
     def set_metadata(self, name: str, value: Any) -> None:
         """Write a deep copy of an episode value on the control thread, replacing any value at this name."""
 
-    @property
-    @abstractmethod
-    def time_ns(self) -> int:
-        """The current time in nanoseconds."""
-        pass
-
-    @property
-    @abstractmethod
-    def tick(self) -> int:
-        """The current tick number."""
-        pass
-
-    @property
-    @abstractmethod
-    def observed_ns(self) -> int | None:
-        """The capture time of the observation that the next submitted call uses, on this runtime's clock.
-
-        ``None`` when unknown. A processor that passes on an older observation sets the capture time of that one.
-        """
-
-    @observed_ns.setter
-    @abstractmethod
-    def observed_ns(self, value: int | None) -> None: ...
-
-    @staticmethod
-    def _timed_run(run: ProcessorRun[InputT, OutputT, ReturnT], name: str) -> ProcessorRun[InputT, OutputT, ReturnT]:
-        """Time each resumption, leaving no span active while the generator is suspended."""
-        result = None
-        try:
-            while True:
-                try:
-                    value = yield result
-                except GeneratorExit:
-                    raise
-                except BaseException as exc:
-                    resume = partial(run.throw, exc)
-                else:
-                    resume = partial(run.send, value)
-                with telemetry.span(name):
-                    try:
-                        result = resume()
-                    except StopIteration as end:
-                        return end.value
-        finally:
-            run.close()
-
-    def start(
-        self, processor: Processor[InputT, OutputT, ReturnT], /, *args: Any, **kwargs: Any
-    ) -> ProcessorRun[InputT, OutputT, ReturnT]:
-        """Create and prime an episode generator. The caller owns its closure.
-
-        Bind telemetry before starting processors; timing wrappers are selected at startup.
-        """
-        run = processor.run(self, *args, **kwargs)
-        initial = next(run)
-        if initial is not None:
-            run.close()
-            raise AssertionError('a processor must yield None before receiving its first input')
-        if not telemetry.enabled():
-            return run
-        timed = self._timed_run(run, telemetry.component_name(processor))
-        next(timed)
-        return timed
-
     @abstractmethod
     def submit(self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Answer[T]:
         """Submit without waiting; raise ``QueueFull`` if the runtime's admission capacity is exhausted."""
@@ -174,8 +163,8 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     """A reusable computation definition with typed inputs and outputs.
 
     Constructors hold configuration. Each ``run`` creates one episode's generator, keeping mutable
-    episode state in its locals. ``Runtime.start`` advances it to its first yield, which must be
-    ``None``, after which ``send(input)`` returns one output. Dependencies are supplied live and already
+    episode state in its locals. The caller advances it to its first yield with ``next(run)``.
+    After that, ``send(input)`` returns one output. Dependencies are supplied live and already
     primed when they are generators. Whoever starts a generator owns its closure. A run ends when it returns. A policy
     run returns a ``PolicyEnd``, and a run around another run returns what that run returned.
     """
@@ -190,17 +179,14 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     def meta(self) -> dict[str, Any]:
         """Model and configuration metadata shared across episodes.
 
-        The harness reads one entry: ``ee_frames``, nested and keyed by pose signal, states the frame of each pose
-        signal the policy reads. A run that learns its frames only as it starts, such as a remote run, writes the
-        same entry with ``runtime.set_metadata`` before its first yield. ``positronic/drivers/roboarm/README.md`` says
-        what the harness does with the entry, and with a policy that states none.
+        The harness reads two entries. ``needs`` states what the policy needs from a run, as
+        ``positronic/policy/docs/needs.md`` says. ``ee_frames``, nested and keyed by pose signal, states the frame of
+        each pose signal the policy reads. A run that learns its frames or its needs only as it starts, such as a remote
+        run, writes that entry with ``runtime.set_metadata`` once, before its first yield. Only one run on a runtime
+        may write ``needs``: a second write replaces the first. ``positronic/drivers/roboarm/README.md`` says what the
+        harness does with the frames, and with a policy that states none.
         """
         return {}
-
-    @property
-    def ordered(self) -> bool:
-        """Each call of a run depends on the call before it, so the calls run one at a time."""
-        return False
 
     def to_spec(self) -> dict[str, Any]:
         """A versioned component declaration with plain-data arguments."""

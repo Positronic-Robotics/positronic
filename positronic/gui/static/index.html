@@ -35,30 +35,13 @@
         </div>
         <div class="control-body">
           <div class="instr">
-            <div class="instr-head">
-              <span class="label">Instruction for the policy</span>
-              <span class="badge" id="instr-badge"></span>
-              <button class="link-btn" id="reset" type="button" disabled>
-                <svg class="i" viewBox="0 0 16 16"><path d="M3.5 6.5A4.8 4.8 0 113 9.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M2.5 3v3.8h3.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
-                Reset to configured
-              </button>
+            <label for="instruction">Text instruction</label>
+            <p id="current-instruction" aria-live="polite" hidden></p>
+            <textarea id="instruction" rows="2" spellcheck="false"></textarea>
+            <div class="instr-actions">
+              <button id="update-instruction" type="button" disabled>Update</button>
+              <button id="reset" type="button" hidden>Reset to configured</button>
             </div>
-            <div class="cfg-bar" id="cfg-bar" hidden>
-              <span class="k">Configured</span><span id="cfg-text"></span><span class="src">run configuration</span>
-            </div>
-            <label class="field" id="field">
-              <span class="field-k" id="field-k" hidden>Override</span>
-              <textarea id="instruction" rows="2" spellcheck="false" aria-label="Instruction for the policy"></textarea>
-              <span class="lock" id="lock" hidden>
-                <svg class="i" viewBox="0 0 16 16"><rect x="3.5" y="7" width="9" height="6.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M5.5 7V5.2a2.5 2.5 0 015 0V7" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>
-                Locked
-              </span>
-            </label>
-            <div class="instr-foot"><span id="instr-hint"></span><span class="aside" id="instr-aside"></span></div>
-          </div>
-          <div class="sends" id="sends">
-            <svg class="i" viewBox="0 0 16 16"><path d="M3 8h9M8.5 4.5L12 8l-3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <span id="sends-text"></span>
           </div>
         </div>
         <div class="control-foot">

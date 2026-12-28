@@ -2,8 +2,6 @@ from unittest import mock
 
 import pytest
 
-pytest.importorskip('transformers')
-
 from positronic.vendors.molmoact2 import policy
 from positronic.vendors.molmoact2.policy import MolmoAct2Model
 

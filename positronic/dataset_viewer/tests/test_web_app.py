@@ -2,11 +2,14 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
+import subprocess
 import threading
 from collections import namedtuple
 from dataclasses import asdict, fields, replace
 from enum import Enum, StrEnum
+from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -219,6 +222,14 @@ def test_a_single_timeline_cached_rrd_is_not_reused(rrd_cache):
     assert not current.exists()
 
 
+def test_a_cached_rrd_with_raw_clock_axes_is_not_reused(rrd_cache):
+    current = rrd_cache(30.0, 640)
+    old = current.parent / ('v4-' + current.name.split('-', 1)[1])
+    old.write_bytes(b'recording with raw clock axes')
+    assert current != old
+    assert not current.exists()
+
+
 _GRIP_LAYOUT = ReplayLayout(split_shares=(3, 1), view_shares=(1, 3), charts={'Grip': [keys.GRIP]})
 
 
@@ -301,6 +312,7 @@ class _StubEpisode:
     meta = {META_PATH: '/datasets/run-7/episode_3', 'size_mb': 12.5}
     static = {keys.TASK: 'pick the cube', 'scene': b'a mesh'}
     timelines = (RECORDED_TIME,)
+    signals = {'value': DummySignal([1000, 2000], [0, 1])}
 
     def bounds(self, timelines: str) -> TimeBounds[int]:
         return TimeBounds(1000, 2000)
@@ -455,6 +467,83 @@ def test_an_episode_page_shows_where_the_episode_lives_by_default(viewer):
     assert '/datasets/run-7/episode_3' in body
 
 
+_EMBEDDED_CLASS = 'embedded'
+_HIDDEN_WHEN_EMBEDDED = 'hidden-when-embedded'
+
+_RUN_HEAD_SCRIPTS = """
+const [scripts, search] = process.argv.slice(1).map((value) => JSON.parse(value));
+const classes = new Set();
+globalThis.window = {location: {search}};
+globalThis.document = {documentElement: {classList: {add: (name) => classes.add(name)}}};
+scripts.forEach((script) => (0, eval)(script));
+process.stdout.write(JSON.stringify([...classes]));
+"""
+
+
+def _root_classes_before_the_body(html: str, search: str) -> list[str]:
+    """The classes that the scripts of the head give the root element of a page opened with the query `search`."""
+    node = shutil.which('node')
+    if node is None:
+        pytest.skip('node is required to run the viewer JavaScript')
+    scripts = re.findall(r'<script>(.*?)</script>', html.split('</head>')[0], re.DOTALL)
+    result = subprocess.run(
+        [node, '-e', _RUN_HEAD_SCRIPTS, json.dumps(scripts), json.dumps(search)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+_VOID_TAGS = {'base', 'col', 'input', 'link', 'meta'}
+
+
+class _TextShownWhenEmbedded(HTMLParser):
+    """The text of a page, less its scripts and each element that the embedded mode hides."""
+
+    def __init__(self, html: str):
+        super().__init__()
+        self._dropped_by_open_tag: list[bool] = []
+        self._parts: list[str] = []
+        self.feed(html)
+        self.text = ' '.join(' '.join(self._parts).split())
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag not in _VOID_TAGS:
+            classes = (dict(attrs).get('class') or '').split()
+            self._dropped_by_open_tag.append(tag in ('head', 'script') or _HIDDEN_WHEN_EMBEDDED in classes)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag not in _VOID_TAGS:
+            self._dropped_by_open_tag.pop()
+
+    def handle_data(self, data: str) -> None:
+        if not any(self._dropped_by_open_tag):
+            self._parts.append(data)
+
+
+@pytest.mark.parametrize(
+    'search, classes', [('', []), ('?t=3', []), ('?embed', [_EMBEDDED_CLASS]), ('?t=3&embed=', [_EMBEDDED_CLASS])]
+)
+def test_an_episode_page_is_embedded_where_its_url_holds_embed(
+    viewer: TestClient, search: str, classes: list[str]
+) -> None:
+    assert _root_classes_before_the_body(viewer.get('/episode/0').text, search) == classes
+
+
+def test_an_embedded_episode_page_shows_the_task_the_publisher_and_the_static_data_button(
+    viewer: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    publisher = Attribution(label='Positronic Robotics', url='https://positronic.ro/')
+    monkeypatch.setitem(app_state, _PAGE_CONFIG_KEY, PageConfig(attribution=publisher))
+    shown = _TextShownWhenEmbedded(viewer.get('/episode/0').text).text
+
+    assert shown == 'pick the cube by Positronic Robotics ☰ Static Data Dataset Info'
+    stylesheet = viewer.get(asset_link('styles.css')).text
+    assert re.search(rf'\.{_EMBEDDED_CLASS} \.{_HIDDEN_WHEN_EMBEDDED} {{[^}}]*display: none;', stylesheet)
+
+
 def test_the_api_reports_no_dataset_root_when_the_viewer_hides_paths(viewer, monkeypatch):
     monkeypatch.setitem(app_state, _PAGE_CONFIG_KEY, PageConfig(show_paths=False))
 
@@ -480,6 +569,13 @@ def test_the_episode_page_links_its_recording_and_its_downloads_at_their_routes(
     assert 'appUrl("api/episode_rrd/0")' in body
     assert '"api/episode/0/static/scene"' in body
     assert viewer.get('/api/episode/0/static/scene').content == b'a mesh'
+
+
+def test_the_episode_page_hands_the_script_the_start_of_its_seek_clock_as_a_string(viewer):
+    body = viewer.get('/episode/0').text
+
+    assert 'const seekTimeline = "recorded";' in body
+    assert 'const seekStartNs = "1000";' in body
 
 
 def test_a_download_is_named_in_the_header_and_a_name_outside_ascii_is_percent_encoded(viewer, monkeypatch):

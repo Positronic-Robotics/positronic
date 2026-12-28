@@ -7,7 +7,8 @@ import enum
 import math
 from collections.abc import Sequence
 
-# The arms ABC drives, in the order its 14-value action concatenates them.
+# The arms ABC drives, in the order its 14-value action concatenates them. They name the per-arm channels of the wire,
+# so they are ``positronic.keys.BIMANUAL_ARMS``; a test keeps them the same.
 ARMS = ('left', 'right')
 ARM_JOINTS = 6
 # The site each arm is measured and driven at: the YAM's ``grasp_site``, ``YAM_GRASP_SITE_FRAME`` from ``GRIPPER_SITE``.
@@ -65,6 +66,9 @@ def episode_steps(timeout_sec: float) -> int:
 # end-effector pose in ABC world coordinates, as a wxyz quaternion.
 OBS_SIM_STATE = 'sim_state'  # MuJoCo mjSTATE_INTEGRATION vector.
 OBS_TASK_EVAL = 'task_eval'  # The task evaluator's numeric metrics, keyed by recording suffix.
+TASK_EVAL_NATIVE_REWARD = 'native_reward'
+TASK_EVAL_NATIVE_TERMINATED = 'native_terminated'
+TASK_EVAL_NATIVE_TRUNCATED = 'native_truncated'
 
 
 def task_names(selection: str | Sequence[str] | None) -> list[str] | None:

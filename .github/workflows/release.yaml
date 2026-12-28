@@ -229,7 +229,7 @@ jobs:
 
   publish-docker:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     needs: [publish-pypi, openpi-base]
     steps:
       - name: Checkout
@@ -246,6 +246,17 @@ jobs:
           sudo rm -rf /usr/lib/jvm
           sudo docker system prune -af || true
           df -h
+
+      # Docker 29 defaults to the containerd image store, which keeps each layer twice
+      # (compressed and unpacked); this job builds every image and fills the disk with it.
+      - name: Use the classic Docker image store
+        run: |
+          conf=/etc/docker/daemon.json
+          sudo test -s "$conf" || echo '{}' | sudo tee "$conf" > /dev/null
+          sudo jq '.features["containerd-snapshotter"] = false' "$conf" | sudo tee "$conf.new" > /dev/null
+          sudo mv "$conf.new" "$conf"
+          sudo systemctl restart docker
+          test "$(docker info -f '{{.Driver}}')" = overlay2
 
       - name: Log in to Docker Hub
         uses: docker/login-action@v3

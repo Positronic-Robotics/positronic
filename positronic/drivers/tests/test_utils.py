@@ -9,7 +9,16 @@ import pytest
 import pimm
 from pimm.tests.testing import FakeCall, Passive, wire_call
 from positronic import telemetry
-from positronic.drivers.utils import _GRIP_TIMEOUT_S, MoveAbandoned, Moves, MoveStatus, grip_setpoint
+from positronic.drivers.utils import (
+    _GRIP_TIMEOUT_S,
+    MoveAbandoned,
+    Moves,
+    MoveStatus,
+    SendPeriod,
+    SendRate,
+    StallRefusal,
+    grip_setpoint,
+)
 from positronic.telemetry_keys import ATTR_COMMAND_AGE_MS, ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver
 
@@ -18,11 +27,30 @@ TOL = 0.05
 
 def _accepted(
     target: float | np.ndarray, tol: float = TOL, timeout_s: float = 3.0
-) -> tuple[Moves[float], FakeCall[float, None]]:
+) -> tuple[Moves[float], FakeCall[float, MoveStatus]]:
     moves = _unasked()
-    call = FakeCall[float, None](0.0)
+    call = FakeCall[float, MoveStatus](0.0)
     moves.accept(call, target, tol, now=0.0, timeout_s=timeout_s)
     return moves, call
+
+
+def test_a_send_period_gives_the_rate_and_the_longest_gap_of_its_own_commands():
+    rate = SendRate(period_s=1.0)
+    first = [rate.sent(now) for now in (5.0, 5.25, 5.75, 6.0)]
+    assert first == [None, None, None, SendPeriod(count=3, seconds=1.0, longest_gap_s=0.5)]
+    second = [rate.sent(now) for now in (6.25, 6.5, 6.75, 7.0)]
+    assert second == [None, None, None, SendPeriod(count=4, seconds=1.0, longest_gap_s=0.25)]
+
+
+def test_the_rate_of_a_send_period_is_its_commands_per_second():
+    assert SendPeriod(count=5, seconds=2.0, longest_gap_s=0.5).rate_hz == 2.5
+
+
+def test_a_time_with_no_command_is_the_longest_gap_of_a_longer_period():
+    rate = SendRate(period_s=1.0)
+    assert rate.sent(0.0) is None
+    assert rate.sent(0.5) is None
+    assert rate.sent(4.0) == SendPeriod(count=2, seconds=4.0, longest_gap_s=3.5)
 
 
 def test_an_abandoned_move_survives_the_trip_to_another_process():
@@ -37,6 +65,7 @@ def test_a_device_within_tolerance_has_arrived():
     assert not moves.active and not moves.errored
     moves.answer()
     assert call.answered and call.exception is None
+    assert call.result is MoveStatus.ARRIVED
 
 
 def test_a_settled_move_waits_for_the_driver_to_publish_before_it_is_answered():
@@ -96,14 +125,14 @@ def test_a_move_that_arrives_clears_the_error_left_by_one_that_did_not():
     moves.settle(0.4, now=3.0)
     assert moves.errored
 
-    moves.accept(FakeCall[float, None](0.0), 1.0, TOL, now=3.0, timeout_s=3.0)
+    moves.accept(FakeCall[float, MoveStatus](0.0), 1.0, TOL, now=3.0, timeout_s=3.0)
     assert moves.settle(1.0, now=3.1) is MoveStatus.ARRIVED
     assert not moves.errored
 
 
 def _unasked() -> Moves[float]:
     """Moves driven by hand rather than asked for: nothing is bound to either way of asking."""
-    handler = pimm.calls.ControlSystemHandler[float, None](Passive())
+    handler = pimm.calls.ControlSystemHandler[float, MoveStatus](Passive())
     return Moves[float](handler, ManualCommandReceiver())
 
 
@@ -111,8 +140,8 @@ def _unasked() -> Moves[float]:
 def asking():
     """The two ways a gripper is asked for a width: a caller wired to the moves it serves, so a test asks
     the way a client does, and the stream its setpoints arrive on."""
-    caller = pimm.calls.ControlSystemCaller[float, None](Passive())
-    handler = pimm.calls.ControlSystemHandler[float, None](Passive())
+    caller = pimm.calls.ControlSystemCaller[float, MoveStatus](Passive())
+    handler = pimm.calls.ControlSystemHandler[float, MoveStatus](Passive())
     stream = ManualCommandReceiver()
     with pimm.World() as world:
         wire_call(world, caller, handler)
@@ -148,7 +177,7 @@ def test_a_grip_call_takes_the_fingers_until_it_arrives(asking):
     assert grip_setpoint(moves, grip=0.7, now=0.2) is None
     assert not moves.active
     moves.answer()
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_a_grip_that_gives_up_hands_back_the_width_the_fingers_stopped_at(asking):
@@ -174,7 +203,7 @@ def test_a_grip_asked_for_past_the_range_is_tracked_against_a_width_the_fingers_
     assert grip_setpoint(moves, grip=0.0, now=0.0) == 1.0
     assert grip_setpoint(moves, grip=1.0, now=0.1) is None
     moves.answer()
-    assert answer.result() is None
+    assert answer.result() is MoveStatus.ARRIVED
 
 
 def test_a_streamed_grip_waits_for_the_call_queue_to_be_empty(asking):
@@ -255,7 +284,7 @@ def test_a_run_that_dies_with_one_move_settled_and_another_in_flight_answers_bot
     """One outcome each: the settled move earned its answer, the travelling one is owed what killed it."""
     moves, landed = _accepted(0.0)
     moves.settle(TOL / 2, now=0.1)
-    travelling = FakeCall[float, None](0.0)
+    travelling = FakeCall[float, MoveStatus](0.0)
     moves.accept(travelling, 1.0, TOL, now=0.1, timeout_s=3.0)
 
     moves.fail(RuntimeError('the bus went away'))
@@ -342,3 +371,44 @@ def test_a_receipt_applied_twice_records_one_span(asking, tmp_path):
         receipt.applied()
 
     assert len(_command_spans(tmp_path)) == 1
+
+
+def test_a_call_and_a_setpoint_that_waited_through_a_stall_of_the_loop_are_refused(asking):
+    """Their askers may have given up on them while the loop did not run."""
+    ask, moves, stream = asking
+    moves.resumed(now=0.0)
+    late = ask(0.9)
+    stream.push(0.25)
+    stalled = RuntimeError('stalled')
+
+    assert moves.refuse_after_stall(now=Moves.STALL_S + 1, stalled=stalled) is StallRefusal.REFUSED
+    with pytest.raises(RuntimeError, match='stalled'):
+        late.result()
+    assert moves.next_request() is None
+    assert moves.refuse_after_stall(now=Moves.STALL_S + 2, stalled=stalled) is StallRefusal.NO_STALL
+
+
+def test_a_call_after_a_short_stall_of_the_loop_is_taken(asking):
+    ask, moves, _ = asking
+    moves.resumed(now=0.0)
+    ask(0.9)
+
+    assert moves.refuse_after_stall(now=Moves.STALL_S - 1, stalled=RuntimeError('stalled')) is StallRefusal.NO_STALL
+    assert grip_setpoint(moves, grip=0.0, now=Moves.STALL_S - 1) == 0.9
+
+
+def test_the_calls_behind_a_move_in_flight_through_a_stall_are_refused_when_it_ends(asking):
+    ask, moves, _ = asking
+    moves.resumed(now=0.0)
+    ask(0.9)
+    assert grip_setpoint(moves, grip=0.0, now=0.0) == 0.9
+    late = ask(0.1)
+    moves.yielded(now=Moves.STALL_S + 1)
+
+    stalled = RuntimeError('stalled')
+    assert moves.refuse_after_stall(now=Moves.STALL_S + 1, stalled=stalled) is StallRefusal.WAITS_FOR_MOVE
+    assert grip_setpoint(moves, grip=0.9, now=Moves.STALL_S + 1) is None  # the move in flight arrives
+    moves.answer()
+    assert moves.refuse_after_stall(now=Moves.STALL_S + 2, stalled=stalled) is StallRefusal.REFUSED
+    with pytest.raises(RuntimeError, match='stalled'):
+        late.result()

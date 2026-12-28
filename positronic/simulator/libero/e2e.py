@@ -22,24 +22,24 @@ LIBERO box (the env server bootstraps its 3.10 deps via ``uv run --no-project``)
 """
 
 import argparse
+import sys
 
 import numpy as np
+from positronic_model_server import termination
 
 from positronic import geom
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
+from positronic.simulator.libero.keys import OSC_SCALE
 from positronic.simulator.libero.launcher import serve_libero
 
 _ROTMAT = geom.Rotation.Representation.ROTATION_MATRIX
 _SETTLE_STEPS = 10  # let objects fall and settle after the scene loads, matching the openvla/openpi replay ritual
-# OSC_POSE maps a normalized [-1, 1] action to this per-step pose-delta range (robosuite osc_pose.json). The demo
-# actions are normalized, so un-normalizing by this is the forward conversion a policy adapter applies.
-_OUTPUT_MAX = np.array([0.05, 0.05, 0.05, 0.5, 0.5, 0.5])
 
 
 def _physical_delta(delta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Un-normalize an OSC ``delta`` ([-1, 1]) into the world-frame per-step pose delta ``(Δpos, Δrot matrix)``."""
-    physical = np.asarray(delta, dtype=float) * _OUTPUT_MAX
+    physical = np.asarray(delta, dtype=float) * OSC_SCALE
     delta_rot = np.asarray(geom.Rotation.from_rotvec(physical[3:]).to(_ROTMAT)).reshape(3, 3)
     return physical[:3], delta_rot
 
@@ -50,8 +50,9 @@ def _compose_pose(obs: dict, delta: np.ndarray) -> np.ndarray:
     Mirrors robosuite ``set_goal``: world-frame translation ``ee_pos + Δpos`` and orientation ``R(Δrot) @ ee_ori``
     (left-multiply), but reads ``ee_pos``/``ee_ori`` from the wire observation rather than the controller."""
     delta_pos, delta_rot = _physical_delta(delta)
-    cur_rot = np.asarray(geom.Rotation.from_quat_xyzw(obs[protocol.OBS_EEF_QUAT]).to(_ROTMAT)).reshape(3, 3)
-    return np.concatenate([np.asarray(obs[protocol.OBS_EEF_POS]) + delta_pos, (delta_rot @ cur_rot).reshape(9)])
+    observed = protocol.ArmObs.decode(obs)
+    cur_rot = np.asarray(geom.Rotation.from_quat_xyzw(observed.eef_quat).to(_ROTMAT)).reshape(3, 3)
+    return np.concatenate([observed.eef_pos + delta_pos, (delta_rot @ cur_rot).reshape(9)])
 
 
 def _step_command(obs: dict, delta: np.ndarray, command_mode: str) -> dict:
@@ -85,9 +86,9 @@ def _replay_episode(
 
 def _load_fixture(path: str) -> list[tuple[np.ndarray, np.ndarray]]:
     """The ``(actions, init_state)`` episodes ``make_fixture.py`` packed into a fixture."""
-    data = np.load(path)
-    n = sum(k.startswith('actions_') for k in data.files)
-    return [(data[f'actions_{i}'], data[f'init_state_{i}']) for i in range(n)]
+    with np.load(path) as data:
+        n = sum(k.startswith('actions_') for k in data.files)
+        return [(data[f'actions_{i}'], data[f'init_state_{i}']) for i in range(n)]
 
 
 def run_replay(
@@ -115,6 +116,7 @@ def run_replay(
     return successes / len(episodes)
 
 
+@termination.sigterm_calls(sys.exit)
 def main() -> None:
     parser = argparse.ArgumentParser(description='Replay LIBERO demo episodes through the env server over the socket.')
     parser.add_argument('--fixture', required=True, help='the .npz fixture from make_fixture.py')

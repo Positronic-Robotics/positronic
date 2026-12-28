@@ -44,7 +44,9 @@ def warmup(policy: Model, obs: dict[str, Any]) -> None:
     try:
         run_with_progress(lambda: policy(obs, session_id=session_id), 'Running warmup inference')
     finally:
-        policy.end_session(session_id)
+        cleanup = policy.end_session(session_id)
+        if cleanup is not None:
+            cleanup.result()
 
 
 def wait_for_subprocess_ready(

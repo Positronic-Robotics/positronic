@@ -1,6 +1,9 @@
 """Descriptions are ordinary JSON data, independent of the component implementation."""
 
 import json
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from positronic_model_server.spec import (
@@ -16,6 +19,26 @@ from positronic_model_server.spec import (
     sequence,
     validate,
 )
+
+
+def test_changes_only_server_declaration_and_restore_with_only_the_standard_library():
+    subprocess.run(
+        [
+            sys.executable,
+            '-E',
+            '-S',
+            '-c',
+            """from positronic_model_server.changes_only import RetainedFields
+fields = RetainedFields(['goal_image'])
+spec = fields.client_spec(comparators={'goal_image': 'array_equal'})
+assert spec['args']['comparators'] == {'goal_image': 'array_equal'}
+fields.restore({'goal_image': b'image'})
+assert fields.restore({}) == {'goal_image': b'image'}
+""",
+        ],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+    )
 
 
 # rules-allow: hardcoded-keys — the test pins the existing client's description grammar.

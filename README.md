@@ -16,7 +16,8 @@ Positronic is the open stack behind **[PhAIL](https://phail.ai)** — independen
 
 **→ Evaluating a model? Start here: [docs/evaluation.md](docs/evaluation.md).** Submitting one to
 the platform? [docs/submit-a-policy-image.md](docs/submit-a-policy-image.md) lists five example images
-to start from. Entering the Physical AI Competition? [docs/nebius-competition.md](docs/nebius-competition.md).
+to start from. The Physical AI Competition has ended: [docs/nebius-competition.md](docs/nebius-competition.md)
+tells where its final leaderboards are.
 
 ## The Problem
 
@@ -160,7 +161,7 @@ After installation, the following command-line scripts will be available:
 
 All commands work both inside an activated virtual environment and with `uv run --locked` prefix (e.g., `uv run --locked positronic-dataset-viewer`). Use `--locked` so the installed environment matches the committed `uv.lock` — uv errors loudly if you edited `pyproject.toml` without re-running `uv lock`.
 
-On Linux x86_64, the extras that pull torch (`molmoact2`, `lerobot`, `lerobot_0_3_3`) install its CUDA 12.8 build. That build needs NVIDIA driver 570 or newer.
+On Linux x86_64, the extras that pull torch (`molmoact2`, `lerobot`, `lerobot_0_3_3`, `lerobot_0_7`) install its CUDA 12.8 build. That build needs NVIDIA driver 570 or newer.
 
 For training and inference servers, use vendor-specific Docker services (see [Training Workflow](docs/training-workflow.md)).
 
@@ -169,7 +170,7 @@ For training and inference servers, use vendor-specific Docker services (see [Tr
 In terminal 1, start the teleop service for a phone. In terminal 2, start a MuJoCo run that the person drives:
 
 ```bash
-uv run --locked positronic teleop --webxr=@positronic.cfg.webxr.iphone_teleop
+uv run --locked positronic teleop --webxr=@positronic.cfg.webxr.iphone
 uv run --locked positronic eval run \
     --eval=@positronic.cfg.eval.sim.positronic.stack_cubes_collect \
     --policy=@positronic.cfg.policy.teleop_collect \
@@ -228,7 +229,7 @@ Convert curated runs using a codec:
 
 ```bash
 cd docker && docker compose run --rm lerobot-0_3_3-convert convert \
-    --dataset.dataset=.local \
+    --dataset.dataset=@positronic.cfg.ds.local \
     --dataset.dataset.path=~/datasets/stack_cubes_raw \
     --dataset.codec=@positronic.vendors.lerobot.codecs.ee \
     --output_dir=~/datasets/lerobot/stack_cubes \

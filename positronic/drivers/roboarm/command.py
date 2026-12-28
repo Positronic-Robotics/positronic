@@ -9,8 +9,8 @@ pinning a mode the driver may not run.
 """
 
 import math
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -112,7 +112,13 @@ def sampled_joints(
 
 @dataclass
 class JointDelta:
-    """Move the robot joints with the given velocities."""
+    """Move the robot joints with the given velocities.
+
+    The driver adds ``velocities`` to the joints it measures. An arm that stands off its command adds a delta to
+    its last command instead, because a delta added to the measured joints adds the standoff too. An arm that
+    sags under gravity does this for a streamed delta. The Franka arm, which rests off its command under
+    impedance, does this once it stands still at its last target.
+    """
 
     TYPE = 'joint_delta'
     velocities: np.ndarray
@@ -131,11 +137,14 @@ def _compose_delta(base: geom.Transform3D, delta: geom.Transform3D) -> geom.Tran
 
 @dataclass
 class CartesianDelta:
-    """Move the end-effector by a world-frame pose delta from its current measured pose.
+    """Move the end-effector by a world-frame pose delta from its current pose.
 
     A one-shot relative motion: the driver composes ``delta`` onto the pose it measures the moment the
     command is consumed, never re-applying it. Unlike ``JointDelta`` this is end-effector space, not joint
     space.
+
+    An arm that stands off its command composes a delta onto the pose of its last command instead, for the
+    reason ``JointDelta`` gives.
 
     A delta has no anchor pose of its own, so it carries the frame it is expressed in instead: ``frame``
     places that frame relative to the receiver's control frame, and ``apply`` measures there before composing.
@@ -149,7 +158,7 @@ class CartesianDelta:
     mode: ControlModeType | None = None
 
     def apply(self, current: geom.Transform3D) -> geom.Transform3D:
-        """The absolute target to drive to, given the pose measured at the receiver's control frame.
+        """The absolute target to drive to, given the pose the delta starts from at the receiver's control frame.
 
         ``frame`` carries the delta into the frame it was expressed in and the result back out, so a policy
         speaking a different end-effector frame moves the arm as it intended.
@@ -158,6 +167,22 @@ class CartesianDelta:
 
 
 CommandType = CartesianPosition | JointPosition | JointDelta | CartesianDelta
+# A command that moves the arm from where it is: it names no target that a later step can hold.
+DeltaCommand = JointDelta | CartesianDelta
+
+
+def in_base_frame(cmd: CommandType, base_pose: geom.Transform3D) -> CommandType:
+    """``cmd`` with its world-frame pose or delta carried into the frame of an arm base at ``base_pose``."""
+    match cmd:
+        case CartesianPosition(pose):
+            return replace(cmd, pose=base_pose.inv * pose)
+        case CartesianDelta(delta):
+            # A world-frame delta adds its translation and left-multiplies its rotation, so only the turn of the base
+            # carries it into the base frame
+            turn = geom.Transform3D(rotation=base_pose.rotation)
+            return replace(cmd, delta=turn.inv * delta * turn)
+    return cmd
+
 
 # The wire field that carries `CartesianDelta.frame` and `Impedance.frame`.
 FRAME_FIELD = 'frame'
@@ -257,3 +282,53 @@ def require_native_mode(cmd: CommandType, embodiment: str) -> None:
     """Raises on a command that pins a control mode: ``embodiment`` runs only its native law."""
     if cmd.mode is not None:
         raise NotImplementedError(f'{embodiment} cannot execute control mode {cmd.mode}')
+
+
+def pose_target(cmd: CommandType, start_pose: Callable[[], geom.Transform3D]) -> geom.Transform3D | None:
+    """The pose that a Cartesian ``cmd`` asks for, a delta composed on ``start_pose()``; None for a joint command.
+
+    A pose that is not a finite 3D pose raises ValueError: IK and a followed pose cannot take one.
+    """
+    match cmd:
+        case CartesianPosition(pose):
+            pass
+        case CartesianDelta() as delta_cmd:
+            pose = delta_cmd.apply(start_pose())
+        case _:
+            return None
+    finite = np.all(np.isfinite(pose.translation)) and np.all(np.isfinite(pose.rotation.as_quat))
+    if np.shape(pose.translation) != (3,) or not finite:
+        raise ValueError(f'pose target {pose} is not a finite 3D pose')
+    return pose
+
+
+def joint_target(
+    cmd: CommandType,
+    joints: int,
+    start_q: Callable[[], np.ndarray] | None,
+    start_pose: Callable[[], geom.Transform3D],
+    ik: Callable[[geom.Transform3D], np.ndarray],
+) -> np.ndarray:
+    """The joints that ``cmd`` asks an arm of ``joints`` joints for, not applied yet.
+
+    A joint delta adds to ``start_q()``, and the ``pose_target`` of a Cartesian command solves through ``ik``.
+    ``start_q`` None marks an arm that takes no joint delta. A delta that does not name every joint, a pose that is not
+    finite, or a target that is not ``joints`` finite joints, raises ValueError, and another command
+    NotImplementedError.
+    """
+    pose = pose_target(cmd, start_pose)
+    match cmd:
+        case CartesianPosition() | CartesianDelta() if pose is not None:
+            target = ik(pose)
+        case JointPosition(positions):
+            target = np.asarray(positions, dtype=np.float64)
+        case JointDelta(velocities=delta) if start_q is not None:
+            step = np.asarray(delta, dtype=np.float64)
+            if step.shape != (joints,):  # one number would broadcast across every joint
+                raise ValueError(f'{cmd} does not name every joint: it moves {step.size} joints, not {joints}')
+            target = start_q() + step
+        case other:
+            raise NotImplementedError(f'Unsupported command {other}')
+    if np.shape(target) != (joints,) or not np.all(np.isfinite(target)):
+        raise ValueError(f'{cmd} does not name a joint target: {target} is not a finite position of {joints} joints')
+    return np.asarray(target, dtype=np.float64)

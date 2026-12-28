@@ -5,6 +5,7 @@ import multiprocessing
 import pickle
 import secrets
 import threading
+import time
 from contextvars import ContextVar, copy_context
 from copy import copy
 from multiprocessing.reduction import ForkingPickler
@@ -30,7 +31,7 @@ from positronic.policy import PolicyEnd
 from positronic.policy import keys as policy_keys
 from positronic.vendors.llm.client import ANTHROPIC_API_KEYS_ENV, Endpoint
 from positronic.vendors.llm.policy import llm
-from positronic.vendors.llm.tests.test_policy import complete, execution, finish, observation
+from positronic.vendors.llm.tests.test_policy import execution, finish, observation
 
 
 @pytest.mark.timeout(30)
@@ -45,8 +46,8 @@ def test_model_name_policy_and_metadata_cross_a_spawned_process(model):
     assert metadata['settings.temperature'] == 0.5
 
 
+@pytest.mark.extra('llm-openai')
 def test_openai_compatible_endpoint_round_trip(monkeypatch):
-    pytest.importorskip('openai')
     requests, clients = [], []
 
     async def respond(request):
@@ -113,11 +114,11 @@ def test_openai_compatible_endpoint_round_trip(monkeypatch):
     assert not clients
     policy = pickle.loads(ForkingPickler.dumps(policy))
     assert policy.meta() == metadata
-    with execution(policy) as (active, rt, clock):
-        assert not complete(active, rt, clock, observation()).commands
+    with execution(policy) as episode:
+        assert not episode.complete(observation()).commands
         assert len(clients) == 1 and not clients[0].is_closed
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
-        meta = policy.meta() | rt.metadata_snapshot()
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
+        meta = policy.meta() | episode.statics
         assert pickle.loads(ForkingPickler.dumps(policy)).meta() == metadata
     assert len(requests) == 2
     assert requests[0].url.host == 'endpoint-secret.invalid'
@@ -133,9 +134,9 @@ def test_openai_compatible_endpoint_round_trip(monkeypatch):
     assert 'endpoint-secret' not in recorded
     assert 'path-secret' not in recorded
     assert clients and all(client.is_closed for client in clients)
-    with execution(policy) as (active, rt, clock):
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
-        assert rt.metadata_snapshot()[policy_keys.STOP_REASON] == 'done'
+    with execution(policy) as episode:
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
+        assert episode.statics[policy_keys.STOP_REASON] == 'done'
         assert len(clients) == 2
     assert all(client.is_closed for client in clients)
     assert pickle.loads(ForkingPickler.dumps(policy)).meta() == metadata
@@ -184,21 +185,30 @@ def anthropic_reply(name: str, arguments: dict) -> dict:
     }
 
 
-NO_CREDIT = {
-    'type': 'error',
-    'error': {
-        'type': 'invalid_request_error',
-        'message': 'Your credit balance is too low to access the Anthropic API. '
-        'Please go to Plans & Billing to upgrade or purchase credits.',
-    },
-}
+FINISHED = {'reason': 'finished', 'hindsight': 'check the image'}
+
+
+def anthropic_error(status: int, kind: str = 'api_error', message: str = 'refused') -> httpx.Response:
+    # The header stops the retries of the SDK itself, which wait between the attempts.
+    body = {'type': 'error', 'error': {'type': kind, 'message': message}}
+    return httpx.Response(status, json=body, headers={'x-should-retry': 'false'})
+
+
+def no_credit() -> httpx.Response:
+    return anthropic_error(
+        400, 'invalid_request_error', 'Your credit balance is too low to access the Anthropic API. Purchase credits.'
+    )
 
 
 def fingerprint(key: str) -> str:
     return hashlib.sha256(key.encode()).hexdigest()[:8]
 
 
-def serve(monkeypatch, replies: list[dict | httpx.Response]) -> list[httpx.Request]:
+def sent_keys(requests: list[httpx.Request]) -> list[str]:
+    return [request.headers['x-api-key'] for request in requests]
+
+
+def serve(monkeypatch, replies: list) -> list[httpx.Request]:
     """Answer each HTTP request of every new client with the next reply, and collect the requests.
 
     A ``dict`` reply is the JSON body of a 200 response. A callable reply is awaited for the reply it returns.
@@ -221,11 +231,11 @@ def serve(monkeypatch, replies: list[dict | httpx.Response]) -> list[httpx.Reque
     return requests
 
 
+@pytest.mark.extra('llm-openai')
 @pytest.mark.parametrize('configured', [False, True])
 def test_openai_responses_endpoint_sends_each_cache_point_as_a_breakpoint_on_the_block_before_it(
     monkeypatch, configured
 ):
-    pytest.importorskip('openai')
     requests = serve(monkeypatch, [responses_reply('done', {'reason': 'finished', 'hindsight': 'check the image'})])
     monkeypatch.setenv('OPENAI_API_KEY', 'test-secret-do-not-record')
     image = BinaryContent(b'png', media_type='image/png')
@@ -236,9 +246,11 @@ def test_openai_responses_endpoint_sends_each_cache_point_as_a_breakpoint_on_the
     ]
     model = 'openai-responses:test-model'
     if configured:
-        model = pytest.importorskip('positronic.vendors.llm.responses').BreakpointResponsesModel('test-model')
-    with Endpoint(model, cache_breakpoints=True).open() as client:
-        client.request(messages, [])
+        from positronic.vendors.llm.responses import BreakpointResponsesModel  # noqa: PLC0415
+
+        model = BreakpointResponsesModel('test-model')
+    with Endpoint(model, cache_breakpoints=True).open() as request:
+        request(messages, [])
     system, frames, last = json.loads(requests[0].content)['input']
     breakpoint = {'mode': 'explicit'}
     assert [block.get('prompt_cache_breakpoint') for block in frames['content']] == [None, breakpoint]
@@ -247,21 +259,23 @@ def test_openai_responses_endpoint_sends_each_cache_point_as_a_breakpoint_on_the
     assert system == {'role': 'system', 'content': 'Control the arm.'}
 
 
+@pytest.mark.extra('llm-openai')
 def test_endpoint_refuses_a_configured_responses_model_that_drops_cache_points():
-    pytest.importorskip('openai')
-    openai_models = pytest.importorskip('pydantic_ai.models.openai')
-    provider = pytest.importorskip('pydantic_ai.providers.openai').OpenAIProvider(api_key='test-secret')
+    from pydantic_ai.models.openai import OpenAIResponsesModel  # noqa: PLC0415
+    from pydantic_ai.providers.openai import OpenAIProvider  # noqa: PLC0415
+
+    provider = OpenAIProvider(api_key='test-secret')
     with pytest.raises(ValueError, match='BreakpointResponsesModel'):
-        Endpoint(openai_models.OpenAIResponsesModel('test-model', provider=provider), cache_breakpoints=True)
+        Endpoint(OpenAIResponsesModel('test-model', provider=provider), cache_breakpoints=True)
 
 
+@pytest.mark.extra('llm-openai')
 def test_openai_responses_endpoint_sends_no_breakpoint_unless_asked(monkeypatch):
-    pytest.importorskip('openai')
     requests = serve(monkeypatch, [responses_reply('done', {'reason': 'finished', 'hindsight': 'check the image'})])
     monkeypatch.setenv('OPENAI_API_KEY', 'test-secret-do-not-record')
     messages = [ModelRequest([UserPromptPart(['Observation.', CachePoint()])])]
-    with Endpoint('openai-responses:test-model').open() as client:
-        client.request(messages, [])
+    with Endpoint('openai-responses:test-model').open() as request:
+        request(messages, [])
     assert 'prompt_cache_breakpoint' not in requests[0].content.decode()
 
 
@@ -285,21 +299,28 @@ def responses_marks(body: dict) -> list[tuple[int, int]]:
 
 
 @pytest.mark.parametrize(
-    'provider,sdk,key,reply,marks',
+    'provider,key,reply,marks',
     [
-        ('anthropic', 'anthropic', 'ANTHROPIC_API_KEY', anthropic_reply, anthropic_marks),
-        ('openai-responses', 'openai', 'OPENAI_API_KEY', responses_reply, responses_marks),
+        pytest.param(
+            'anthropic', 'ANTHROPIC_API_KEY', anthropic_reply, anthropic_marks, marks=pytest.mark.extra('llm-anthropic')
+        ),
+        pytest.param(
+            'openai-responses',
+            'OPENAI_API_KEY',
+            responses_reply,
+            responses_marks,
+            marks=pytest.mark.extra('llm-openai'),
+        ),
     ],
 )
 def test_request_after_a_rejected_tool_call_keeps_the_cache_point_of_the_request_before_it(
-    monkeypatch, provider, sdk, key, reply, marks
+    monkeypatch, provider, key, reply, marks
 ):
-    pytest.importorskip(sdk)
     finished = {'reason': 'finished', 'hindsight': 'check the image'}
     requests = serve(monkeypatch, [reply('move_path', {'waypoints': 'invalid'}), reply('done', finished)])
     monkeypatch.setenv(key, 'test-secret-do-not-record')
-    with execution(llm(model=f'{provider}:test-model', cache_breakpoints=True)) as (active, rt, clock):
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
+    with execution(llm(model=f'{provider}:test-model', cache_breakpoints=True)) as episode:
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
     first, retry = (json.loads(request.content) for request in requests)
     assert 'Rejected' in json.dumps(retry)
     assert marks(first)
@@ -307,9 +328,9 @@ def test_request_after_a_rejected_tool_call_keeps_the_cache_point_of_the_request
     assert all(item.get('content') != [] for item in retry.get('input', retry.get('messages')))
 
 
+@pytest.mark.extra('llm-anthropic')
 @pytest.mark.parametrize('cache_ttl', ['5m', '1h'])
 def test_anthropic_request_sends_each_cache_point_with_the_configured_ttl_and_records_it(monkeypatch, cache_ttl):
-    pytest.importorskip('anthropic')
     waypoint = {'x': 0.01, 'y': 0, 'z': 0, 'roll': 0, 'pitch': 0, 'yaw': 0, 'gripper': 0}
     move = anthropic_reply('move_path', {'waypoints': [waypoint], 'note': 'Approach the cube.'})
     finished = anthropic_reply('done', {'reason': 'finished', 'hindsight': 'check the image'})
@@ -317,10 +338,10 @@ def test_anthropic_request_sends_each_cache_point_with_the_configured_ttl_and_re
     monkeypatch.delenv(ANTHROPIC_API_KEYS_ENV, raising=False)
     monkeypatch.setenv('ANTHROPIC_API_KEY', 'test-secret-do-not-record')
     policy = llm(model='anthropic:test-model', image_horizon=1, cache_ttl=cache_ttl)
-    with execution(policy) as (active, rt, clock):
+    with execution(policy) as episode:
         for second in range(1, 4):
-            clock.advance_to_ns(second * 1_000_000_000)
-            end = complete(active, rt, clock, observation())
+            episode.clock.advance_to_ns(second * 1_000_000_000)
+            end = episode.complete(observation())
         assert end is PolicyEnd.COMPLETE
     bodies = [json.loads(request.content) for request in requests]
     controls = [
@@ -331,8 +352,8 @@ def test_anthropic_request_sends_each_cache_point_with_the_configured_ttl_and_re
     assert policy.meta()['cache_ttl'] == cache_ttl
 
 
+@pytest.mark.extra('llm-anthropic')
 def test_each_anthropic_episode_sends_a_key_from_the_pool_and_records_only_its_fingerprint(monkeypatch):
-    pytest.importorskip('anthropic')
     pool = ['test-secret-first-org', 'test-secret-second-org']
     finished = {'reason': 'finished', 'hindsight': 'check the image'}
     requests = serve(monkeypatch, [anthropic_reply('done', finished), anthropic_reply('done', finished)])
@@ -344,9 +365,9 @@ def test_each_anthropic_episode_sends_a_key_from_the_pool_and_records_only_its_f
     policy = llm(model='anthropic:test-model')
     recorded = []
     for _ in pool:
-        with execution(policy) as (active, rt, clock):
-            assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
-            recorded.append(policy.meta() | rt.metadata_snapshot())
+        with execution(policy) as episode:
+            assert episode.complete(observation()) is PolicyEnd.COMPLETE
+            recorded.append(policy.meta() | episode.statics)
     sent = [request.headers['x-api-key'] for request in requests]
     assert sent == [pool[1], pool[0]]
     for key, meta in zip(sent, recorded, strict=True):
@@ -354,17 +375,22 @@ def test_each_anthropic_episode_sends_a_key_from_the_pool_and_records_only_its_f
         assert 'test-secret' not in json.dumps(meta)
 
 
-def test_an_anthropic_call_retries_on_another_key_when_its_key_has_no_credit(monkeypatch, anthropic_pool):
-    finished = anthropic_reply('done', {'reason': 'finished', 'hindsight': 'check the image'})
-    requests = serve(monkeypatch, [httpx.Response(400, json=NO_CREDIT), finished, finished])
+@pytest.mark.extra('llm-anthropic')
+@pytest.mark.parametrize(
+    'failure', [no_credit, lambda: anthropic_error(401), lambda: anthropic_error(403)], ids=['no credit', '401', '403']
+)
+def test_an_anthropic_call_retries_on_another_key_and_no_later_episode_uses_the_dead_one(
+    monkeypatch, anthropic_pool, failure
+):
+    requests = serve(monkeypatch, [failure(), anthropic_reply('done', FINISHED), anthropic_reply('done', FINISHED)])
     policy = llm(model='anthropic:test-model')
     recorded = []
     for _ in range(2):
-        with execution(policy) as (active, rt, clock):
-            assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
-            recorded.append(rt.metadata_snapshot())
+        with execution(policy) as episode:
+            assert episode.complete(observation()) is PolicyEnd.COMPLETE
+            recorded.append(dict(episode.statics))
     first, second = anthropic_pool
-    assert [request.headers['x-api-key'] for request in requests] == [first, second, second]
+    assert sent_keys(requests) == [first, second, second]
     assert requests[1].content == requests[0].content
     assert [meta[policy_keys.API_KEY_FINGERPRINTS] for meta in recorded] == [
         [fingerprint(first), fingerprint(second)],
@@ -373,53 +399,82 @@ def test_an_anthropic_call_retries_on_another_key_when_its_key_has_no_credit(mon
     assert 'test-secret' not in json.dumps(recorded)
 
 
+@pytest.mark.extra('llm-anthropic')
+@pytest.mark.parametrize('status', [429, 500, 529])
+def test_an_anthropic_call_tries_another_key_on_a_busy_api_and_later_episodes_use_both_keys(
+    monkeypatch, anthropic_pool, status
+):
+    requests = serve(
+        monkeypatch, [anthropic_error(status), anthropic_reply('done', FINISHED), anthropic_reply('done', FINISHED)]
+    )
+    policy = llm(model='anthropic:test-model')
+    for _ in range(2):
+        with execution(policy) as episode:
+            assert episode.complete(observation()) is PolicyEnd.COMPLETE
+    first, second = anthropic_pool
+    assert sent_keys(requests) == [first, second, first]
+
+
+@pytest.mark.extra('llm-anthropic')
+@pytest.mark.parametrize('statuses', [(529, 529), (529, 401), (401, 529)])
+def test_an_anthropic_call_that_fails_on_each_key_raises_the_last_error_of_the_api(
+    monkeypatch, anthropic_pool, statuses
+):
+    requests = serve(monkeypatch, [anthropic_error(status) for status in statuses])
+    with execution(llm(model='anthropic:test-model')) as episode:
+        with pytest.raises(ModelHTTPError) as error:
+            episode.complete(observation())
+        assert episode.statics[policy_keys.API_KEY_FINGERPRINTS] == list(map(fingerprint, anthropic_pool))
+    assert error.value.status_code == statuses[-1]
+    assert sent_keys(requests) == anthropic_pool
+
+
+@pytest.mark.extra('llm-anthropic')
+def test_an_anthropic_endpoint_refuses_a_pool_with_no_live_key(monkeypatch, anthropic_pool):
+    requests = serve(monkeypatch, [no_credit(), no_credit()])
+    policy = llm(model='anthropic:test-model')
+    with execution(policy) as episode:
+        with pytest.raises(ModelHTTPError, match='credit balance'):
+            episode.complete(observation())
+    with pytest.raises(RuntimeError, match='no credit') as error:
+        with policy.endpoint.open():
+            pytest.fail('The endpoint must refuse the pool before it yields a request function')
+    assert sent_keys(requests) == anthropic_pool
+    assert 'test-secret' not in str(error.value)
+
+
+@pytest.mark.extra('llm-anthropic')
+def test_an_anthropic_bad_request_without_the_credit_message_keeps_the_key(monkeypatch, anthropic_pool):
+    rejected = anthropic_error(400, 'invalid_request_error', 'max_tokens: too large')
+    requests = serve(monkeypatch, [rejected, anthropic_reply('done', FINISHED)])
+    policy = llm(model='anthropic:test-model')
+    with execution(policy) as episode:
+        with pytest.raises(ModelHTTPError, match='max_tokens'):
+            episode.complete(observation())
+    with execution(policy) as episode:
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
+    assert sent_keys(requests) == [anthropic_pool[0]] * 2
+
+
+@pytest.mark.extra('llm-anthropic')
 def test_an_anthropic_episode_records_a_key_switch_while_the_retry_is_still_pending(monkeypatch, anthropic_pool):
     release = threading.Event()
 
     async def pending_reply():
         await asyncio.to_thread(release.wait, 5)
-        return anthropic_reply('done', {'reason': 'finished', 'hindsight': 'check the image'})
+        return anthropic_reply('done', FINISHED)
 
-    requests = serve(monkeypatch, [httpx.Response(400, json=NO_CREDIT), pending_reply])
-    with execution(llm(model='anthropic:test-model')) as (active, rt, clock):
+    requests = serve(monkeypatch, [no_credit(), pending_reply])
+    with execution(llm(model='anthropic:test-model')) as episode:
         try:
-            for _ in range(1000):
-                if len(requests) == 2:
-                    break
-                active.send(observation())
-                rt.wait(0.01)
-            else:
-                pytest.fail('The retry was not sent')
-            active.send(observation())
-            assert rt.metadata_snapshot()[policy_keys.API_KEY_FINGERPRINTS] == list(map(fingerprint, anthropic_pool))
+            episode.run.send(observation())
+            deadline = time.monotonic() + 5
+            while len(requests) < 2 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert len(requests) == 2
+            assert episode.statics[policy_keys.API_KEY_FINGERPRINTS] == list(map(fingerprint, anthropic_pool))
         finally:
             release.set()
-
-
-def test_an_anthropic_episode_stops_when_no_pool_key_has_credit(monkeypatch, anthropic_pool):
-    requests = serve(monkeypatch, [httpx.Response(400, json=NO_CREDIT), httpx.Response(400, json=NO_CREDIT)])
-    with execution(llm(model='anthropic:test-model')) as (active, rt, clock):
-        with pytest.raises(RuntimeError, match='no credit') as error:
-            complete(active, rt, clock, observation())
-        assert rt.metadata_snapshot()[policy_keys.API_KEY_FINGERPRINTS] == list(map(fingerprint, anthropic_pool))
-    assert [request.headers['x-api-key'] for request in requests] == anthropic_pool
-    assert 'test-secret' not in str(error.value)
-    with pytest.raises(RuntimeError, match='no credit'):
-        with Endpoint('anthropic:test-model').open():
-            pytest.fail('The endpoint must refuse a pool with no credit before it yields a client')
-
-
-def test_an_anthropic_bad_request_without_the_credit_message_keeps_the_key(monkeypatch, anthropic_pool):
-    rejected = {'type': 'error', 'error': {'type': 'invalid_request_error', 'message': 'max_tokens: too large'}}
-    finished = anthropic_reply('done', {'reason': 'finished', 'hindsight': 'check the image'})
-    requests = serve(monkeypatch, [httpx.Response(400, json=rejected), finished])
-    policy = llm(model='anthropic:test-model')
-    with execution(policy) as (active, rt, clock):
-        with pytest.raises(ModelHTTPError, match='max_tokens'):
-            complete(active, rt, clock, observation())
-    with execution(policy) as (active, rt, clock):
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
-    assert [request.headers['x-api-key'] for request in requests] == [anthropic_pool[0]] * 2
 
 
 @pytest.mark.parametrize('pool', ['', 'test-secret-first-org,', 'test-secret-first-org, ,test-secret-second-org'])
@@ -431,9 +486,9 @@ def test_anthropic_endpoint_refuses_a_key_pool_with_a_blank_entry(monkeypatch, p
     assert 'test-secret' not in str(error.value)
 
 
+@pytest.mark.extra('llm-anthropic')
 @pytest.mark.parametrize('configured', [False, True])
 def test_anthropic_endpoint_without_a_pool_key_sends_its_own_key_and_records_no_fingerprint(monkeypatch, configured):
-    pytest.importorskip('anthropic')
     requests = serve(monkeypatch, [anthropic_reply('done', {'reason': 'finished', 'hindsight': 'check the image'})])
     own = 'test-secret-single'
     monkeypatch.setenv('ANTHROPIC_API_KEY', own)
@@ -441,13 +496,15 @@ def test_anthropic_endpoint_without_a_pool_key_sends_its_own_key_and_records_no_
     model = 'anthropic:test-model'
     if configured:
         monkeypatch.setenv(ANTHROPIC_API_KEYS_ENV, 'test-secret-first-org')
-        provider = pytest.importorskip('pydantic_ai.providers.anthropic').AnthropicProvider(api_key=own)
-        model = pytest.importorskip('pydantic_ai.models.anthropic').AnthropicModel('test-model', provider=provider)
+        from pydantic_ai.models.anthropic import AnthropicModel  # noqa: PLC0415
+        from pydantic_ai.providers.anthropic import AnthropicProvider  # noqa: PLC0415
+
+        model = AnthropicModel('test-model', provider=AnthropicProvider(api_key=own))
     else:
         monkeypatch.delenv(ANTHROPIC_API_KEYS_ENV, raising=False)
-    with execution(llm(model=model)) as (active, rt, clock):
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
-        assert policy_keys.API_KEY_FINGERPRINTS not in rt.metadata_snapshot()
+    with execution(llm(model=model)) as episode:
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
+        assert policy_keys.API_KEY_FINGERPRINTS not in episode.statics
     assert requests[0].headers['x-api-key'] == own
 
 
@@ -460,10 +517,10 @@ def test_run_records_compact_reply_and_usage(monkeypatch):
 
     monkeypatch.setattr(FunctionModel, 'base_url', property(lambda _: 'https://endpoint-secret.invalid/path-secret/v1'))
     policy = llm(model=FunctionModel(respond))
-    with execution(policy) as (active, rt, clock):
-        clock.advance_to_ns(1000)
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
-        meta = policy.meta() | rt.metadata_snapshot()
+    with execution(policy) as episode:
+        episode.clock.advance_to_ns(1000)
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
+        meta = policy.meta() | episode.statics
     recorded = json.dumps(meta)
     assert 'base_url' not in meta
     assert 'endpoint-secret' not in recorded
@@ -502,8 +559,8 @@ def test_endpoint_deadline_cancels_the_model_request():
         raise AssertionError('The timeout should cancel this request')
 
     endpoint = Endpoint(FunctionModel(delayed), timeout=1.0)
-    with endpoint.open() as client, pytest.raises(TimeoutError):
-        client.request([ModelRequest.user_text_prompt('stop')], [])
+    with endpoint.open() as request, pytest.raises(TimeoutError):
+        request([ModelRequest.user_text_prompt('stop')], [])
     assert cancelled
 
 
@@ -511,8 +568,8 @@ def test_endpoint_propagates_model_errors():
     async def fail(messages, info):
         raise RuntimeError('Request failed')
 
-    with Endpoint(FunctionModel(fail)).open() as client, pytest.raises(RuntimeError, match='Request failed'):
-        client.request([ModelRequest.user_text_prompt('stop')], [])
+    with Endpoint(FunctionModel(fail)).open() as request, pytest.raises(RuntimeError, match='Request failed'):
+        request([ModelRequest.user_text_prompt('stop')], [])
 
 
 def test_each_request_inherits_its_callers_context():
@@ -523,11 +580,11 @@ def test_each_request_inherits_its_callers_context():
         seen.append(marker.get())
         return finish()
 
-    with Endpoint(FunctionModel(respond)).open() as client:
+    with Endpoint(FunctionModel(respond)).open() as request:
         for value in ('first', 'second'):
             context = copy_context()
             context.run(marker.set, value)
-            context.run(client.request, [ModelRequest.user_text_prompt('stop')], [])
+            context.run(request, [ModelRequest.user_text_prompt('stop')], [])
     assert seen == ['first', 'second']
 
 
@@ -540,7 +597,7 @@ def test_config_accepts_a_configured_model_and_records_generation_settings():
 
     model = FunctionModel(respond, model_name='configured', settings={'temperature': 0.25})
     policy = llm(model=model, timeout=2, settings={'temperature': 0.5})
-    with execution(policy) as (active, rt, clock):
-        assert complete(active, rt, clock, observation()) is PolicyEnd.COMPLETE
+    with execution(policy) as episode:
+        assert episode.complete(observation()) is PolicyEnd.COMPLETE
         assert policy.meta()[policy_keys.MODEL] == 'function:configured'
         assert policy.meta()['settings.temperature'] == 0.5

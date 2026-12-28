@@ -9,12 +9,14 @@ from contextlib import nullcontext
 import numpy as np
 import pytest
 
-from positronic import telemetry, telemetry_keys
+from positronic import keys, telemetry, telemetry_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
+from positronic.eval import InferenceCharge
 from positronic.geom import Transform3D
 from positronic.policy.base import Policy, PolicyEnd, Step
 from positronic.policy.codecs import ChangeEEFrame, Codec, Metadata, ResizeMode, TransformImages
 from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.needs import Needs, needs_entry, stated_needs
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 from positronic.policy.spec import from_spec
@@ -73,19 +75,18 @@ def test_codec_work_is_inside_submit(nested):
             threads.append(threading.get_ident())
             return {'value': data['value'] + 10}
 
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     conversion = (
         Sequential(ThreadCodec(), TransformImages(640, 640, mode=ResizeMode.BOUND)) if nested else ThreadCodec()
     )
-    run = runtime.start(
-        Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10), conversion),
-        lambda obs: [{'value': obs['encoded']}],
-    )
+    stack = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10), conversion)
+    run = stack.run(runtime, lambda obs: [{'value': obs['encoded']}])
+    next(run)
     try:
-        first = run.send({})
+        first = run.send(runtime.start_tick())
         assert isinstance(first, Step)
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
-        completed = run.send({})
+        completed = run.send(runtime.start_tick())
         assert isinstance(completed, Step)
         assert dict(first.commands) | dict(completed.commands) == {'value': 52}
         assert completed.resume_at_ns == 100_000_000
@@ -108,6 +109,17 @@ def test_sequential_combines_component_metadata():
     assert Sequential(NamedPlayer(), NamedSchedule(fps=10)).meta() == {'config.fault_handling': True, 'config.fps': 10}
 
 
+def test_sequential_joins_the_needs_of_its_components():
+    class NeedySchedule(ChunkedSchedule):
+        def meta(self):
+            return needs_entry(Needs(observations=(keys.TASK,)))
+
+    stack = Sequential(TrajectoryPlayer(replan_on_error=True), NeedySchedule(fps=10))
+    assert stated_needs(stack.meta()) == Needs(observations=(keys.TASK,))
+    wrist = Metadata(needs_entry(Needs(observations=(keys.WRIST_IMAGE, keys.TASK))))
+    assert stated_needs(Sequential(wrist, stack).meta()) == Needs(observations=(keys.WRIST_IMAGE, keys.TASK))
+
+
 @pytest.mark.parametrize('with_codec', [False, True])
 @pytest.mark.parametrize('timed', [False, True])
 def test_sequence_preserves_normal_processor_completion_and_its_return(with_codec, timed):
@@ -125,9 +137,10 @@ def test_sequence_preserves_normal_processor_completion_and_its_return(with_code
     stack = (
         Sequential(TransformImages(640, 640, mode=ResizeMode.BOUND), Finite()) if with_codec else Sequential(Finite())
     )
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.timings_to(lambda *_: None) if timed else nullcontext():
-        run = runtime.start(stack)
+        run = stack.run(runtime)
+        next(run)
         try:
             assert run.send({}) == Step({'value': 1}, 123)
             with pytest.raises(StopIteration) as end:
@@ -176,6 +189,7 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
             return {'codec': {self.name: self.factor}}
 
     class Forward(Policy):
+        @telemetry.instrument(profile=telemetry.Level.STEP)
         def run(self, runtime, infer):
             obs = yield
             try:
@@ -191,9 +205,10 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
 
     stack = Sequential(TraceCodec('outer', 2), Forward(), TraceCodec('inner', 3))
     assert stack.meta() == {'codec.outer': 2, 'codec.inner': 3}
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'mixed-stack'):
-        run = runtime.start(stack, infer)
+        run = stack.run(runtime, infer)
+        next(run)
         try:
             assert run.send({'value': 1}) == Step({'value': 11}, 123, outputs=outputs)
             assert events == ['outer.encode', 'processor', 'inner.encode', 'infer', 'inner.decode', 'outer.decode']
@@ -222,6 +237,7 @@ def test_generator_forwards_exceptions_and_closes(finish, timed):
     closed = []
 
     class Recover(Policy):
+        @telemetry.instrument(profile=telemetry.Level.STEP)
         def run(self, runtime):
             try:
                 yield
@@ -233,9 +249,10 @@ def test_generator_forwards_exceptions_and_closes(finish, timed):
             finally:
                 closed.append(True)
 
-    runtime = Executor(lambda: 0, simulated=True, charge_inference_time=False)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.timings_to(lambda *_: None) if timed else nullcontext():
-        run = runtime.start(Recover())
+        run = Recover().run(runtime)
+        next(run)
         try:
             if finish != 'close':
                 assert run.send({}) == Step({}, 1)

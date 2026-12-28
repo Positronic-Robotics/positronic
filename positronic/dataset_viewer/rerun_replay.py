@@ -2,6 +2,7 @@
 
 import functools
 import io
+import json
 import logging
 import tempfile
 import threading
@@ -13,6 +14,7 @@ from collections.abc import Callable, Generator, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 from fractions import Fraction
+from math import inf
 from pathlib import Path
 from typing import Any, cast
 
@@ -24,11 +26,12 @@ import rerun_bindings
 from av.video.stream import VideoStream
 from eval_vocabulary.progress import LADDER, STATE_SIGNAL
 from eval_vocabulary.timeline import RECORDING_TIMELINE_ORDER
+from positronic_model_server.serialization import deserialise
 from rerun.blueprint.datatypes import TextLogColumn, TextLogColumnKind
 from rerun.urdf import UrdfTree
 
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD
-from positronic import keys
+from positronic import geom, keys
 from positronic.dataset.dataset import Dataset
 from positronic.dataset.episode import Episode
 from positronic.dataset.local_dataset import LocalDataset
@@ -40,6 +43,8 @@ from positronic.drivers.camera import CAPTURE_TIME
 from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.eval import keys as eval_keys
+from positronic.eval import mount_pose
+from positronic.policy import keys as policy_keys
 from positronic.utils.rerun_compat import flatten_numeric, log_series_styles
 
 # TODO: 3D visualization roles (pose_signals, joint_signals) are currently read from episode
@@ -74,6 +79,16 @@ def _pose_color(name: str) -> list[int]:
 _MAX_PLOTTED_WIDTH = 32
 
 
+@dataclass(frozen=True)
+class PlayedSteps:
+    """The steps of the played chunks of one command, in the order of their due times: the due time of each step on
+    each of ``clocks``, and the values of each step as a row of ``values``."""
+
+    clocks: tuple[str, ...]
+    due_ns: np.ndarray
+    values: np.ndarray
+
+
 @dataclass
 class EpisodeSignals:
     videos: list[str]
@@ -85,6 +100,8 @@ class EpisodeSignals:
     # channel line up, and otherwise the distinct values in the order they first appear.
     texts: dict[str, list[str]] = field(default_factory=dict)
     neither_numeric_nor_text: list[str] = field(default_factory=list)
+    # The steps of the played chunks of the policy log that are drawn over the plot of each command.
+    chunks: dict[str, PlayedSteps] = field(default_factory=dict)
 
     @property
     def plotted(self) -> dict[str, int]:
@@ -238,6 +255,101 @@ def _last_part(name: str) -> str | None:
     return mark if channel else None
 
 
+# A bytes value shows each array of at most this many values in full, and a larger one as its type and shape.
+_MAX_SHOWN_ARRAY_SIZE = 16
+
+
+def _readable(value: Any) -> Any:
+    """``value`` as JSON data, with each large array as its type and shape and each bytes value as its size."""
+    if isinstance(value, np.ndarray):
+        return value.tolist() if value.size <= _MAX_SHOWN_ARRAY_SIZE else f'{value.dtype}{list(value.shape)}'
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, bytes):
+        return f'{len(value)} bytes'
+    if isinstance(value, dict):
+        return {(key if isinstance(key, str) else repr(key)): _readable(item) for key, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [_readable(item) for item in value]
+    return value
+
+
+def _as_text(value: str | bytes) -> str:
+    """One value of a text signal as text. Bytes show the value of their msgpack, the encoding of each wire."""
+    if not isinstance(value, bytes):
+        return str(value)
+    try:
+        decoded = deserialise(value)
+    except ValueError:  # bytes of another encoding: their size is all the viewer can show
+        return f'{len(value)} bytes'
+    return json.dumps(_readable(decoded), default=repr)
+
+
+_PLAN = f'{policy_keys.LOG_PREFIX}{policy_keys.PlanLog.NAME}'
+_PLAN_START = f'{_PLAN}.{policy_keys.PlanLog.START_NS}'
+_CHUNK_PREFIX = f'{_PLAN}.{policy_keys.PlanLog.CHUNK}.'
+_ACTION_FPS = f'{policy_keys.POLICY_META}.{policy_keys.ACTION_FPS}'
+_ACTION_HORIZON = f'{policy_keys.POLICY_META}.{policy_keys.ACTION_HORIZON_SEC}'
+
+
+def _coordinates(sig: Signal, timelines: Iterable[str]) -> list[tuple[int, ...]]:
+    """The coordinates of each sample of ``sig`` on ``timelines``."""
+    return list(zip(*(np.asarray(sig.timestamps(name)).tolist() for name in timelines), strict=True))
+
+
+@dataclass(frozen=True)
+class _PlanTiming:
+    """When each step of a played chunk of the policy log is due.
+
+    ``start_at`` holds the start of each chunk, by the coordinates on ``timelines`` that the start and the chunk of one
+    answer share. A chunk that a replan made old has no start. ``period_ns`` is ``1 / action_fps`` of the policy.
+    ``horizon_ns`` is its ``action_horizon_sec``: a step due at or after it does not play.
+    """
+
+    timelines: tuple[str, ...]
+    start_at: dict[tuple[int, ...], int]
+    period_ns: float
+    horizon_ns: float
+
+    @classmethod
+    def of(cls, ep: Episode, ep_signals: dict[str, Signal]) -> '_PlanTiming | None':
+        """The timing of the plan of ``ep``, or None for an episode that states no rate of its policy or has no start
+        of a chunk."""
+        starts = ep_signals.get(_PLAN_START)
+        if _ACTION_FPS not in ep.static or starts is None or not len(starts):
+            return None
+        timelines = tuple(starts.timelines)
+        start_at = dict(zip(_coordinates(starts, timelines), starts.values(), strict=True))
+        horizon_ns = round(ep.static[_ACTION_HORIZON] * 1e9) if _ACTION_HORIZON in ep.static else inf
+        return cls(timelines, start_at, 1e9 / ep.static[_ACTION_FPS], horizon_ns)
+
+    def played_steps(self, chunks: Signal, width: int) -> PlayedSteps:
+        """Each step of each chunk in ``chunks`` that has a start, as ``width`` values. A step of NaN values and a step
+        due at or after the horizon are left out."""
+        tables = np.asarray(chunks.values(), dtype=np.float64).reshape(len(chunks), -1, width)
+        due, rows = [np.empty(0, dtype=np.int64)], [np.empty((0, width))]
+        for coordinates, table in zip(_coordinates(chunks, self.timelines), tables, strict=True):
+            if (start_ns := self.start_at.get(coordinates)) is None:
+                continue
+            offsets_ns = np.round(np.arange(len(table)) * self.period_ns)
+            steps = np.flatnonzero(~np.isnan(table).all(axis=1) & (offsets_ns < self.horizon_ns))
+            due.append(start_ns + offsets_ns[steps].astype(np.int64))
+            rows.append(table[steps])
+        due_ns = np.concatenate(due)
+        order = np.argsort(due_ns, kind='stable')
+        # A due time is on the world clock, so it holds on each world timeline that the chunk has.
+        clocks = tuple(clock for clock in self.timelines if clock in (HARNESS_WORLD, EMITTED_WORLD, RECEIVED_WORLD))
+        return PlayedSteps(clocks, due_ns[order], np.concatenate(rows)[order])
+
+
+def _step_width(name: str, dim: int, signals: EpisodeSignals) -> int | None:
+    """The width of one step of ``name``, a chunk of the policy log of ``dim`` values: the width of the plotted command
+    of its name, where that width divides ``dim``. None for a signal that is not such a chunk."""
+    command = name.removeprefix(_CHUNK_PREFIX)
+    width = signals.plotted.get(command) if command != name else None
+    return width if width is not None and dim % width == 0 else None
+
+
 def _collect_signal_groups(ep: Episode) -> EpisodeSignals:
     pose_set = set(ep.static.get(eval_keys.POSE_SIGNALS, []))
     joint_set = set(ep.static.get(eval_keys.JOINT_SIGNALS, []))
@@ -245,8 +357,11 @@ def _collect_signal_groups(ep: Episode) -> EpisodeSignals:
     # singular one baked in, so without this a released episode loses its arm model and joint names.
     if _SINGULAR_JOINT_SIGNAL in ep.static:
         joint_set.add(ep.static[_SINGULAR_JOINT_SIGNAL])
+    ep_signals = ep.signals  # `Episode.signals` builds a new dict on every read
+    plan = _PlanTiming.of(ep, ep_signals)
     signals = EpisodeSignals(videos=[], numerics=[], dims={}, poses=[], joints=[])
-    for name, sig in ep.signals.items():
+    # Each chunk of the policy log comes after every other signal, so that the plot of its command is known.
+    for name, sig in sorted(ep_signals.items(), key=lambda item: item[0].startswith(_CHUNK_PREFIX)):
         if not len(sig):
             continue  # No sample to show, and no kind: the kind is read from the first sample.
         if sig.kind == Kind.IMAGE:
@@ -259,8 +374,8 @@ def _collect_signal_groups(ep: Episode) -> EpisodeSignals:
             continue
 
         first = sig[0][0]
-        if isinstance(first, str):
-            values = list(dict.fromkeys(str(value) for value in sig.values()))
+        if isinstance(first, str | bytes):
+            values = list(dict.fromkeys(_as_text(value) for value in sig.values()))
             on_ladder = _last_part(name) == _STATE_MARK and set(values) <= set(_STAGE_CODES)
             signals.texts[name] = list(_STAGE_CODES) if on_ladder else values
             continue
@@ -272,6 +387,9 @@ def _collect_signal_groups(ep: Episode) -> EpisodeSignals:
             dim = _infer_dims(sig)
         except Exception:
             dim = 1
+        if plan is not None and (width := _step_width(name, dim, signals)) is not None:
+            signals.chunks[name.removeprefix(_CHUNK_PREFIX)] = plan.played_steps(sig, width)
+            continue
         signals.numerics.append(name)
         signals.dims[name] = dim
         if name in pose_set:
@@ -529,12 +647,6 @@ ARM_CHARTS: Charts = {
 }
 
 
-def _arm_signal(name: str, arm: str | None) -> str:
-    """``name``, a signal of a one-arm robot, as the signal of ``arm``: the arm follows the channel."""
-    channel, dot, rest = name.partition('.')
-    return f'{keys.arm_channel(channel, arm)}{dot}{rest}'
-
-
 # TODO(#839): read the arms, and which signals are each arm's, from signal meta.
 def _recorded_arms(names: Iterable[str]) -> list[str | None]:
     """The arms whose state ``names`` record. None is the unnamed arm of a one-arm robot, and comes first."""
@@ -542,7 +654,7 @@ def _recorded_arms(names: Iterable[str]) -> list[str | None]:
     for name in names:
         # ``robot_state.left.q`` puts the arm between the channel and the last part.
         arm = name.partition('.')[2].rpartition('.')[0] or None
-        if name in {_arm_signal(state, arm) for state in (keys.JOINTS, keys.EE_POSE, keys.JOINT_VEL)}:
+        if name in {keys.arm_signal(state, arm) for state in (keys.JOINTS, keys.EE_POSE, keys.JOINT_VEL)}:
             arms.add(arm)
     return sorted(arms, key=lambda arm: (arm is not None, arm or ''))
 
@@ -550,9 +662,9 @@ def _recorded_arms(names: Iterable[str]) -> list[str | None]:
 def _arm_charts(arm: str | None) -> Charts:
     """``ARM_CHARTS`` by the signal names of ``arm``."""
     return {
-        chart: {label: _arm_signal(signal, arm) for label, signal in lines.items()}
+        chart: {label: keys.arm_signal(signal, arm) for label, signal in lines.items()}
         if isinstance(lines, dict)
-        else [_arm_signal(signal, arm) for signal in lines]
+        else [keys.arm_signal(signal, arm) for signal in lines]
         for chart, lines in ARM_CHARTS.items()
     }
 
@@ -633,6 +745,31 @@ def _opening_timeline(ep: Episode, timeline: str | None) -> str | None:
     return timeline
 
 
+@dataclass(frozen=True)
+class ReplayAxes:
+    """Where a replay puts each sample: `recorded` is also put on `recorded_also_on`, and each clock in `starts`
+    counts from its start, so the replay opens at +0 s."""
+
+    recorded_also_on: str | None
+    starts: dict[str, int]
+
+
+def replay_axes(ep: Episode, timeline: str | None = None) -> ReplayAxes:
+    """The axes of the replay of `ep` that opens on `timeline`. A clock starts at its first sample in `ep`."""
+    opening = _opening_timeline(ep, timeline)
+    recorded_also_on = opening if opening in _RECORDED_CLOCK_TIMELINES else None
+    starts: dict[str, int] = {}
+    for sig in ep.signals.values():
+        if not len(sig):
+            continue
+        firsts = {name: sig.bounds(name).start for name in sig.timelines if name in _DURATION_TIMELINES}
+        if recorded_also_on is not None and RECORDED_TIME in firsts and recorded_also_on not in firsts:
+            firsts[recorded_also_on] = firsts[RECORDED_TIME]
+        for name, first in firsts.items():
+            starts[name] = min(first, starts.get(name, first))
+    return ReplayAxes(recorded_also_on, starts)
+
+
 def _build_blueprint(
     signals: EpisodeSignals, ep: Episode, layout: ReplayLayout | None, timeline: str | None = None
 ) -> rrb.Blueprint:
@@ -696,12 +833,14 @@ def _size_capped_to(width: int, height: int, max_resolution: int) -> tuple[int, 
     return max(_MIN_ENCODED_SIDE, int(width * scale) // 2 * 2), max(_MIN_ENCODED_SIDE, int(height * scale) // 2 * 2)
 
 
-def _timestamp_columns(sig: Signal, recorded_also_on: str | None) -> dict[str, np.ndarray]:
-    """Each timeline of `sig`. A signal on `recorded` and not on `recorded_also_on` is put on it too."""
+def _timestamp_columns(sig: Signal, axes: ReplayAxes) -> dict[str, np.ndarray]:
+    """Each timeline of `sig`, counted from its start in `axes`. A signal on `recorded` and not on
+    `axes.recorded_also_on` is put on it too."""
     columns = {name: np.asarray(sig.timestamps(name), dtype=np.int64) for name in sig.timelines}
-    if recorded_also_on is not None and RECORDED_TIME in columns and recorded_also_on not in columns:
-        columns[recorded_also_on] = columns[RECORDED_TIME]
-    return columns
+    also_on = axes.recorded_also_on
+    if also_on is not None and RECORDED_TIME in columns and also_on not in columns:
+        columns[also_on] = columns[RECORDED_TIME]
+    return {name: values - axes.starts.get(name, 0) for name, values in columns.items()}
 
 
 def _rerun_indexes(timestamps: dict[str, np.ndarray]) -> list[rr.TimeColumn]:
@@ -810,7 +949,7 @@ def _log_video_signals(
     drainer: _BinaryStreamDrainer,
     max_resolution: int,
     max_hz: float,
-    recorded_also_on: str | None,
+    axes: ReplayAxes,
 ) -> Iterator[bytes]:
     """Log stored videos as frame references, every frame kept, and raw images as a video stream thinned to
     ``max_hz``."""
@@ -818,7 +957,7 @@ def _log_video_signals(
         sig = ep.signals[name]
         if not len(sig):
             continue
-        timestamps = _timestamp_columns(sig, recorded_also_on)
+        timestamps = _timestamp_columns(sig, axes)
         if isinstance(sig, VideoSignal):
             video_bytes = _mp4_reduced_to(sig.video_path, max_resolution)
             asset = rr.AssetVideo(contents=video_bytes, media_type='video/mp4')
@@ -874,7 +1013,7 @@ def _log_numeric_signals(
     signals: EpisodeSignals,
     drainer: _BinaryStreamDrainer,
     max_hz: float,
-    recorded_also_on: str | None,
+    axes: ReplayAxes,
 ) -> Generator[bytes, None, dict[str, tuple[dict[str, np.ndarray], np.ndarray]]]:
     """Log numeric time-series via send_columns. Returns pose/joint data for 3D logging.
 
@@ -894,7 +1033,7 @@ def _log_numeric_signals(
         sig = ep.signals[key]
         if len(sig) == 0:
             continue
-        timestamps = _timestamp_columns(sig, recorded_also_on)
+        timestamps = _timestamp_columns(sig, axes)
         try:
             vals = np.asarray(sig.values(), dtype=np.float64)
         except (TypeError, ValueError):
@@ -1013,7 +1152,12 @@ def _log_urdf_robot(
         tree = UrdfTree.from_file_path(str(urdf_path), entity_path_prefix=prefix)
 
     # An unattached root link frame shares no space with the poses, and the loader leaves it that way.
-    root = rr.Transform3D(translation=mount or np.zeros(3), child_frame=tree.root_link().name)
+    base = geom.Transform3D.identity if mount is None else mount_pose(mount)
+    root = rr.Transform3D(
+        translation=base.translation,
+        quaternion=rr.Quaternion(xyzw=base.rotation.as_quat_xyzw),
+        child_frame=tree.root_link().name,
+    )
     rr.log(prefix, root, static=True, recording=rec)
     yield from drainer.drain()
 
@@ -1087,11 +1231,7 @@ def _changes(values: np.ndarray) -> np.ndarray:
 
 
 def _log_text_signals(
-    rec: rr.RecordingStream,
-    ep: Episode,
-    signals: EpisodeSignals,
-    drainer: _BinaryStreamDrainer,
-    recorded_also_on: str | None,
+    rec: rr.RecordingStream, ep: Episode, signals: EpisodeSignals, drainer: _BinaryStreamDrainer, axes: ReplayAxes
 ) -> Iterator[bytes]:
     """Log each text value to the text log, and a plotted text signal as a step plot of its value indices.
 
@@ -1103,8 +1243,8 @@ def _log_text_signals(
         sig = ep_signals[key]
         if not len(sig):
             continue
-        timestamps = _timestamp_columns(sig, recorded_also_on)
-        texts = np.asarray([str(value) for value in sig.values()], dtype=object)
+        timestamps = _timestamp_columns(sig, axes)
+        texts = np.asarray([_as_text(value) for value in sig.values()], dtype=object)
         changes = _changes(texts)
         time_idx = _rerun_indexes({name: values[changes] for name, values in timestamps.items()})
         text_columns = rr.TextLog.columns(text=texts[changes])
@@ -1123,6 +1263,29 @@ def _log_text_signals(
             _send_scalar_columns(
                 rec, key, {name: values[shown] for name, values in timestamps.items()}, indices.reshape(-1, 1)
             )
+        yield from drainer.drain()
+
+
+def _log_chunk_styles(rec: rr.RecordingStream, command: str, width: int, names: list[str] | None) -> None:
+    """Show the chunk of each value of ``command`` as points, named by the value."""
+    path = f'/signals/{command}/chunk'
+    labels = names or [str(i) for i in range(width)]
+    for i in range(width):
+        style = rr.SeriesPoints(names=[f'chunk {labels[i]}'], marker_sizes=[2.0])
+        rr.log(path if width == 1 else f'{path}/{i}', style, static=True, recording=rec)
+
+
+def _log_chunks(
+    rec: rr.RecordingStream, ep: Episode, signals: EpisodeSignals, drainer: _BinaryStreamDrainer, axes: ReplayAxes
+) -> Iterator[bytes]:
+    """Draw each chunk that the policy played over the plot of its command, as a point at the time each step was
+    due."""
+    for command, steps in signals.chunks.items():
+        if not len(steps.due_ns):
+            continue
+        timestamps = {clock: steps.due_ns - axes.starts.get(clock, 0) for clock in steps.clocks}
+        _log_chunk_styles(rec, command, steps.values.shape[1], _value_names(command, signals, ep))
+        _send_scalar_columns(rec, f'{command}/chunk', timestamps, steps.values)
         yield from drainer.drain()
 
 
@@ -1180,9 +1343,8 @@ def _log_episode(
     # the swap returns runs an orphan sweep when it dies, outside the lock.
     drainer = _BinaryStreamDrainer(rec.binary_stream(), min_bytes=2**20)
     signals = _collect_signal_groups(ep)
-    opening = _opening_timeline(ep, timeline)
-    recorded_also_on = opening if opening in _RECORDED_CLOCK_TIMELINES else None
-    blueprint = _build_blueprint(signals, ep, layout, opening)
+    axes = replay_axes(ep, timeline)
+    blueprint = _build_blueprint(signals, ep, layout, timeline)
     with _RERUN_RECORDING_LIST_LOCK:
         _send_blueprint(rec, blueprint)
     if signals.unplotted:
@@ -1195,9 +1357,10 @@ def _log_episode(
     _setup_series_names(rec, signals, ep)
     yield from drainer.drain()
 
-    yield from _log_video_signals(rec, ep, signals, drainer, max_resolution, max_hz, recorded_also_on)
-    pose_data = yield from _log_numeric_signals(rec, ep, signals, drainer, max_hz, recorded_also_on)
-    yield from _log_text_signals(rec, ep, signals, drainer, recorded_also_on)
+    yield from _log_video_signals(rec, ep, signals, drainer, max_resolution, max_hz, axes)
+    pose_data = yield from _log_numeric_signals(rec, ep, signals, drainer, max_hz, axes)
+    yield from _log_chunks(rec, ep, signals, drainer, axes)
+    yield from _log_text_signals(rec, ep, signals, drainer, axes)
     yield from drainer.drain(force=True)  # flush numerics to client before slow pose trails
     yield from _log_pose_signals(rec, ep, signals, pose_data, drainer)
     yield from drainer.drain(force=True)
