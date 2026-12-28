@@ -1,7 +1,7 @@
-"""The i2rt YAM arm: the driver in `driver`, its FK/IK in `kinematics`, its settle tuning in `settle`, how its gripper
-closes on an object in `grasp`, the torque it asks i2rt to add in `compensation`, the log of its CAN chain in
-`chain_log`, the temperature limits of its motors in `heat`, and a read of the registers of a motor in
-`motor_registers`. It publishes the shared `arm_state.SixJointState`."""
+"""The i2rt YAM arm: the driver in `driver`, its FK/IK in `kinematics`, its settle tuning in `settle`, its grasp
+tuning in `grasp`, the torque it asks i2rt to add in `compensation`, the log of its CAN chain in `chain_log`, the
+temperature limits of its motors in `heat`, and a read of the registers of a motor in `motor_registers`. It publishes
+the shared `arm_state.SixJointState`."""
 
 import importlib
 

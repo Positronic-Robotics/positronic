@@ -244,6 +244,7 @@ Returned frame type is **decoded uint8 image (H×W×3)**. Decoding is on-demand;
 * Writer encodes frames to video file using the specified codec (default: H.264).
 * For every input frame, the timestamp is appended to the `frames.parquet` index.
 * The frame number in the video corresponds to the index position in the timestamp array.
+* While the disk is slow, the encoded data waits in memory. When 64 MiB of one file wait, `append` waits too.
 
 ### 16-bit image
 
