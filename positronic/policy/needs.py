@@ -10,6 +10,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from positronic.policy import keys as policy_keys
+from positronic.policy.base import UnmetNeeds as UnmetNeeds
 
 
 class Needs(BaseModel):
@@ -18,10 +19,6 @@ class Needs(BaseModel):
     model_config = ConfigDict(frozen=True, extra='forbid')
 
     observations: tuple[str, ...] = ()
-
-
-class UnmetNeeds(RuntimeError):
-    """A run does not give what its policy needs."""
 
 
 def needs_entry(needs: Needs) -> dict[str, Any]:
