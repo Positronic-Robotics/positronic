@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from positronic.drivers.roboarm.motion import Motion, quintic_time, travel_s, turned_step_range
+from positronic.drivers.roboarm.motion import Motion, quintic_time, travel_has_arrived, travel_s, turned_step_range
 
 ONES = np.ones(3)
 
@@ -53,6 +53,22 @@ def test_a_travel_takes_the_time_of_the_joint_that_travels_farthest_at_the_speed
 
 def test_a_short_travel_takes_the_least_time():
     assert travel_s(np.zeros(3), np.array([0.0, 0.06, 0.0]), speed=0.6, least_s=1.0) == 1.0
+
+
+@pytest.mark.parametrize(
+    ('off', 'read_at', 'arrived'),
+    [
+        ([0.0, 0.04, -0.04], 2.0, True),
+        ([0.0, 0.04, -0.04], 1.9, False),  # the travel still runs
+        ([0.0, 0.0, -0.06], 2.0, False),
+        ([0.0, 0.06, 0.0], 9.0, False),
+        ([0.0, np.nan, 0.0], 2.0, False),
+    ],
+)
+def test_a_travel_has_arrived_once_it_is_over_and_each_joint_is_within_the_tolerance(
+    off: list[float], read_at: float, arrived: bool
+):
+    assert travel_has_arrived(ONES + off, read_at, ONES, ends_at=2.0, tolerance_rad=0.05) is arrived
 
 
 def test_a_step_that_a_check_turns_stays_in_the_joint_range_and_the_bounds_and_may_always_rest():

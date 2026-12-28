@@ -62,6 +62,7 @@ from ..guard import (
 from ..heat import Hold, Overheat, Stop, StopRule, StopWords, hold_off, open_between_holds
 from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
+from ..motion import travel_has_arrived
 from ..pose_follow import DEFAULT_FOLLOW, FollowTuning, PoseFollow
 from .guard import TrossenGuard
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
@@ -779,7 +780,7 @@ class _Arm(DriverRun[command.CommandType]):
                 self.read()
                 if not at_teardown:
                     self.raise_stop()
-                if self.clock.now() >= arrives_from and bool(np.all(np.abs(self.q - target) < tolerance)):
+                if travel_has_arrived(self.q, self.clock.now(), target, arrives_from, tolerance):
                     return arrived
                 if self.link_down:
                     logger.error(f'The arm at {self.ip} stopped answering on its way to {what}')

@@ -15,6 +15,7 @@ from typing import Protocol
 
 import numpy as np
 
+from positronic.drivers.roboarm.motion import travel_has_arrived
 from positronic.utils import check_finite_nonnegative, check_finite_positive, check_positive_int
 
 
@@ -121,11 +122,11 @@ def travel_to_rest(
             ends, travels = latest, travels + 1
         reading = leader.reading()
         assert reading is not None
-        gap = float(np.max(np.abs(reading.joints - rest)))
-        if reading.taken_ns >= ends * 1e9 and gap <= check.tolerance_rad:
+        if travel_has_arrived(reading.joints, reading.taken_ns / 1e9, rest, ends, check.tolerance_rad):
             logger.info(f'{name} is at rest')
             return RestOutcome.AT_REST
         if time.monotonic() >= ends + check.margin_s:
+            gap = float(np.max(np.abs(reading.joints - rest)))
             logger.error(f'{name} is {gap:.2f} rad from rest, and it can fall when it goes idle')
             return RestOutcome.NOT_AT_REST
         time.sleep(poll_s)
