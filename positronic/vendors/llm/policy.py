@@ -260,8 +260,7 @@ class Conversation:
             if named
             else '',
             f'{self._policy.rig_notes} ' if self._policy.rig_notes else '',
-            f'Motion limits: {json.dumps(asdict(self._policy.motion))}. '
-            f'API call budget, including corrections and pictures: {self._policy.max_calls}.',
+            f'Motion limits: {json.dumps(asdict(self._policy.motion))}.',
         ])
         self._record({
             'event': 'instructions',
