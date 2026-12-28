@@ -68,8 +68,8 @@ jobs:
               - positronic/cfg/embodiment.py
               - positronic/cfg/eval/real/yam.py
 
-  # Pull requests run Python 3.13 on Ubuntu split across two balanced shards, skipping the five YAM test files
-  # (which `yam` and `yam-harness` run when roboarm files change). Pushes to main run the full matrix below.
+  # Pull requests run Python 3.13 on Ubuntu split across two shards of about equal time, skipping the five YAM
+  # test files (which `yam` and `yam-harness` run when roboarm files change). Pushes to main run the full matrix below.
   core-pr:
     needs: changes
     if: github.event_name == 'pull_request' && needs.changes.outputs.code == 'true'
