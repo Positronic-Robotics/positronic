@@ -22,7 +22,7 @@ from positronic.dataset.time import Time
 from positronic.dataset.vector import RECORDED_TIME, SIGNAL_VERSION, SIGNAL_VERSION_KEY
 from positronic.dataset.video import FrameSize, LibavEncoder, VideoSignal, VideoSignalWriter, preferred_or_fallback
 
-from .utils import references_a_collector_follows
+from .utils import NEEDS_FILE_LEASES, file_that_stands_still, references_a_collector_follows
 
 
 @pytest.fixture
@@ -331,6 +331,37 @@ class TestLibavEncoder:
         w.abort()
         assert not video_paths['video'].exists()
         assert not video_paths['frames'].exists()
+
+    @NEEDS_FILE_LEASES
+    def test_append_returns_while_the_video_file_stands_still_and_every_frame_is_kept(
+        self, video_paths: dict[str, Path]
+    ):
+        encoder = LibavEncoder(options=(('preset', 'ultrafast'), ('threads', '1')))
+        times = [1000 * (i + 1) for i in range(60)]
+        with VideoSignalWriter(video_paths['video'], video_paths['frames'], encoder) as w:
+            with file_that_stands_still(video_paths['video']):
+                for i, ts in enumerate(times):
+                    w.append(create_frame(i * 4, (64, 96, 3)), Time(**{RECORDED_TIME: ts}))
+                assert video_paths['video'].stat().st_size == 0
+
+        signal = VideoSignal(video_paths['video'], video_paths['frames'])
+        assert list(signal.timestamps(RECORDED_TIME)) == times
+        for i, (frame, _) in enumerate(signal):
+            assert_frames_equal(frame, create_frame(i * 4, (64, 96, 3)), tolerance=2)
+
+    @pytest.mark.parametrize('surfaces_on', ['append', 'close'])
+    def test_a_failed_write_of_the_video_file_surfaces_and_the_writer_can_abort(self, tmp_path: Path, surfaces_on: str):
+        encoder = LibavEncoder(options=(('preset', 'ultrafast'), ('threads', '1')))
+        w = VideoSignalWriter(tmp_path / 'absent' / 'cam.mp4', tmp_path / 'frames.parquet', encoder)
+        with pytest.raises(RuntimeError, match='Video encoding failed') as raised:
+            for i in range(1000 if surfaces_on == 'append' else 1):
+                w.append(create_frame(i % 256, (64, 96, 3)), Time(**{RECORDED_TIME: i}))
+            assert surfaces_on == 'close'
+            w.__exit__(None, None, None)
+        assert isinstance(raised.value.__cause__, FileNotFoundError)
+        if surfaces_on == 'append':
+            w.abort()
+            assert not (tmp_path / 'frames.parquet').exists()
 
     @staticmethod
     def _written_video(video_path: Path, frames_index_path: Path):
