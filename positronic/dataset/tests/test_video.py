@@ -349,19 +349,22 @@ class TestLibavEncoder:
         for i, (frame, _) in enumerate(signal):
             assert_frames_equal(frame, create_frame(i * 4, (64, 96, 3)), tolerance=2)
 
-    @pytest.mark.parametrize('surfaces_on', ['append', 'close'])
-    def test_a_failed_write_of_the_video_file_surfaces_and_the_writer_can_abort(self, tmp_path: Path, surfaces_on: str):
+    def test_append_raises_after_a_failed_write_of_the_video_file_and_the_writer_can_abort(self, tmp_path: Path):
         encoder = LibavEncoder(options=(('preset', 'ultrafast'), ('threads', '1')))
         w = VideoSignalWriter(tmp_path / 'absent' / 'cam.mp4', tmp_path / 'frames.parquet', encoder)
         with pytest.raises(RuntimeError, match='Video encoding failed') as raised:
-            for i in range(1000 if surfaces_on == 'append' else 1):
+            for i in range(1000):
                 w.append(create_frame(i % 256, (64, 96, 3)), Time(**{RECORDED_TIME: i}))
-            assert surfaces_on == 'close'
+        assert isinstance(raised.value.__cause__, FileNotFoundError)
+        w.abort()
+        assert not (tmp_path / 'frames.parquet').exists()
+
+    def test_close_raises_after_a_failed_write_of_the_video_file(self, tmp_path: Path):
+        w = VideoSignalWriter(tmp_path / 'absent' / 'cam.mp4', tmp_path / 'frames.parquet')
+        w.append(create_frame(0, (64, 96, 3)), Time(**{RECORDED_TIME: 0}))
+        with pytest.raises(RuntimeError, match='Video encoding failed') as raised:
             w.__exit__(None, None, None)
         assert isinstance(raised.value.__cause__, FileNotFoundError)
-        if surfaces_on == 'append':
-            w.abort()
-            assert not (tmp_path / 'frames.parquet').exists()
 
     @staticmethod
     def _written_video(video_path: Path, frames_index_path: Path):
