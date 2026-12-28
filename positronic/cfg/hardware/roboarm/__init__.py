@@ -18,10 +18,10 @@ from positronic.drivers.roboarm.trossen import pace as trossen_pace_limits
 if TYPE_CHECKING:
     import shared_kinematics as sk
 
+    from positronic.drivers.gripper.grasp import GraspTuning
     from positronic.drivers.roboarm.obstacles import Box, Obstacles
     from positronic.drivers.roboarm.trossen.leader import TrossenLeader
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
-    from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.heat import HeatLimits
     from positronic.drivers.roboarm.yam.settle import SettleTuning
     from positronic.drivers.roboarm.yam.stream import StreamTuning

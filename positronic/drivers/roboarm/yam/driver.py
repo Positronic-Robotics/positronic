@@ -29,6 +29,7 @@ from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault, FaultKind, device_fault
 from positronic.drivers.gripper import aperture
 from positronic.drivers.gripper.force_cap import checked_gripper_force_cap
+from positronic.drivers.gripper.grasp import Grasp, GraspTuning, capped_target
 from positronic.drivers.utils import (
     CommandReceipt,
     DriverRun,
@@ -59,7 +60,7 @@ from ..pose_follow import PoseFollow
 from ..servo import Servo
 from . import chain_log
 from .compensation import I2RT_COMPENSATION, Compensation, FrictionFade, GravityModel
-from .grasp import Grasp, GraspTuning, capped_target
+from .grasp import MAX_GRASP_STEP_S
 from .guard import YamGuard, yam_parts
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import YamKinematics
@@ -292,7 +293,7 @@ def _limit_gripper(
         )
     gripper, (closed, opened) = info[_GRIPPER_INDEX], info[_GRIPPER_LIMITS]
     closing = np.sign(closed - opened)  # the sign of a closing move in motor radians
-    grasp = None if grasp_tuning is None else Grasp(grasp_tuning, closing, abs(opened - closed))
+    grasp = None if grasp_tuning is None else Grasp(grasp_tuning, closing, abs(opened - closed), MAX_GRASP_STEP_S)
     *_, force_to_torque = info[_GRIPPER_TYPE].get_gripper_limiter_params(info[_ARM_TYPE])
     stall_limit_n = info[_LIMIT_GRIPPER_EFFORT] if info[_LIMIT_GRIPPER_EFFORT] > 0 else None  # None: the limiter is off
     send = chain._update_joint_state
