@@ -10,7 +10,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import AsyncExitStack, contextmanager
 from contextvars import copy_context
 from functools import partial
-from typing import Self
+from typing import ClassVar, Self
 from urllib.parse import urlsplit
 
 from pydantic_ai.direct import model_request
@@ -29,61 +29,41 @@ logger = logging.getLogger(__name__)
 
 # The environment variable that holds the comma-separated pool of Anthropic API keys.
 ANTHROPIC_API_KEYS_ENV = 'ANTHROPIC_API_KEYS'
-# The pool keys that the API refuses or whose organization has no credit. No episode of this process draws them again.
-_DEAD_ANTHROPIC_KEYS: set[str] = set()
-
-
-def _draw_key(keys: Iterable[str]) -> str | None:
-    """A random key of ``keys`` that is not dead, or ``None`` when none is left."""
-    live = [key for key in keys if key not in _DEAD_ANTHROPIC_KEYS]
-    # A system draw: no seed that a sim or a library sets makes every episode take the same key.
-    return secrets.choice(live) if live else None
-
-
-def _fingerprint(key: str) -> str:
-    return hashlib.sha256(key.encode()).hexdigest()[:8]
-
-
-def _has_no_credit(error: ModelHTTPError) -> bool:
-    # Anthropic gives no error type of its own to an organization with no credit, only this message.
-    match error.body:
-        case {'error': {'type': 'invalid_request_error', 'message': str(message)}}:
-            return error.status_code == 400 and message.startswith('Your credit balance is too low')
-    return False
-
-
-def _is_key_dead(error: ModelHTTPError) -> bool:
-    return error.status_code in (401, 403) or _has_no_credit(error)
-
-
-def _is_api_busy(error: ModelHTTPError) -> bool:
-    return error.status_code == 429 or error.status_code >= 500
-
-
-def _anthropic_model(name: str, key: str) -> Model:
-    # The Anthropic SDK comes with the optional `llm-anthropic` extra.
-    from pydantic_ai.models.anthropic import AnthropicModel  # noqa: PLC0415
-    from pydantic_ai.providers.anthropic import AnthropicProvider  # noqa: PLC0415
-
-    return AnthropicModel(name, provider=AnthropicProvider(api_key=key))
 
 
 class AnthropicPoolModel(WrapperModel):
     """An Anthropic model on a key from the ``ANTHROPIC_API_KEYS`` pool.
 
-    A request that fails on its key tries each other live key at most once. A refused key or a key with no credit is
-    dead for this process. A busy API kills no key. The episode records the fingerprints of the keys it used.
+    A request that fails on its key tries each other live key at most once.
     """
 
+    # The keys that the API refuses or whose organization has no credit. No episode of this process draws them again.
+    _dead_keys: ClassVar[set[str]] = set()
+
     def __init__(self, name: str, pool: list[str]):
-        key = _draw_key(pool)
+        key = self._draw_key(pool)
         if key is None:
             raise RuntimeError(f'Each key in {ANTHROPIC_API_KEYS_ENV} is refused or has no credit')
-        super().__init__(_anthropic_model(name, key))
+        super().__init__(self._model(name, key))
         self._pool = pool
         self._key = key
         self._used: list[str] = []
         self._models = AsyncExitStack()
+
+    @classmethod
+    def _draw_key(cls, keys: Iterable[str]) -> str | None:
+        """A random key of ``keys`` that is not dead, or ``None`` when none is left."""
+        live = [key for key in keys if key not in cls._dead_keys]
+        # A system draw: no seed that a sim or a library sets makes every episode take the same key.
+        return secrets.choice(live) if live else None
+
+    @staticmethod
+    def _model(name: str, key: str) -> Model:
+        # The Anthropic SDK comes with the optional `llm-anthropic` extra.
+        from pydantic_ai.models.anthropic import AnthropicModel  # noqa: PLC0415
+        from pydantic_ai.providers.anthropic import AnthropicProvider  # noqa: PLC0415
+
+        return AnthropicModel(name, provider=AnthropicProvider(api_key=key))
 
     async def __aenter__(self) -> Self:
         await self._models.enter_async_context(self.wrapped)
@@ -92,11 +72,29 @@ class AnthropicPoolModel(WrapperModel):
     async def __aexit__(self, *args) -> None:
         await self._models.aclose()
 
+    @staticmethod
+    def _fingerprint(key: str) -> str:
+        return hashlib.sha256(key.encode()).hexdigest()[:8]
+
     def _record_use(self) -> None:
-        fingerprint = _fingerprint(self._key)
+        fingerprint = self._fingerprint(self._key)
         if self._used[-1:] != [fingerprint]:
             self._used.append(fingerprint)
             telemetry.set_static(policy_keys.API_KEY_FINGERPRINTS, list(self._used))
+
+    @staticmethod
+    def _is_key_dead(error: ModelHTTPError) -> bool:
+        if error.status_code in (401, 403):
+            return True
+        # Anthropic gives no error type of its own to an organization with no credit, only this message.
+        match error.body:
+            case {'error': {'type': 'invalid_request_error', 'message': str(message)}}:
+                return error.status_code == 400 and message.startswith('Your credit balance is too low')
+        return False
+
+    @staticmethod
+    def _is_api_busy(error: ModelHTTPError) -> bool:
+        return error.status_code == 429 or error.status_code >= 500
 
     async def request(
         self,
@@ -111,20 +109,20 @@ class AnthropicPoolModel(WrapperModel):
             try:
                 return await self.wrapped.request(messages, model_settings, model_request_parameters)
             except ModelHTTPError as error:
-                if _is_key_dead(error):
-                    _DEAD_ANTHROPIC_KEYS.add(self._key)
-                elif not _is_api_busy(error):
+                if self._is_key_dead(error):
+                    self._dead_keys.add(self._key)
+                elif not self._is_api_busy(error):
                     raise
-                key = _draw_key(untried)
+                key = self._draw_key(untried)
                 if key is None:
                     raise
                 logger.warning(
                     'Anthropic answered %d to key %s; the request retries on key %s',
                     error.status_code,
-                    _fingerprint(self._key),
-                    _fingerprint(key),
+                    self._fingerprint(self._key),
+                    self._fingerprint(key),
                 )
-            self.wrapped = await self._models.enter_async_context(_anthropic_model(self.model_name, key))
+            self.wrapped = await self._models.enter_async_context(self._model(self.model_name, key))
             self._key = key
 
 

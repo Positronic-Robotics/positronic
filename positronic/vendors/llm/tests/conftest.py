@@ -10,7 +10,7 @@ def anthropic_pool(monkeypatch) -> list[str]:
     from positronic.vendors.llm import client  # noqa: PLC0415
 
     pool = ['test-secret-first-org', 'test-secret-second-org']
-    monkeypatch.setattr(client, '_DEAD_ANTHROPIC_KEYS', set())
+    monkeypatch.setattr(client.AnthropicPoolModel, '_dead_keys', set())
     monkeypatch.setattr(secrets, 'choice', lambda keys: keys[0])
     monkeypatch.setenv(client.ANTHROPIC_API_KEYS_ENV, ','.join(pool))
     monkeypatch.delenv('ANTHROPIC_CUSTOM_HEADERS', raising=False)

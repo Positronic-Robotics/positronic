@@ -35,7 +35,7 @@ To spread `anthropic:` episodes over the keys of different organizations, set `A
 A call that fails on its key can retry on another key from the list. It tries each other key at most once:
 
 - The API refuses the key (HTTP 401 or 403), or the organization of the key has no credit: the call retries, and no later episode of the process uses that key. Anthropic gives a missing credit no error type of its own, so the policy finds it from the text of the error message.
-- The API is busy (HTTP 429 or 5xx): the call retries after the SDK's own retries on the first key. All keys stay in use.
+- The API is busy (HTTP 429 or 5xx): the call retries after the SDK's own retries on the key. All keys stay in use.
 
 The episode stays on the new key. When no key is left to try, the episode stops with the last error of the API. All the attempts of a call share its `timeout`. The pool does not apply to a `gateway/anthropic:` model, which uses the gateway key, or to a configured `Model`, which uses its own provider. Do not put keys in arguments or config values: the episode records those.
 
