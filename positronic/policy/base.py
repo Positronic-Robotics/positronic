@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import Executor as WorkerExecutor
-from typing import Any, ClassVar, Generic, ParamSpec, Self
+from contextlib import closing, contextmanager
+from typing import Any, ClassVar, Generic, ParamSpec, Self, cast
 
 from attr import dataclass, field
 from eval_vocabulary.episode import PolicyEnd
@@ -65,6 +66,25 @@ Obs = Mapping[str, Any]
 Commands = Mapping[str, Any]
 
 
+class UnmetNeeds(RuntimeError):
+    """The caller cannot supply the observations a run requires."""
+
+
+@dataclass(frozen=True)
+class Signature:
+    """The interface of one run, expressed in the child's own observation names."""
+
+    required: tuple[str, ...] = ()
+    optional: tuple[str, ...] = ()
+
+    def resolve(self, offered: Iterable[str]) -> frozenset[str]:
+        """Select names without reading any values. Refuse a missing required input before driving the child."""
+        available = frozenset(offered)
+        if missing := sorted(set(self.required) - available):
+            raise UnmetNeeds(f'Missing required observations: {missing}')
+        return available.intersection(self.required + self.optional)
+
+
 @dataclass
 class Step:
     """Commands for the outer processor, auxiliary outputs, and the next requested call time.
@@ -76,6 +96,28 @@ class Step:
     commands: Commands
     resume_at_ns: int
     outputs: Mapping[str, Any] = field(factory=dict)
+
+
+SignatureRun = Generator[Signature | Step | None, Obs, PolicyEnd]
+
+
+@contextmanager
+def prepare(run: SignatureRun) -> Iterator[tuple[Signature | None, Generator[Step, Obs, PolicyEnd]]]:
+    """Read the first yield, return it with the same generator, and close the generator on exit.
+
+    A bare yield leaves inputs unspecified: the parent decides what to supply. ``Signature()`` declares no inputs.
+    After the first yield the child must yield only steps. Finish work using the run before leaving the context.
+    """
+    with closing(run):
+        try:
+            signature = next(run)
+        except StopIteration as end:
+            raise TypeError(f'A run returned {end.value!r} before its first yield') from None
+        if signature is not None and not isinstance(signature, Signature):
+            raise TypeError('Expected a Signature or None before the first observation')
+
+        # Generator has one yield type for both phases. Only the first yield can be a signature.
+        yield signature, cast(Generator[Step, Obs, PolicyEnd], run)
 
 
 P = ParamSpec('P')

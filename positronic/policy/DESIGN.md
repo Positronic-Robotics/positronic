@@ -448,6 +448,19 @@ An output whose value is a mapping fails the step.
 Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
 
+### Preparing a child from its signature
+
+`with prepare(child()) as (signature, run):` reads the first yield of a [`SignatureRun`](base.py).
+A bare `yield` gives `None`: the child leaves its inputs unspecified and the parent decides what to supply.
+`yield Signature()` explicitly selects no inputs. `run` is the same generator, now typed as
+`Generator[Step, Obs, PolicyEnd]`. Each `run.send(obs)` must yield a `Step` or raise `StopIteration`
+with the child's `PolicyEnd` as its `value`. `prepare` checks only the first yield and closes the run on exit.
+
+For an explicit signature, `signature.resolve(offered)` checks names without reading values. It rejects
+missing required names and selects only requested names that the parent offers. The parent chooses
+which optional inputs to supply and how to produce them. This is a contract between parent and child. The harness still starts a `PolicyRun`
+and checks [declared needs](docs/needs.md).
+
 ### Selectors
 
 A selector runs named sources on each observation, and a pick rule names the source that drives.
