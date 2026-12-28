@@ -137,28 +137,21 @@ class GapChecks:
         )
         self._link_widening_m = arm_gap_m - hand_gap_m  # a check of two links adds it to the clearance of the checks
 
-    @staticmethod
-    def _rows(capsules: Sequence['sk.WorldCapsule']) -> np.ndarray:
-        return np.array([[*c.a, *c.b, c.radius] for c in capsules], dtype=np.float64).reshape(-1, 7)
-
     def at(self, joints: np.ndarray) -> PartCapsules:
-        return PartCapsules(
-            *(self._rows(guard.capsules_at(joints)) for guard in (self._links, self._hand, self._fingers))
-        )
+        return PartCapsules(*(guard.capsule_rows_at(joints) for guard in (self._links, self._hand, self._fingers)))
 
-    @staticmethod
-    def _bodies(rows: np.ndarray, wider_m: float = 0.0) -> list['sk.WorldCapsule']:
-        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
-        return [sk.WorldCapsule(row[:3], row[3:6], row[6] + wider_m) for row in rows]
+    def _wider(self, rows: np.ndarray) -> np.ndarray:
+        rows = rows.copy()
+        rows[:, 6] += self._link_widening_m
+        return rows
 
     def clear_step(self, starts: Sequence[np.ndarray], step: np.ndarray, others: Sequence[PartCapsules]) -> np.ndarray:
         """``step``, or the part of it, with one slide, that each check lets through from each of ``starts``. A pair
         nearer than its gap may only stay or go apart."""
-        links = [self._bodies(other.links) for other in others]
-        wide_links = [self._bodies(other.links, self._link_widening_m) for other in others]
-        hands = [self._bodies(other.hand) for other in others]
-        fingers = [self._bodies(other.fingers) for other in others]
+        links = [other.links for other in others]
+        wide_links = [self._wider(rows) for rows in links]
+        hands = [other.hand for other in others]
+        fingers = [other.fingers for other in others]
         checks = (
             (self._links, [*wide_links, *hands, *fingers]),
             (self._hand, [*links, *hands]),
