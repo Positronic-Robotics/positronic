@@ -60,7 +60,8 @@ class OraStandIn:
 
     Each observation answers `CHUNK`, after a reasoning turn for the chunks that `reasons_before` indexes: by default
     the first of each episode, as Ora's opening turn does. With `chunks_before_done`, the observation after that many
-    chunks ends the episode as done. With `flexible_shapes`, the server takes camera shapes per episode.
+    chunks ends the episode as done. With `flexible_shapes`, the server takes camera shapes per episode. With `swings`,
+    every other chunk moves the left arm the other way.
     """
 
     def __init__(
@@ -68,10 +69,12 @@ class OraStandIn:
         chunks_before_done: int | None = None,
         flexible_shapes: bool = True,
         reasons_before: Collection[int] = (0,),
+        swings: bool = False,
     ):
         self._chunks_before_done = chunks_before_done
         self._reasons_before = reasons_before
         self._flexible_shapes = flexible_shapes
+        self._swings = swings
         self.episodes: list[Episode] = []
 
     @staticmethod
@@ -146,9 +149,12 @@ class OraStandIn:
             connection.close(1000, 'task complete')
             return
         self._send(connection, 'route', session, answer, turn_id=1, route='action')
+        actions = CHUNK.copy()
+        if self._swings and episode.chunks % 2:
+            actions[:, 0:3] *= -1
         chunk = {
             **answer,
-            Field.ACTIONS: CHUNK,
+            Field.ACTIONS: actions,
             Field.TIMING: {'prepare_ms': 1.0, 'generate_ms': 2.0, 'decode_ms': 1.0, 'total_ms': 4.0},
         }
         self._send(
@@ -214,9 +220,9 @@ class Logged(StrEnum):
 
 
 # A checkout of Ora with the modules that `backend.py` imports. The forward kinematics copies the 6 joints of each arm
-# into its pose and its gripper into the state; the inverse kinematics steps each row 0.01 from its seed and takes the
-# grippers of the chunk. An arm whose chunk moves less than 1 mm stands still. Each call writes a line to the log that
-# `ORA_STAND_IN_LOG` names.
+# into its pose and its gripper into the state; the inverse kinematics steps each row 0.01 from its seed, down for a
+# chunk that moves the left arm back, and takes the grippers of the chunk. An arm whose chunk moves less than 1 mm
+# stands still. Each call writes a line to the log that `ORA_STAND_IN_LOG` names.
 _MODULES = {
     'serving/sglang/omni_yam/kinematics.py': """
         import json
@@ -254,7 +260,8 @@ _MODULES = {
             def plan(self, chunk, anchor, seed, previous):
                 record({PLAN: {ANCHOR: anchor.tolist(), SEED: seed.tolist(),
                                PREVIOUS: None if previous is None else previous.tolist()}})
-                rows = [seed + 0.01 * (index + 1) for index in range(len(chunk))]
+                step = -0.01 if chunk[-1, 0] < 0 else 0.01
+                rows = [seed + step * (index + 1) for index in range(len(chunk))]
                 for row, action in zip(rows, chunk):
                     row[[6, 13]] = action[[9, 19]]
                 still = tuple(bool(np.abs(chunk[:, arm * 10 : arm * 10 + 3]).max() < 1e-3) for arm in (0, 1))
