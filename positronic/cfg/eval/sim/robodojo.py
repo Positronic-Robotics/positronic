@@ -1,9 +1,10 @@
 import logging
 import random
+from contextlib import nullcontext
 
 import configuronic as cfn
 
-from positronic.cfg.eval import number_trials, require_finite_positive, spec
+from positronic.cfg.eval import env_server_address, number_trials, require_finite_positive, spec
 from positronic.drivers.roboarm.models import bundled_arx_x5_model
 from positronic.eval import Eval, Task
 from positronic.eval import keys as eval_keys
@@ -13,7 +14,9 @@ from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
 from positronic.simulator.robodojo.launcher import serve_robodojo
 
 
-@cfn.config(task=None, dimension=None, layout_set=0, seed=None, trial_count=None, timeout=None)
+@cfn.config(
+    task=None, dimension=None, layout_set=0, seed=None, trial_count=None, timeout=None, env_server=None, batch_size=None
+)
 def _robodojo_eval(
     task: str | list[str] | None,
     dimension: str | None,
@@ -21,6 +24,8 @@ def _robodojo_eval(
     seed: int | None,
     trial_count: int | None,
     timeout: float | None,
+    env_server: str | None,
+    batch_size: int | None,
 ) -> Eval:
     """A RoboDojo eval: the embodiment proxies a remote RoboDojo env with two ARX X5 arms, and the task carries the
     scenario.
@@ -45,6 +50,13 @@ def _robodojo_eval(
     of each trial gives the text of its layout as the instruction. The embodiment publishes the X5 model, and reports
     and takes the pose of each arm at its ``gripper`` site. RoboDojo's own IK solves a pose command.
 
+    ``env_server`` is the ``host:port`` of a RoboDojo env server that already runs, which this eval shares with other
+    evals: each drives one slot. Without it, the eval launches a server of its own, with one slot.
+    ``batch_size`` is how many evals start each batch on that server; the server builds that many slots for them.
+    Without it, a batch waits for every slot of the server. One batch holds one task and one layout set: the server
+    refuses a batch whose resets differ. Each eval runs all its own trials, so evals with the same arguments run the
+    same layouts.
+
     The eval records four privileged signals at each step, and never gives them to the policy. ``object_pose`` holds
     the pose of each object of the layout. ``checks`` holds RoboDojo's counters of the task's checks, from which
     RoboDojo derives its reward. ``process_score`` is RoboDojo's process score, from 0 to 100. ``commanded_grip``
@@ -54,7 +66,8 @@ def _robodojo_eval(
     require_finite_positive('timeout', timeout)
     if timeout is not None:
         logging.warning('--eval.timeout %ss replaces the deadline after the step limit of each task', timeout)
-    proxy = RemoteEnvControlSystem(RobodojoAdapter(CAMERAS), serve_robodojo())
+    serve = serve_robodojo() if env_server is None else nullcontext(env_server_address(env_server))
+    proxy = RemoteEnvControlSystem(RobodojoAdapter(CAMERAS), serve, batch_size)
     embodiment = remote_embodiment(
         proxy, CAMERAS, descriptor='remote.robodojo.arx_x5_bimanual', static_meta=bundled_arx_x5_model()
     )
