@@ -26,7 +26,7 @@ from positronic.drivers.roboarm.command import (
     JointPosition,
 )
 from positronic.policy import control
-from positronic.policy.base import Commands, Policy, PolicyRun, Runtime, Step
+from positronic.policy.base import Commands, Policy, PolicyGenerator, Runtime, Step, prepare
 from positronic.policy.codecs import UnpackSamples
 from positronic.utils.lazy import OverlayMapping
 
@@ -213,12 +213,11 @@ class SwitchHold(Policy):
         return self._policy.meta()
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         hold = _Hold(self._channels, self._step_limits)
         unpack = UnpackSamples()
-        run = self._policy.run(runtime)
-        try:
-            obs = yield next(run)
+        with prepare(self._policy.run(runtime)) as run:
+            obs = yield run.signature
             while True:
                 values = unpack.encode(obs)
                 try:
@@ -235,5 +234,3 @@ class SwitchHold(Policy):
                         event = control.Event(kind='hold', source=rig.held_back, cause=rig.cause)
                         outputs[control.CONTROL_EVENT] = control.encode_events([event])
                 obs = yield Step(rig.commands, step.resume_at_ns, outputs=outputs)
-        finally:
-            run.close()
