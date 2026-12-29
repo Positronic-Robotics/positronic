@@ -117,6 +117,17 @@ class _LayoutManager:
         return np.array([self._index[inst_name], 0.5, 0.8], dtype=np.float32), np.array([1.0, 0.0, 0.0, 0.0])
 
 
+class _SeedManager:
+    """Stands in for RoboDojo's ``SeedManager``: one layout file per number, from 0."""
+
+    _LAYOUT_COUNT = 50
+
+    def get_seed_scene_info(self, seed: int) -> dict[str, Any]:
+        if seed not in range(self._LAYOUT_COUNT):
+            raise ValueError(f'Seed {seed} not found in seed list.')
+        return {'layout': int(seed)}
+
+
 class _RewardManager:
     """Stands in for RoboDojo's ``RewardManager`` after its reset: no check, no query and a process score of 0."""
 
@@ -152,6 +163,7 @@ class _EvalEnv:
         self.unstable, self.succeed_at, self.unstable_at = unstable, succeed_at, unstable_at
         self.robot_manager = _RobotManager(robots)
         self.scene_manager = SimpleNamespace(layout_manager=_LayoutManager(objects))
+        self.seed_manager = _SeedManager()
         self.reward_manager = _RewardManager()
         self.commands: dict[str, list[float]] = {}
         self.obs_manager = SimpleNamespace(collect_interval=10.0)
@@ -172,7 +184,9 @@ class _EvalEnv:
         self.end_flag, self.success, self.count = [False], [True], 0
         self.unstable_envs: set[int] = set()
         self.reward_manager, self.commands = _RewardManager(), {}
-        if seed[0] in self.unstable:
+        (self.layout,) = [self.seed_manager.get_seed_scene_info(s)['layout'] for s in seed]
+        self.env_seeds = [int(s) for s in seed]
+        if self.layout in self.unstable:
             self.end_flag, self.success = [True], [False]
             raise _Unstable
         # The robot's initial state: each gripper open.
@@ -286,8 +300,8 @@ def _token(task: str = 'stack_bowls', layout_set: int = 0) -> dict[str, Any]:
     return {keys.TOKEN_TASK: task, keys.TOKEN_LAYOUT_SET: layout_set}
 
 
-def _draws(layout: int = 0) -> dict[int, Any]:
-    return {0: {keys.DRAW_LAYOUT: layout}}
+def _draws(layout: int = 0, seed: int = 0) -> dict[int, Any]:
+    return {0: {keys.DRAW_LAYOUT: layout, keys.DRAW_SEED: seed}}
 
 
 def _joint_action(q: np.ndarray, grip: float) -> dict[str, Any]:
@@ -338,10 +352,19 @@ def test_a_reset_records_the_root_of_each_arm_in_the_env_frame_as_its_mount(make
     np.testing.assert_allclose(mounts['robot_state.right.q'], [0.0, -0.3, 0.75, *_ROOT_QUAT], atol=1e-6)
 
 
-def test_a_reset_reads_the_layout_of_the_draw_and_starts_the_task_as_robodojo_does(make_env: _MakeEnv):
+@pytest.mark.parametrize('seed', [7, 1007])
+def test_an_episode_takes_its_layout_file_and_its_seed_from_the_draw(make_env: _MakeEnv, seed: int):
     env, built = make_env()
 
-    env.reset(_token(), _draws(7))
+    env.reset(_token(), _draws(7, seed))
+
+    assert (built[0].layout, built[0].env_seeds) == (7, [seed])
+
+
+def test_a_reset_starts_the_task_as_robodojo_does(make_env: _MakeEnv):
+    env, built = make_env()
+
+    env.reset(_token(), _draws())
 
     assert built[0].calls == ['reset', 'run_reward', 'get_score']
 

@@ -35,8 +35,9 @@ LAYOUT = 'robodojo.layout'
 # The fields of a reset token.
 TOKEN_TASK = 'task'
 TOKEN_LAYOUT_SET = 'layout_set'
-# The field of a reset draw.
+# The fields of a reset draw: the layout in the layout set, and the seed of RoboDojo's random choices in the episode.
 DRAW_LAYOUT = 'layout'
+DRAW_SEED = 'seed'
 
 # The fault of an episode that RoboDojo finds unstable: at reset, the layout fails RoboDojo's stability check; after a
 # step, the task marks the episode unstable. RoboDojo's own eval leaves such a layout out of its count.

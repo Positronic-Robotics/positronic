@@ -1,19 +1,26 @@
 import logging
+import random
 
 import configuronic as cfn
 
 from positronic.cfg.eval import number_trials, require_finite_positive, spec
 from positronic.drivers.roboarm.models import bundled_arx_x5_model
 from positronic.eval import Eval, Task
+from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem, remote_embodiment
 from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
 from positronic.simulator.robodojo.launcher import serve_robodojo
 
 
-@cfn.config(task=None, dimension=None, layout_set=0, trial_count=None, timeout=None)
+@cfn.config(task=None, dimension=None, layout_set=0, seed=None, trial_count=None, timeout=None)
 def _robodojo_eval(
-    task: str | list[str] | None, dimension: str | None, layout_set: int, trial_count: int | None, timeout: float | None
+    task: str | list[str] | None,
+    dimension: str | None,
+    layout_set: int,
+    seed: int | None,
+    trial_count: int | None,
+    timeout: float | None,
 ) -> Eval:
     """A RoboDojo eval: the embodiment proxies a remote RoboDojo env with two ARX X5 arms, and the task carries the
     scenario.
@@ -22,8 +29,12 @@ def _robodojo_eval(
     ``memory``, ``precision``, ``long-horizon`` or ``open``. A ``_random`` task is in the dimension of its base task.
     An unbound selection selects every task. The env resolves the selection when the run starts.
 
-    Each trial is one layout of ``layout_set`` (0, 1 or 2): RoboDojo makes each layout in advance, and seeds the
-    episode with the index of the layout. A layout that RoboDojo finds unstable ends its trial with the fault
+    Each trial is one layout of ``layout_set`` (0, 1 or 2), which RoboDojo makes in advance. The seed of its episode is
+    ``seed`` plus the number of the layout, and each trial records it. The seed changes only the random choices of
+    RoboDojo in the episode, and ``seed`` 0 gives the seeds of RoboDojo's own eval. With no ``seed``, each run draws one
+    for all its trials.
+
+    A layout that RoboDojo finds unstable ends its trial with the fault
     ``unstable_layout``. RoboDojo's own eval leaves such a layout out of its count, and runs the next layout of the set
     in its place. Without ``trial_count``, each task runs every layout of the set: the episodes of RoboDojo's own eval
     (``eval_nums``), and the spare layouts after them. RoboDojo's score of a task is over its first ``eval_nums``
@@ -51,6 +62,8 @@ def _robodojo_eval(
     def tasks() -> list[Task]:
         # The seconds between the step limit of a task and the default deadline of its trial.
         timeout_margin_sec = 10.0
+        # RoboDojo's random generators take a seed of 32 bits, and the layout number is added to this one.
+        run_seed = seed if seed is not None else random.randrange(2**31)
         trials = []
         selection = spec(**{robodojo_keys.SELECT_TASK: task, robodojo_keys.SELECT_DIMENSION: dimension})
         for listed in proxy.tasks(selection):
@@ -60,7 +73,15 @@ def _robodojo_eval(
             trial = Task(instruction=listed.instruction, timeout_sec=deadline)
             layouts = trial_count if trial_count is not None else params[robodojo_keys.LAYOUTS][layout_set]
             trials += [
-                (trial, {**params, robodojo_keys.LAYOUT_SET: layout_set, robodojo_keys.LAYOUT: layout})
+                (
+                    trial,
+                    {
+                        **params,
+                        robodojo_keys.LAYOUT_SET: layout_set,
+                        robodojo_keys.LAYOUT: layout,
+                        eval_keys.SEED: run_seed + layout,
+                    },
+                )
                 for layout in range(layouts)
             ]
         return number_trials(trials)

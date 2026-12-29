@@ -157,17 +157,40 @@ def test_a_trial_count_runs_that_many_layouts_of_each_task_from_the_first(listin
     assert [layout for _, _, layout in _layouts(trials)] == [0, 1, 2, 3, 0, 1, 2, 3]
 
 
-def test_the_trials_of_one_task_share_a_token_and_draw_their_own_layouts(listing: _Listing):
-    trials = list(robodojo_cfg.benchmark.override(layout_set=2, trial_count=2).instantiate().tasks())
+def test_the_trials_of_one_task_share_a_token_and_draw_their_own_layouts_and_seeds(listing: _Listing):
+    trials = list(robodojo_cfg.benchmark.override(layout_set=2, seed=500, trial_count=2).instantiate().tasks())
     adapter = RobodojoAdapter(CAMERAS)
     scenes = [trial.prepare_args[eval_keys.SCENE] for trial in trials]
 
     first, second, other, _ = [adapter.reset_token(scene) for scene in scenes]
     assert first == {robodojo_keys.TOKEN_TASK: 'stack_bowls', robodojo_keys.TOKEN_LAYOUT_SET: 2}
     assert first == second != other
-    assert adapter.reset_token({k: v for k, v in scenes[0].items() if k != robodojo_keys.LAYOUT}) == first
+    drawn = {robodojo_keys.LAYOUT, eval_keys.SEED}
+    assert adapter.reset_token({k: v for k, v in scenes[0].items() if k not in drawn}) == first
     draws = [adapter.reset_draw(scene) for scene in scenes[:2]]
-    assert draws == [{robodojo_keys.DRAW_LAYOUT: 0}, {robodojo_keys.DRAW_LAYOUT: 1}]
+    assert draws == [
+        {robodojo_keys.DRAW_LAYOUT: 0, robodojo_keys.DRAW_SEED: 500},
+        {robodojo_keys.DRAW_LAYOUT: 1, robodojo_keys.DRAW_SEED: 501},
+    ]
+
+
+def _seed_offsets(trials: list) -> list[int]:
+    """The seed of each trial less the number of its layout."""
+    return [trial.meta[eval_keys.SEED] - trial.meta[robodojo_keys.LAYOUT] for trial in trials]
+
+
+@pytest.mark.parametrize('seed', [0, 500])
+def test_the_seed_of_a_trial_is_the_seed_of_the_run_plus_the_layout_number(listing: _Listing, seed: int):
+    trials = list(robodojo_cfg.benchmark.override(seed=seed).instantiate().tasks())
+
+    assert _seed_offsets(trials) == [seed] * len(trials)
+
+
+def test_a_run_with_no_seed_draws_one_for_all_its_trials(listing: _Listing):
+    runs = [_seed_offsets(list(robodojo_cfg.benchmark.instantiate().tasks())) for _ in range(5)]
+
+    assert all(len(set(offsets)) == 1 for offsets in runs)
+    assert len({offsets[0] for offsets in runs}) > 1
 
 
 def test_each_trial_records_its_task_its_layout_its_step_limit_and_the_episodes_of_robodojos_eval(listing: _Listing):

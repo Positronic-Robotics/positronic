@@ -24,7 +24,7 @@ from robodojo_env import RobodojoEnv
 from scipy.spatial.transform import Rotation
 
 _TOKEN = {keys.TOKEN_TASK: 'stack_bowls', keys.TOKEN_LAYOUT_SET: 0}
-_DRAWS = {0: {keys.DRAW_LAYOUT: 0}}
+_DRAWS = {0: {keys.DRAW_LAYOUT: 0, keys.DRAW_SEED: 0}}
 
 
 def _reset(env: RobodojoEnv) -> dict[str, Any]:

@@ -3,8 +3,8 @@
 This module must work in RoboDojo's own interpreter without Positronic installed. It imports no RoboDojo module:
 ``serve.py`` builds RoboDojo's ``EvalEnv`` and gives this env a builder.
 
-The env drives the ``EvalEnv`` as RoboDojo's own eval client does. A reset runs ``EvalEnv.reset`` on the draw's
-layout, and then the hooks that RoboDojo's ``run_eval`` runs before the first action. A step is one
+The env drives the ``EvalEnv`` as RoboDojo's own eval client does. A reset runs ``EvalEnv.reset`` on the layout
+and the seed of the draw, and then the hooks that RoboDojo's ``run_eval`` runs before the first action. A step is one
 ``take_action_batch``: RoboDojo moves each arm to its joint target over one control period and checks the task. The
 episode ends at RoboDojo's own verdict: the task succeeds, the episode reaches the task's step limit, or RoboDojo marks
 the episode unstable. The privileged fields of an observation come from RoboDojo's state with no check evaluated again,
@@ -58,6 +58,27 @@ def object_poses(native: Any, env: int) -> dict[str, np.ndarray]:
     return poses
 
 
+class _EpisodeSeed(int):
+    """The seed of an episode for ``EvalEnv.reset``, with the ``layout`` of the episode.
+
+    RoboDojo takes one number for the layout file and for its random choices. ``_find_layouts_by_number`` gives the
+    layout file its own number.
+    """
+
+    layout: int
+
+    def __new__(cls, seed: int, layout: int) -> '_EpisodeSeed':
+        episode_seed = super().__new__(cls, seed)
+        episode_seed.layout = layout
+        return episode_seed
+
+
+def _find_layouts_by_number(seed_manager: Any) -> None:
+    """Make RoboDojo's ``SeedManager`` find the layout of an ``_EpisodeSeed`` by its ``layout``, not by the seed."""
+    layout_of = seed_manager.get_seed_scene_info
+    seed_manager.get_seed_scene_info = lambda seed: layout_of(seed.layout)
+
+
 class RobodojoEnv(EnvProtocol):
     """RoboDojo's tasks, one episode at a time.
 
@@ -107,6 +128,7 @@ class RobodojoEnv(EnvProtocol):
         if self._key != (task, layout_set):
             self.close()
             self._native = self._eval_env(task, layout_set)
+            _find_layouts_by_number(self._native.seed_manager)
             self._log_ik_failures(self._native.robot_manager)
             self._key = (task, layout_set)
         return self._native
@@ -230,7 +252,8 @@ class RobodojoEnv(EnvProtocol):
             native.close()
         self._fault = None
         try:
-            native.reset(seed=[int(draws[self._ENV][keys.DRAW_LAYOUT])])
+            draw = draws[self._ENV]
+            native.reset(seed=[_EpisodeSeed(draw[keys.DRAW_SEED], draw[keys.DRAW_LAYOUT])])
         except self._unstable_layout:
             self._fault = keys.FAULT_UNSTABLE_LAYOUT
         else:

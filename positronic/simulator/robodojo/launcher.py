@@ -149,6 +149,6 @@ def serve_robodojo(host: str = 'localhost') -> AbstractContextManager[tuple[str,
     """Run a RoboDojo server for the context's lifetime and yield its address (the ``serve_subprocess`` contract).
 
     The server runs one episode at a time. Each reset token names the task and the layout set, and each draw
-    names the layout.
+    names the layout and the seed.
     """
     return serve_subprocess(_spawn, host)

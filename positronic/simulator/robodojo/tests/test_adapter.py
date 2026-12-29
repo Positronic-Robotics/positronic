@@ -35,18 +35,19 @@ def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_its_actio
     }
 
 
-def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_the_layout():
+def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_the_layout_and_the_seed():
     params = {
         eval_keys.TASK: 'stack_bowls',
         robodojo_keys.STEP_LIMIT: 800,
         robodojo_keys.LAYOUT_SET: 1,
         robodojo_keys.LAYOUT: 12,
+        eval_keys.SEED: 512,
     }
 
     adapter = RobodojoAdapter(CAMERAS)
 
     assert adapter.reset_token(params) == {robodojo_keys.TOKEN_TASK: 'stack_bowls', robodojo_keys.TOKEN_LAYOUT_SET: 1}
-    assert adapter.reset_draw(params) == {robodojo_keys.DRAW_LAYOUT: 12}
+    assert adapter.reset_draw(params) == {robodojo_keys.DRAW_LAYOUT: 12, robodojo_keys.DRAW_SEED: 512}
 
 
 def _raw_obs() -> dict:
