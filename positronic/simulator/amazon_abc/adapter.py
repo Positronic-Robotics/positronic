@@ -33,7 +33,6 @@ class AbcAdapter(WireCommandAdapter):
     def _reset_token(self, params: dict[str, Any]) -> Any:
         return {
             mapping.TOKEN_TASK: params[eval_keys.TASK],
-            mapping.TOKEN_SEED: params.get(eval_keys.SEED),
             mapping.TOKEN_CAMERA_HEIGHT: params[abc_keys.CAMERA_HEIGHT],
             mapping.TOKEN_CAMERA_WIDTH: params[abc_keys.CAMERA_WIDTH],
             mapping.TOKEN_CAMERA_VIEW: params[abc_keys.CAMERA_VIEW],
@@ -41,7 +40,7 @@ class AbcAdapter(WireCommandAdapter):
         }
 
     def reset_draw(self, params: dict[str, Any]) -> Any:
-        return None
+        return {mapping.DRAW_SEED: params.get(eval_keys.SEED)}
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
         obs = arm_observations(raw_obs, self.arms, self.grip_arms, self._measure)

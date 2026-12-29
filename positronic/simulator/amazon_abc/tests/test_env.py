@@ -30,8 +30,7 @@ _TOKEN = {
     mapping.TOKEN_CAMERA_VIEW: mapping.CameraView.ZED_X.value,
     mapping.TOKEN_EPISODE_STEPS: 3540,
 }
-# The server passes the draw of each env slot, and ABC serves one.
-_DRAWS = {0: None}
+_DRAWS = {0: {mapping.DRAW_SEED: 0}}
 
 
 _SCENE = (
@@ -67,6 +66,7 @@ class _FakeScene:
         # How many builds raise as ABC's unseeded build-time draw raises when it cannot lay out a scene.
         self.failed_layouts = 0
         self.builds = 0
+        self.seeds: list[int | None] = []  # the seed of each reset
         # How many observations were rendered after a reset, as a moved camera needs.
         self.renders = 0
         # The gripper width ABC reports per arm, in i2rt's aperture (1 open).
@@ -76,6 +76,7 @@ class _FakeScene:
         pass
 
     def reset(self, seed: int | None = None, randomize: bool = True) -> tuple[dict[str, Any], dict[str, Any]]:
+        self.seeds.append(seed)
         return self._obs(), {}
 
     def get_obs(self) -> dict[str, Any]:
@@ -367,6 +368,13 @@ def test_abc_truncates_a_trial_at_the_steps_the_token_names(env, scene):
     assert scene.max_episode_steps == 50
 
 
+def test_the_draw_seeds_the_scene_that_the_token_built(env: Any, scene: _FakeScene):
+    for seed in (3, 4, None):
+        env.reset(_TOKEN, {0: {mapping.DRAW_SEED: seed}})
+
+    assert (scene.builds, scene.seeds) == (1, [3, 4, None])
+
+
 def test_a_token_with_other_episode_steps_builds_the_env_again(env, scene):
     env.reset(_TOKEN, _DRAWS)
     env.reset({**_TOKEN, mapping.TOKEN_EPISODE_STEPS: 50}, _DRAWS)
@@ -380,7 +388,7 @@ def test_a_scene_hook_changes_each_built_env_once_before_its_reset(env, scene):
     scene.failed_layouts = 1
 
     hooked_env.reset(_TOKEN, _DRAWS)
-    hooked_env.reset({**_TOKEN, mapping.TOKEN_SEED: 3}, _DRAWS)
+    hooked_env.reset(_TOKEN, {0: {mapping.DRAW_SEED: 3}})
     hooked_env.reset({**_TOKEN, mapping.TOKEN_EPISODE_STEPS: 50}, _DRAWS)
 
     # The failed build is not hooked; a reset of the built env is not hooked again; a new build is.
