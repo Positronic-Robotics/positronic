@@ -1,4 +1,4 @@
-"""MolmoSpaces step frame and privileged task-metrics checks without MolmoSpaces asset packs."""
+"""MolmoSpaces reset, step frame and privileged task-metrics checks without MolmoSpaces asset packs."""
 
 import importlib.util
 import sys
@@ -141,6 +141,37 @@ def _make_step_env(
     env._fault = None
     env._succeeded = False
     return env
+
+
+class _TaskSampled(Exception):
+    """Ends a reset where it samples the task of its episode, which needs the asset packs."""
+
+
+@pytest.mark.parametrize(('seed', 'built_seed'), [(7, 7), (None, 2)], ids=['trial_seed', 'episode_seed'])
+def test_molmo_reset_builds_the_episode_and_the_seed_of_its_draw(
+    molmo_env_module: Any, seed: int | None, built_seed: int
+) -> None:
+    built = []
+
+    def sample(cfg: Any, episode: Any) -> None:
+        built.append((episode.house_index, cfg.seed))
+        raise _TaskSampled
+
+    env = object.__new__(molmo_env_module.MolmoSpacesEnv)
+    env._hooks = sys.modules['env_hook'].Hooks(None)
+    env._sampler = None
+    env._episodes_of = lambda bench: [types.SimpleNamespace(house_index=house) for house in (10, 11, 12)]
+    env._eval_config = lambda bench, episode, hook: types.SimpleNamespace(policy_dt_ms=100.0)
+    env._new_sampler = sample
+    bench = mapping.BenchmarkPath('suite', 'scenes', 'config', 'benchmark')
+
+    with pytest.raises(_TaskSampled):
+        env.reset(
+            {**bench._asdict(), mapping.WITH_RIGHT_SHOULDER: False},
+            {0: {mapping.DRAW_EPISODE_INDEX: 2, mapping.DRAW_SEED: seed}},
+        )
+
+    assert built == [(12, built_seed)]
 
 
 @pytest.mark.parametrize(
