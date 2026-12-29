@@ -14,7 +14,7 @@ from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
 from positronic.policy import control, keys
-from positronic.policy.base import Commands, Obs, Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.base import Commands, Obs, Policy, PolicyEnd, PolicyGenerator, PolicyRun, Runtime, Step
 from positronic.policy.blend import mix
 from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
@@ -176,8 +176,7 @@ class Selector(Policy):
             for name, source in self._sources.items():
                 child = workers.enter_context(closing(_SourceRuntime(runtime, name, source.policy.meta())))
                 with telemetry.scope(name):
-                    run = source.policy.run(child)
-                    next(run)
+                    run = PolicyRun(source.policy.run(child))
                 runs.callback(telemetry.scope(name)(run.close))
                 children[name] = (child, run)
                 frames = merge_compatible(frames, child.frames, EE_FRAMES)
@@ -314,7 +313,7 @@ class Selector(Policy):
         return values
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         with self._runs(runtime) as started:
             owner: str | None = None
             ended: dict[str, PolicyEnd] = {}
