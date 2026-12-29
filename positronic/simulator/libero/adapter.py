@@ -35,20 +35,18 @@ class LiberoAdapter(WireCommandAdapter):
     def _reset_token(self, params: dict[str, Any]) -> Any:
         # The whole scene spec rides the trial params: the server caches its env by ``(suite, task_id,
         # camera_resolution, control_mode)``, so one adapter + one server serve any mix of suites and tasks.
-        # ``seed`` selects a saved init-state (``None`` -> the server draws one at random); ``settle_steps`` is
-        # the hold-arm/open-gripper wait the server runs after a seeded reset so dropped objects settle before
-        # the first observation (openpi's num_steps_wait dummy-action wait).
+        # ``settle_steps`` is the hold-arm/open-gripper wait the server runs after a seeded reset so dropped objects
+        # settle before the first observation (openpi's num_steps_wait dummy-action wait).
         return {
             'suite': params[libero_keys.SUITE],
             'task_id': params[libero_keys.TASK_ID],
             'camera_resolution': params[libero_keys.CAMERA_RESOLUTION],
             'control_mode': params[libero_keys.CONTROL_MODE],
-            'seed': params.get(eval_keys.SEED),
             'settle_steps': params[libero_keys.SETTLE_STEPS],
         }
 
     def reset_draw(self, params: dict[str, Any]) -> Any:
-        return None
+        return {libero_keys.DRAW_SEED: params.get(eval_keys.SEED)}
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
         # The env reports the eef pose in the grip-site frame it controls; ``eef_quat`` is scalar-last (xyzw,
