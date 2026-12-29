@@ -53,6 +53,16 @@ def vendor_id(device: Path) -> str | None:
     return _read_or_none(device / 'idVendor')
 
 
+def product_id(device: Path) -> str | None:
+    """The USB product id of ``device`` as four hex digits, or None when the device left the bus."""
+    return _read_or_none(device / 'idProduct')
+
+
+def devices_of_vendor(vendor: str) -> list[Path]:
+    """The sysfs directories of the USB devices with the vendor id ``vendor``."""
+    return [file.parent.resolve() for file in USB_DEVICES_DIR.glob('*/idVendor') if _read_or_none(file) == vendor]
+
+
 def port_peer(device: Path) -> Path | None:
     """The device on the port that the kernel pairs with the port of ``device``, or None when that port is empty or
     has no pair.

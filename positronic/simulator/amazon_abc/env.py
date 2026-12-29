@@ -5,8 +5,13 @@ Runs in ABC's own interpreter, which the launcher builds.
 
 import argparse
 import functools
+import importlib.util
+import json
 import logging
 import math
+import sys
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import abc_sim  # pyright: ignore[reportMissingImports] -- installed only in ABC's own venv
@@ -46,12 +51,37 @@ class _Arm:
         self.base_body_id = model.body_parentid[model.jnt_bodyid[joints[0]]]
 
 
+def load_scene_hook(hook: str, kwargs: dict[str, Any]) -> Callable[[Any], Any]:
+    """The function ``hook`` names as ``<file>.py:<function>``, bound to ``kwargs``: the server calls it with each ABC
+    env it builds."""
+    path, sep, name = hook.rpartition(':')
+    if not sep or not path.endswith('.py'):
+        raise ValueError(f'A scene hook is <file>.py:<function>, not {hook!r}')
+    spec = importlib.util.spec_from_file_location(Path(path).stem, path)
+    if spec is None or spec.loader is None:
+        raise ValueError(f'The scene hook file {path} cannot be loaded')
+    if spec.name in sys.modules:
+        raise ValueError(f'The scene hook file {path} has the name of the loaded module {spec.name}; rename it')
+    module = importlib.util.module_from_spec(spec)
+    # A dataclass finds the globals of its module in sys.modules.
+    sys.modules[spec.name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        del sys.modules[spec.name]
+        raise
+    return functools.partial(getattr(module, name), **kwargs)
+
+
 class AbcEnv(EnvProtocol):
-    def __init__(self):
+    def __init__(self, scene_hook: Callable[[Any], Any] | None = None):
+        """``scene_hook`` changes each env right after ``abc_sim.make_env`` builds it, such as a layout of its own
+        that the seeded reset then draws."""
+        self._scene_hook = scene_hook
         self._key: tuple[Any, ...] | None = None
         self._env: Any = None
         self._arms: list[_Arm] = []
-        self._last_reported_apertures = np.zeros(0)
+        self._measured_grips = np.zeros(0)
         self._scored = False
         self._goal: str | None = None
 
@@ -88,6 +118,8 @@ class AbcEnv(EnvProtocol):
                 if attempt == _BUILD_ATTEMPTS:
                     raise
                 logger.warning(f'Building the ABC env for {spec.name} failed ({error}); building it again')
+        if self._scene_hook is not None:
+            self._scene_hook(self._env)
         self._key = key
 
     def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
@@ -147,14 +179,27 @@ class AbcEnv(EnvProtocol):
 
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         (action,) = actions.values()  # ABC runs one scene per server, so this server serves one slot
-        obs, _reward, _terminated, truncated, info = self._env.step(self._joint_action(action))
+        obs, reward, terminated, truncated, info = self._env.step(self._joint_action(action))
         task_eval = self._step_task_eval(info)
+        step_reward, step_terminated, step_truncated = float(reward), bool(terminated), bool(truncated)
+        # Keep ``task_eval.reward`` owned solely by ABC's task evaluator (unscored tasks omit it, and ABC's
+        # labeler reads it). Record the native step reward, termination, and truncation under separate keys
+        # without overwriting evaluator metrics.
+        recorded_eval = {
+            mapping.TASK_EVAL_NATIVE_REWARD: step_reward,
+            mapping.TASK_EVAL_NATIVE_TERMINATED: step_terminated,
+            mapping.TASK_EVAL_NATIVE_TRUNCATED: step_truncated,
+            **task_eval,
+        }
         return {
             protocol.SLOTS: [
                 {
-                    protocol.FRAME_OBS: self._observe(obs, task_eval),
-                    protocol.FRAME_DONE: bool(truncated or self._trial_over(task_eval)),
+                    protocol.FRAME_OBS: self._observe(obs, recorded_eval),
+                    protocol.FRAME_DONE: bool(step_truncated or self._trial_over(task_eval)),
                     protocol.FRAME_SUCCESS: self._ever_success(task_eval),
+                    protocol.FRAME_REWARD: step_reward,
+                    protocol.FRAME_TERMINATED: step_terminated,
+                    protocol.FRAME_TRUNCATED: step_truncated,
                     **self._advance_goal(obs),
                 }
             ],
@@ -199,19 +244,20 @@ class AbcEnv(EnvProtocol):
                 logger.warning(f'{kind} command not applied, the {arm.name} arm holds: {targets.refusal}')
             joints = targets.q
             grip = action[protocol.arm_channel(protocol.TARGET_GRIP, arm.name)]
-            opening = aperture.flip_grip(grip) if np.isfinite(grip) else self._last_reported_apertures[index]
+            opening = aperture.flip_grip(arm_action.applied_grip(grip, self._measured_grips[index]))
             per_arm.append(np.append(joints, opening))
         return np.concatenate(per_arm).astype(np.float32)
 
     def _mounts(self) -> dict[str, list[float]]:
-        """Where the base frame of the bundled YAM model stands under each arm, keyed by the joint signal the recording
+        """The pose of the base frame of the bundled YAM model under each arm, keyed by the joint signal the recording
         names it by."""
         self._sync_sites()
         mounts = {}
         for arm in self._arms:
             signal = protocol.arm_channel(protocol.ROBOT_STATE, arm.name) + protocol.JOINTS_SUFFIX
             base = self._env.data.xmat[arm.base_body_id].reshape(3, 3) @ np.asarray(mapping.BUNDLED_YAM_BASE)
-            mounts[signal] = (self._env.data.xpos[arm.base_body_id] + base).tolist()
+            position = self._env.data.xpos[arm.base_body_id] + base
+            mounts[signal] = protocol.mount(position, self._env.data.xquat[arm.base_body_id])
         return mounts
 
     def _sync_sites(self) -> None:
@@ -255,7 +301,7 @@ class AbcEnv(EnvProtocol):
     def _observe(self, obs: dict[str, Any], task_eval: dict[str, Any]) -> dict[str, Any]:
         self._sync_sites()
         per_arm = np.asarray(obs[mapping.ABC_OBS_STATE]).reshape(len(self._arms), mapping.ARM_JOINTS + 1)
-        self._last_reported_apertures = per_arm[:, -1]
+        self._measured_grips = np.array([aperture.flip_grip(opening) for opening in per_arm[:, -1]])
         payload: dict[str, Any] = {
             mapping.OBS_SIM_STATE: mujoco_state.integration_state(self._env.model, self._env.data),
             mapping.OBS_TASK_EVAL: protocol.numeric_signals(task_eval),
@@ -271,7 +317,7 @@ class AbcEnv(EnvProtocol):
                 ),
                 protocol.arm_channel(protocol.OBS_EEF_POS, arm.name): pos.astype(np.float32),
                 protocol.arm_channel(protocol.OBS_EEF_QUAT, arm.name): quat.astype(np.float32),
-                protocol.arm_channel(protocol.OBS_GRIP, arm.name): np.float32(aperture.flip_grip(per_arm[index, -1])),
+                protocol.arm_channel(protocol.OBS_GRIP, arm.name): np.float32(self._measured_grips[index]),
             })
         payload.update({name: np.ascontiguousarray(frame) for name, frame in obs[mapping.ABC_OBS_IMAGES].items()})
         return payload
@@ -287,8 +333,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description='Serve ABC over the env-server protocol.')
     parser.add_argument('--host', default='localhost')
     parser.add_argument('--port', type=int, required=True)
+    parser.add_argument('--scene-hook', help='<file>.py:<function> to call with each ABC env after it is built')
+    parser.add_argument('--scene-hook-kwargs', default='{}', help="JSON object of the hook's keyword arguments")
     args = parser.parse_args()
-    EnvServer(AbcEnv(), args.host, args.port).serve_forever()
+    hook = None if args.scene_hook is None else load_scene_hook(args.scene_hook, json.loads(args.scene_hook_kwargs))
+    EnvServer(AbcEnv(hook), args.host, args.port).serve_forever()
 
 
 if __name__ == '__main__':

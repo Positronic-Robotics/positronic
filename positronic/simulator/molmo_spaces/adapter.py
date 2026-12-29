@@ -38,6 +38,26 @@ def camera_dict(exterior_sides: Sequence[ShoulderSide]) -> dict[str, tuple[str, 
     return {keys.WRIST_IMAGE: WRIST_CAMERAS, **{slot: SHOULDER_CAMERAS[side] for slot, side in slots}}
 
 
+def benchmark_params(bench: mapping.BenchmarkPath) -> dict[str, str]:
+    """The trial params that name a benchmark."""
+    return {
+        molmo_keys.SUITE: bench.suite,
+        molmo_keys.SCENE_DATASET: bench.scene_dataset,
+        molmo_keys.TASK_CONFIG: bench.task_config,
+        molmo_keys.BENCHMARK: bench.benchmark,
+    }
+
+
+def trial_benchmark(params: Mapping[str, Any]) -> mapping.BenchmarkPath:
+    """The benchmark that the params of a trial name."""
+    return mapping.BenchmarkPath(
+        suite=params[molmo_keys.SUITE],
+        scene_dataset=params[molmo_keys.SCENE_DATASET],
+        task_config=params[molmo_keys.TASK_CONFIG],
+        benchmark=params[molmo_keys.BENCHMARK],
+    )
+
+
 def trial_cameras(params: Mapping[str, Any]) -> dict[str, tuple[str, ...]]:
     """The camera aliases of each image key of a trial: the shoulder of each exterior side, then its episode cameras."""
     if params[molmo_keys.WITH_RIGHT_SHOULDER]:
@@ -54,8 +74,6 @@ class MolmoAdapter(WireCommandAdapter):
     ``hook_files`` are the hook files that the trials of the eval name, each by its ``HookFile.record``.
     """
 
-    _DIMENSION_KEYS = dict(zip(mapping.BenchmarkPath._fields, molmo_keys.BENCHMARK_DIMENSIONS, strict=True))
-
     def __init__(self, hook_files: Sequence[mapping.HookFile] = ()):
         # The env measures and drives at the 2F-85 grip point of this model, ``GRIPPER_SITE``, as the rig does.
         self.robot_model = bundled_franka_model()
@@ -66,7 +84,9 @@ class MolmoAdapter(WireCommandAdapter):
     def task_params(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
             {
-                **{key: record[dimension] for dimension, key in self._DIMENSION_KEYS.items()},
+                **benchmark_params(
+                    mapping.BenchmarkPath(**{field: record[field] for field in mapping.BenchmarkPath._fields})
+                ),
                 eval_keys.TASK: record[mapping.TASK_NAME],
                 molmo_keys.EPISODE_INDEX: record[mapping.TOKEN_EPISODE_INDEX],
                 molmo_keys.TASK_HORIZON: record[mapping.TASK_HORIZON_SEC],
@@ -83,7 +103,7 @@ class MolmoAdapter(WireCommandAdapter):
         self._cameras = trial_cameras(params)
         hook = params[molmo_keys.ENV_HOOK]
         return {
-            **{dimension: params[key] for dimension, key in self._DIMENSION_KEYS.items()},
+            **trial_benchmark(params)._asdict(),
             mapping.TOKEN_EPISODE_INDEX: params[molmo_keys.EPISODE_INDEX],
             mapping.TOKEN_SEED: params.get(eval_keys.SEED),
             **(
@@ -115,15 +135,14 @@ class MolmoAdapter(WireCommandAdapter):
             )
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
-        grasp_pose = geom.Transform3D(
-            raw_obs[protocol.OBS_EEF_POS], geom.Rotation.from_quat(raw_obs[protocol.OBS_EEF_QUAT])
-        )
-        ee_pose = self._measure(grasp_pose, raw_obs[protocol.OBS_JOINT_POS])
+        observed = protocol.ArmObs.decode(raw_obs)
+        grasp_pose = geom.Transform3D(observed.eef_pos, geom.Rotation.from_quat(observed.eef_quat))
+        ee_pose = self._measure(grasp_pose, observed.joint_pos)
         state = MujocoFrankaState()
-        state.encode(raw_obs[protocol.OBS_JOINT_POS], raw_obs[protocol.OBS_JOINT_VEL], ee_pose)
-        if raw_obs[protocol.OBS_ARM_ERROR]:
+        state.encode(observed.joint_pos, observed.joint_vel, ee_pose)
+        if observed.arm_error:
             state.set_status(RobotStatus.ERROR)
-        obs: dict[str, Any] = {keys.ROBOT_STATE: state, keys.GRIP: float(raw_obs[protocol.OBS_GRIP])}
+        obs: dict[str, Any] = {keys.ROBOT_STATE: state, keys.GRIP: observed.grip}
         if self._cameras is None:
             raise RuntimeError('a MolmoSpaces adapter maps observations only after a reset token')
         for logical, candidates in self._cameras.items():
@@ -135,4 +154,9 @@ class MolmoAdapter(WireCommandAdapter):
         return {name: raw_obs[name] for name in (mapping.OBS_SIM_STATE, mapping.OBS_TASK_METRICS)}
 
     def terminal(self, result: dict[str, Any]) -> dict[str, Any] | None:
-        return {eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS])} if result[protocol.FRAME_DONE] else None
+        if not result[protocol.FRAME_DONE]:
+            return None
+        payload = {eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS])}
+        if protocol.FRAME_FAULT in result:
+            payload[eval_keys.FAULT] = result[protocol.FRAME_FAULT]
+        return payload

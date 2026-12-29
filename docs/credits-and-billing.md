@@ -4,7 +4,6 @@ Credits pay for a private evaluation: a plan that you file with us for an organi
 `request_type: private_eval`). These runs cost no credits:
 
 - An evaluation that you run on your own machine.
-- A public competition run (`nebius_competition`). It counts against a daily quota.
 - A plan of an organization on invoice terms (`packaged`).
 
 Only a private evaluation that credits pay for gets a hold and a charge. The

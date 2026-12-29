@@ -19,9 +19,12 @@ from pathlib import Path
 from typing import Any, ClassVar, Generic
 
 from positronic_wire import wire
-from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidMessage, InvalidStatus
-from websockets.sync.client import connect, unix_connect
+from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidMessage, InvalidStatus, ProxyError
+from websockets.proxy import Proxy, get_proxy, parse_proxy, prepare_connect_request
+from websockets.sync.client import connect, connect_socks_proxy, read_connect_response, unix_connect
 from websockets.sync.connection import Connection
+from websockets.sync.utils import Deadline
+from websockets.uri import WebSocketURI, parse_uri
 
 
 class WebsocketClientConnection(wire.ClientConnection):
@@ -102,6 +105,9 @@ def refusal_of(raised: OSError | InvalidHandshake | ConnectionClosed) -> wire.Re
         return wire.Refusal.FINAL
     if isinstance(raised, socket.gaierror) and raised.errno == socket.EAI_AGAIN:
         return wire.Refusal.UNRESOLVED
+    if isinstance(raised, ProxyError):
+        # The proxy refused the tunnel, or answered in something that is not HTTP: no server answered.
+        return wire.Refusal.SILENT
     if isinstance(raised, InvalidHandshake) and not isinstance(raised, InvalidMessage):
         # An answer that is not a valid upgrade: a backend that is not ready.
         return wire.Refusal.COLD
@@ -176,7 +182,7 @@ class _WebsocketWire(wire.ClientWire[wire.AddressT], Generic[wire.AddressT]):
         except HTTPException as e:
             # The connection opened, and no answer the call can read came before the close or the deadline.
             raise wire.ConnectRefused(wire.Refusal.SILENT, f'{e} (calling {where})') from e
-        except OSError as e:
+        except (OSError, ProxyError) as e:
             raise wire.ConnectRefused(self._refusal(e, address), f'{e} (calling {where})') from e
         finally:
             connection.close()
@@ -289,6 +295,41 @@ def connected_socket(host: str, port: int, timeout: float) -> socket.socket:
     raise failure
 
 
+def _http_tunnel(proxy: Proxy, uri: WebSocketURI, timeout: float) -> socket.socket:
+    """A CONNECT tunnel to the server of ``uri`` through the HTTP ``proxy``, open within ``timeout`` seconds.
+
+    FOOTGUN: ``connect_http_proxy`` arms its timeout once per address of the proxy, so this opens the socket to the
+    proxy with ``connected_socket`` and does the rest of its exchange.
+    """
+    deadline = Deadline(timeout)
+    sock = connected_socket(proxy.host, proxy.port, timeout)
+    try:
+        if proxy.scheme == 'https':
+            sock.settimeout(deadline.timeout())
+            sock = ssl.create_default_context().wrap_socket(sock, server_hostname=proxy.host)
+        sock.sendall(prepare_connect_request(proxy, uri))
+        read_connect_response(sock, deadline)
+    except BaseException:
+        sock.close()
+        raise
+    return sock
+
+
+def connected_socket_to(url: str, timeout: float) -> socket.socket:
+    """A TCP socket to the server of the websocket ``url``, as ``connect`` opens one: through the proxy that the
+    environment names for ``url``, which resolves the server's name, else ``connected_socket``.
+
+    ``timeout`` covers every step through an HTTP proxy. A SOCKS proxy gets the bound that ``connect`` gives it.
+    """
+    uri = parse_uri(url)
+    if (named := get_proxy(uri)) is None:
+        return connected_socket(uri.host, uri.port, timeout)
+    proxy = parse_proxy(named)
+    if proxy.scheme.startswith('socks'):
+        return connect_socks_proxy(proxy, uri, Deadline(timeout))
+    return _http_tunnel(proxy, uri, timeout)
+
+
 class _HTTPConnectionOn(HTTPConnection):
     """An HTTP connection on the socket ``open_socket`` opens with the seconds left before ``deadline``.
 
@@ -304,11 +345,11 @@ class _HTTPConnectionOn(HTTPConnection):
         self.sock = self._open_socket(_seconds_until(self._deadline))
 
 
-def tls_socket(host: str, port: int, timeout: float) -> socket.socket:
-    """A TLS socket to the edge on ``host:port``. ``timeout`` covers the name lookup, the connect and the TLS
-    handshake."""
+def _tls_on(open_socket: Callable[[float], socket.socket], host: str, timeout: float) -> socket.socket:
+    """A TLS socket to the edge named ``host``, on the socket that ``open_socket`` opens in the seconds it gets.
+    ``timeout`` covers the open and the TLS handshake."""
     deadline = time.monotonic() + timeout
-    sock = connected_socket(host, port, timeout)
+    sock = open_socket(timeout)
     try:
         sock.settimeout(_seconds_until(deadline))
         # No context named: the socket verifies the edge against the system's own roots.
@@ -316,6 +357,12 @@ def tls_socket(host: str, port: int, timeout: float) -> socket.socket:
     except BaseException:
         sock.close()
         raise
+
+
+def tls_socket(host: str, port: int, timeout: float) -> socket.socket:
+    """A TLS socket to the edge on ``host:port``. ``timeout`` covers the name lookup, the connect and the TLS
+    handshake."""
+    return _tls_on(partial(connected_socket, host, port), host, timeout)
 
 
 def https_connection(address: wire.HostPortAddress, default_port: int, deadline: float) -> HTTPConnection:
@@ -396,7 +443,7 @@ class WebsocketClientWire(_WebsocketWire[wire.HostPortAddress]):
         return connect(self.handshake_url(address), **settings)
 
     def _open_socket(self, address: wire.HostPortAddress, timeout: float) -> socket.socket:
-        return connected_socket(address.host, address.port, timeout)
+        return connected_socket_to(self.handshake_url(address), timeout)
 
     def _api_connection(self, address: wire.HostPortAddress, deadline: float) -> HTTPConnection:
         return _HTTPConnectionOn(wire.netloc(address, self.DEFAULT_PORT), partial(self._open_socket, address), deadline)
@@ -410,7 +457,10 @@ class WebsocketTlsClientWire(WebsocketClientWire):
     SCHEME = 'wss'
 
     def _api_connection(self, address: wire.HostPortAddress, deadline: float) -> HTTPConnection:
-        return https_connection(address, self.DEFAULT_PORT, deadline)
+        opened = partial(self._open_socket, address)
+        return _HTTPConnectionOn(
+            wire.netloc(address, self.DEFAULT_PORT), partial(_tls_on, opened, address.host), deadline
+        )
 
 
 class WebsocketUnixClientWire(_WebsocketWire[wire.UnixSocketAddress]):

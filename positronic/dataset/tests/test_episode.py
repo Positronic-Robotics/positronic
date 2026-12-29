@@ -1,6 +1,7 @@
 import json
 import threading
 import uuid
+from pathlib import Path
 
 import numpy as np
 import pyarrow as pa
@@ -16,7 +17,7 @@ from positronic.dataset.episode import META_WRITER_VIDEO_ENCODER
 from positronic.dataset.image16 import PNG16, VALUE_ENCODING_KEY, Image16Signal, Image16SignalWriter
 from positronic.dataset.local_dataset import UNFINISHED_MARKER, DiskEpisode, DiskEpisodeWriter, _cached_env_writer_info
 from positronic.dataset.tests.test_video import FakeEncoder, assert_frames_equal, create_frame
-from positronic.dataset.tests.utils import hold_parquet_writes
+from positronic.dataset.tests.utils import NEEDS_FILE_LEASES, file_that_stands_still, hold_parquet_writes
 from positronic.dataset.time import Time
 from positronic.dataset.transforms.episode import Derive, FromValue, Get, Group, Identity
 from positronic.dataset.vector import (
@@ -611,6 +612,26 @@ class TestEpisodeImage16Integration:
         assert threading.current_thread() not in threads
         assert [int(value[0, 0]) for value in DiskEpisode(tmp_path / 'ep')['depth'].values()] == [0, 1, 2]
 
+    @NEEDS_FILE_LEASES
+    def test_append_returns_while_the_png_file_stands_still_and_every_image_is_kept(self, tmp_path: Path):
+        path = tmp_path / 'depth.parquet'
+        with Image16SignalWriter(path, chunk_size=2) as w:
+            with file_that_stands_still(path):
+                for i in range(60):
+                    w.append(np.full((2, 3), i, np.uint16), Time(**{RECORDED_TIME: 1000 * i}))
+                assert path.stat().st_size == 0
+
+        signal = Image16Signal(path)
+        assert [(int(value[0, 0]), time[RECORDED_TIME]) for value, time in signal] == [(i, 1000 * i) for i in range(60)]
+
+    def test_a_failed_write_of_the_png_file_surfaces_and_the_writer_can_abort(self, tmp_path: Path):
+        w = Image16SignalWriter(tmp_path / 'absent' / 'depth.parquet', chunk_size=2)
+        with pytest.raises(RuntimeError, match='Writing .*depth.parquet failed') as raised:
+            for i in range(1000):
+                w.append(np.zeros((2, 3), np.uint16), Time(**{RECORDED_TIME: i}))
+        assert isinstance(raised.value.__cause__, FileNotFoundError)
+        w.abort()
+
     def test_an_image_of_another_shape_is_refused(self, tmp_path):
         with DiskEpisodeWriter(tmp_path / 'ep') as w:
             w.append('depth', np.zeros((2, 3), np.uint16), Time(**{RECORDED_TIME: 1}))
@@ -1011,3 +1032,11 @@ def test_storage_and_queries_are_independent_of_timeline_names(tmp_path, data, r
     assert table[first_column].to_pylist() == [10, 30]
     assert table[second_column].to_pylist() == [200, 300]
     assert table.schema.metadata[SIGNAL_VERSION_KEY] == SIGNAL_VERSION
+
+
+def test_a_signal_name_that_is_no_file_name_raises_at_its_append(tmp_path):
+    with DiskEpisodeWriter(tmp_path / 'ep') as writer:
+        with pytest.raises(ValueError, match='file name'):
+            writer.append('inference/latency', 1, Time(**{RECORDED_TIME: 1000}))
+        writer.append('latency', 1, Time(**{RECORDED_TIME: 1000}))
+    assert list(DiskEpisode(tmp_path / 'ep').signals) == ['latency']

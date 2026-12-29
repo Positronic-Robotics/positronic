@@ -313,35 +313,22 @@ class _Arm(DriverRun[command.CommandType]):
         in ``reading``."""
         # TODO: PositionControl and Impedance need a controller that takes them; the velocity loop runs its own law
         command.require_native_mode(cmd, 'CRON')
-        match cmd:
-            case command.CartesianPosition(pose):
-                pass
-            case command.CartesianDelta() as delta_cmd:
-                pose = delta_cmd.apply(reading.tcp_pose)
-            case command.JointPosition():
-                return None
-            case other:
-                raise NotImplementedError(f'Unsupported command {other}')
-        if not (np.all(np.isfinite(pose.translation)) and np.all(np.isfinite(pose.rotation.as_quat))):
-            raise ValueError(f'{cmd} asks for a pose that is not finite: {pose}')
-        return pose
-
-    @staticmethod
-    def _checked(cmd: command.CommandType, joints: np.ndarray) -> np.ndarray:
-        # A scalar would broadcast to every joint, and the controller stops the arm with a TIMEOUT error on a velocity
-        # that is not finite
-        if joints.shape != (JOINTS,) or not np.all(np.isfinite(joints)):
-            raise ValueError(f'{cmd} asks for joints that are not {JOINTS} finite values: {joints}')
-        return joints
+        if isinstance(cmd, command.JointDelta):
+            raise NotImplementedError(f'Unsupported command {cmd}')
+        return command.pose_target(cmd, lambda: reading.tcp_pose)
 
     def _to_joints(self, cmd: command.CommandType, reading: Reading) -> np.ndarray:
         """The joints that a move ``cmd`` goes to from ``reading``: a Cartesian target through the exact solution of
-        the controller."""
-        pose = self._pose_of(cmd, reading)
-        if pose is not None:
-            return self.controller.inverse(pose, reading.q)
-        assert isinstance(cmd, command.JointPosition)
-        return self._checked(cmd, np.asarray(cmd.positions, dtype=np.float64))
+        the controller. A target that is not finite joints is refused: the controller stops the arm with a TIMEOUT
+        error on a velocity that is not finite."""
+        command.require_native_mode(cmd, 'CRON')
+        return command.joint_target(
+            cmd,
+            JOINTS,
+            start_q=None,
+            start_pose=lambda: reading.tcp_pose,
+            ik=lambda pose: self.controller.inverse(pose, reading.q),
+        )
 
     def _end_stream(self) -> None:
         """Drop the streamed target, with its receipt: the arm brakes to a stop."""

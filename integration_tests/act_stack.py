@@ -24,7 +24,7 @@ from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.simulator.mujoco.sim import SCENE_XML, SIM_STATE_INTEGRATION
 from positronic.simulator.mujoco.transforms import load_spec
-from positronic.utils import check_finite_positive, package_assets_path
+from positronic.utils import check_finite_positive, package_assets_path, run_and_pass_sigterm
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 REFERENCE_DIR = Path(__file__).resolve().parent / 'fixtures' / 'act_stack'
@@ -67,9 +67,7 @@ def run_episode(wire: str, host: str, port: int, output: Path, seed: int, wall_t
     log = output.with_suffix('.log')
     print(f'Seed {seed}: running; log: {log}', flush=True)
     with log.open('w') as stream:
-        subprocess.run(
-            command, cwd=REPO_ROOT, stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=wall_timeout
-        )
+        run_and_pass_sigterm(command, wall_timeout, cwd=REPO_ROOT, stdout=stream, stderr=subprocess.STDOUT)
 
 
 def read_episode(output: Path, seed: int) -> Episode:

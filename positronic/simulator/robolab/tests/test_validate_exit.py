@@ -28,12 +28,12 @@ _STUBS = {
         from types import SimpleNamespace
 
         sys.excepthook = lambda *exc: os._exit(0)
-        args = SimpleNamespace(max_envs=1)
+        args = SimpleNamespace(max_envs=1, robot=None)
         simulation_app = SimpleNamespace(close=lambda: None)
         RobolabEnv = object
         """,
     'droid_env.py': _FAILING_ENV.format(name='DroidEnv'),
-    'yam_env.py': _FAILING_ENV.format(name='YamEnv'),
+    'yam_env.py': _FAILING_ENV.format(name='YamEnv') + _FAILING_ENV.format(name='YamAbcEnv'),
     'torch.py': 'def __getattr__(name):\n    return lambda *args, **kwargs: None\n',
     'pxr.py': 'Usd = UsdPhysics = None\n',
     'isaaclab/__init__.py': '',
@@ -43,6 +43,11 @@ _STUBS = {
     'robolab/core/__init__.py': '',
     'robolab/core/sensors/__init__.py': '',
     'robolab/core/sensors/contact_sensor_utils.py': 'get_batch_contact_sensor = None\n',
+    'robolab/core/utils/__init__.py': '',
+    'robolab/core/utils/isaaclab_compat.py': (
+        'as_torch = quat_isaaclab_to_wxyz = quat_wxyz_to_isaaclab = None\n'
+        'write_joint_state = write_root_pose = write_root_velocity = None\n'
+    ),
     'robolab/robots/__init__.py': '',
     'robolab/robots/droid.py': 'EEF_OFFSET_ROT = None\n',
 }

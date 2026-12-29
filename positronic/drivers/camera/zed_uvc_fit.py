@@ -41,7 +41,7 @@ from positronic.drivers.camera.zed_calibration import (
     StereoReading,
     YuvToRgb,
     read_calibration,
-    rectified_left,
+    rectified,
     yuyv_to_yuv,
 )
 
@@ -136,11 +136,11 @@ def read_raw_frame(path: Path, resolution: Resolution) -> np.ndarray:
 
 
 def unrectified_left_yuv(path: Path) -> np.ndarray:
-    """The YUV image, 3 bytes a pixel, of a PNG of the SDK's unrectified left view, by the inverse of BT601_LIMITED."""
+    """The YUV image, 3 bytes a pixel, of a PNG of the SDK's unrectified left view, by the inverse of BT601_FULL."""
     image = cv2.imread(str(path))
     if image is None:
         raise FileNotFoundError(f'No PNG image at {path}')
-    affine = BT601_LIMITED.affine()
+    affine = BT601_FULL.affine()
     rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB).reshape(-1, 3).astype(np.float64)
     yuv = (rgb - affine[:, 3]) @ np.linalg.inv(affine[:, :3]).T
     return np.clip(np.rint(yuv), 0, 255).astype(np.uint8).reshape(image.shape)
@@ -210,7 +210,7 @@ def _fit(
     """
     alpha, output_camera = output
     rectification = Rectification(model=calibration.left.model, stereo=stereo, alpha=alpha, camera=output_camera)
-    rotation, camera = rectified_left(calibration, rectification)
+    rotation, camera = rectified(calibration, rectification)
     lens = calibration.left
     # The rays of the left sensor through the raw points, and the points that the rays project back onto
     if lens.model is DistortionModel.FISHEYE:
@@ -283,7 +283,7 @@ def fit_geometry(path: Path, resolution: Resolution, raw: np.ndarray, sdk: np.nd
 
 def warp_to_sdk(calibration: StereoCalibration, fit: GeometryFit, raw_yuv: np.ndarray) -> np.ndarray:
     """The raw YUV image, warped onto the SDK image by ``fit``."""
-    rotation, _ = rectified_left(calibration, Rectification(model=fit.model, stereo=fit.stereo))
+    rotation, _ = rectified(calibration, Rectification(model=fit.model, stereo=fit.stereo))
     turned = cv2.Rodrigues(np.array(fit.rotation_vector))[0] @ rotation
     (fx, fy), (cx, cy) = fit.focal_px, fit.principal_point
     camera = np.array([[fx, 0, cx], [0, fy, cy], [0, 0, 1]])
@@ -307,7 +307,7 @@ def fit_colour(warped_yuv: np.ndarray, sdk_rgb: np.ndarray) -> ColourFit:
     rgb = sdk_rgb[valid].astype(np.float64)
     design = np.hstack([yuv, np.ones((len(yuv), 1))])
     keep = np.ones(len(yuv), dtype=bool)
-    matrix = BT601_LIMITED.affine().T
+    matrix = BT601_FULL.affine().T
     for _ in range(3):
         matrix = np.linalg.lstsq(design[keep], rgb[keep], rcond=None)[0]
         error = np.abs(design @ matrix - rgb).max(axis=1)
@@ -357,7 +357,7 @@ def main() -> None:
         args.out.mkdir(parents=True, exist_ok=True)
         cv2.imwrite(
             str(args.out / 'raw_warped.png'),
-            cv2.cvtColor(cv2.transform(warped, BT601_LIMITED.affine()), cv2.COLOR_RGB2BGR),
+            cv2.cvtColor(cv2.transform(warped, BT601_FULL.affine()), cv2.COLOR_RGB2BGR),
         )
         cv2.imwrite(str(args.out / 'sdk.png'), cv2.cvtColor(sdk_rgb, cv2.COLOR_RGB2BGR))
     report = {

@@ -5,6 +5,7 @@ from typing import Any
 
 from positronic_model_server.spec import SEQ
 
+from positronic import telemetry
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import InputT, OutputT, Processor, ProcessorRun, ReturnT, Runtime
@@ -16,7 +17,7 @@ from positronic.utils import flatten_dict
 class Sequential(Processor[InputT, OutputT, ReturnT]):
     """Nest processors and codecs, with the first outermost.
 
-    ``runtime.start(Sequential(A(...), B(...)), infer)`` passes ``infer`` to B's generator and B's
+    Priming ``Sequential(A(...), B(...)).run(runtime, infer)`` passes ``infer`` to B's generator and B's
     generator to A. Each processor controls when and how often it sends inputs to its inner run.
     Codecs encode inputs and decode outputs at their position in the sequence. A codec around a
     generator preserves step timing; a codec around a callable runs wherever that callable runs.
@@ -33,12 +34,14 @@ class Sequential(Processor[InputT, OutputT, ReturnT]):
             for inner in (component._components if type(component) is Sequential else (component,))
         )
 
+    @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, *dependencies: Any) -> ProcessorRun[InputT, OutputT, ReturnT]:
         runs: list[ProcessorRun[Any, Any, Any]] = []
         try:
             for component in reversed(self._components):
                 if isinstance(component, Processor):
-                    inner = runtime.start(component, *dependencies)
+                    inner = component.run(runtime, *dependencies)
+                    next(inner)
                 else:
                     inner = component.wrap(*dependencies)
                 if isinstance(inner, Generator):
@@ -59,12 +62,15 @@ class Sequential(Processor[InputT, OutputT, ReturnT]):
                 inner.close()
 
     def meta(self) -> dict[str, Any]:
-        """Combine metadata, allowing one frame conversion per pose signal; later components override other shared
+        """Require matching licenses and one frame conversion per pose. Later components override other
         keys. ``EE_FRAMES`` stays one entry keyed by pose signal, and ``NEEDS`` joins the needs of the components."""
         metas = [
             dict(component.meta() if isinstance(component, Processor) else component.meta)
             for component in self._components
         ]
+        licenses = [m[policy_keys.LICENSE] for m in metas if policy_keys.LICENSE in m]
+        if any(not isinstance(value, str) or value != licenses[0] for value in licenses):
+            raise ValueError('Sequence components must agree on one license string')
         needs = joined_needs_entry(*metas)
         meta: dict[str, Any] = {}
         frames: dict[str, Any] = {}

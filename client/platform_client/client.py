@@ -22,13 +22,31 @@ from typing import Any, ClassVar, Self, TypeVar
 import httpx
 from packaging.version import InvalidVersion, Version
 from platform_client import routes
-from platform_client.billing import BillingAccount, CouponRedemption, PurchaseListResponse, PurchaseView
+from platform_client.billing import (
+    BillingAccount,
+    CouponRedemption,
+    CreditExpiry,
+    LedgerListResponse,
+    Pricing,
+    PurchaseListResponse,
+    PurchaseView,
+)
 from platform_client.boards import BoardRef
-from platform_client.catalog import EvalListResponse, TaskListResponse
+from platform_client.catalog import EmbodimentListResponse, EvalListResponse, TaskListResponse
+from platform_client.enums import Executor, ListOrder, StationName, SubmissionStatus
 from platform_client.errors import PlatformError
 from platform_client.eval_plan import REVEAL_SECRETS, EvalPlan
 from platform_client.identity_providers import longest_register_timeout
-from platform_client.ids import ApiKey, CouponCode, LeaderboardVersionId, OrgSlug, PurchaseId, SubmissionId
+from platform_client.ids import (
+    ApiKey,
+    CouponCode,
+    LeaderboardVersionId,
+    OrgSlug,
+    PurchaseId,
+    ReportVersionId,
+    ShareId,
+    SubmissionId,
+)
 from platform_client.leaderboards import (
     LeaderboardChartsResponse,
     LeaderboardEpisodesResponse,
@@ -43,6 +61,7 @@ from platform_client.leaderboards import (
 )
 from platform_client.requests import (
     DEFAULT_PURCHASE_PAGE_SIZE,
+    BillingLedgerListQuery,
     BillingOrgQuery,
     BillingPurchaseCreateRequest,
     BillingPurchaseGetQuery,
@@ -55,9 +74,16 @@ from platform_client.requests import (
     LeaderboardQuery,
     RankingsQuery,
     RegisterRequest,
+    ShareCreateRequest,
+    ShareListQuery,
+    ShareRevokeRequest,
+    StationRequest,
     SubmissionArtifactsQuery,
     SubmissionGetQuery,
+    SubmissionInterimReportQuery,
     SubmissionListQuery,
+    SubmissionReplayQuery,
+    SubmissionReportQuery,
 )
 from platform_client.responses import (
     ArtifactListResponse,
@@ -67,11 +93,16 @@ from platform_client.responses import (
     MeResponse,
     RankingsResponse,
     RegisterResponse,
+    ReplayGrant,
     ResolvedPlan,
+    StationResponse,
     SubmissionCreateResponse,
+    SubmissionEpisodesResponse,
     SubmissionListResponse,
     SubmissionView,
+    UserSettings,
 )
+from platform_client.shares import ShareListResponse, ShareView
 from platform_client.terms import (
     AcceptTermsRequest,
     Program,
@@ -235,6 +266,13 @@ class PlatformClient:
     def me(self) -> MeResponse:
         return self._get(routes.USERS_ME, MeResponse)
 
+    def user_settings(self) -> UserSettings:
+        return self._get(routes.USERS_SETTINGS_GET, UserSettings)
+
+    def set_user_settings(self, settings: UserSettings) -> UserSettings:
+        """Change the settings of the caller, and answer the settings that the platform holds then."""
+        return self._post(routes.USERS_SETTINGS_SET, settings, UserSettings)
+
     def program_terms(self, program: Program) -> Terms | None:
         """The current terms of `program`, or None where it has none. It sends no key."""
         return self._get(routes.TERMS_GET, TermsResponse, query=ProgramQuery(program=program), auth=Auth.NONE).terms
@@ -251,6 +289,10 @@ class PlatformClient:
     def billing_account(self, org: OrgSlug) -> BillingAccount:
         return self._get(routes.BILLING_ACCOUNT, BillingAccount, query=BillingOrgQuery(org=org))
 
+    def pricing(self) -> Pricing:
+        """The public price list. It sends no key."""
+        return self._get(routes.PRICING_GET, Pricing, auth=Auth.NONE)
+
     def create_purchase(self, request: BillingPurchaseCreateRequest) -> PurchaseView:
         return self._post(routes.BILLING_PURCHASES_CREATE, request, PurchaseView)
 
@@ -258,11 +300,26 @@ class PlatformClient:
         return self._get(routes.BILLING_PURCHASES_GET, PurchaseView, query=BillingPurchaseGetQuery(id=purchase_id))
 
     def list_purchases(
-        self, org: OrgSlug, *, after: PurchaseId | None = None, limit: int = DEFAULT_PURCHASE_PAGE_SIZE
+        self,
+        org: OrgSlug,
+        *,
+        after: PurchaseId | None = None,
+        limit: int = DEFAULT_PURCHASE_PAGE_SIZE,
+        order: ListOrder | None = None,
     ) -> PurchaseListResponse:
-        """Read one history page. Pass its `next` as `after` until `next` is None."""
-        query = BillingPurchaseListQuery(org=org, after=after, limit=limit)
+        """Read one history page, oldest first. Pass its `next` as `after` until `next` is None. A platform older than
+        `order` ignores it."""
+        query = BillingPurchaseListQuery(org=org, after=after, limit=limit, order=order)
         return self._get(routes.BILLING_PURCHASES_LIST, PurchaseListResponse, query=query)
+
+    def list_ledger(self, org: OrgSlug, *, before: int | None = None, limit: int | None = None) -> LedgerListResponse:
+        """One page of the credit ledger of `org`, newest first. Pass its `next` as `before` until `next` is None."""
+        query = BillingLedgerListQuery(org=org, before=before, limit=limit)
+        return self._get(routes.BILLING_LEDGER_LIST, LedgerListResponse, query=query)
+
+    def credit_expiry(self, org: OrgSlug) -> CreditExpiry:
+        """The available credits of `org`, and the time at which they expire."""
+        return self._get(routes.BILLING_CREDITS_EXPIRY, CreditExpiry, query=BillingOrgQuery(org=org))
 
     def redeem_coupon(self, code: CouponCode) -> CouponRedemption:
         """Add the credits of a coupon to the caller's personal organization. The platform refuses a code that is
@@ -279,11 +336,22 @@ class PlatformClient:
         return self._post(routes.SUBMISSIONS_RESOLVE, plan, ResolvedPlan)
 
     def list_submissions(
-        self, *, after: SubmissionId | None = None, limit: int | None = None
+        self,
+        *,
+        after: SubmissionId | None = None,
+        limit: int | None = None,
+        order: ListOrder | None = None,
+        search: str | None = None,
+        status: list[SubmissionStatus] | None = None,
+        kind: Executor | None = None,
     ) -> SubmissionListResponse:
         """One page of the caller's submissions, oldest first — or every user's, for an admin or
-        service principal. Pass a page's `next` as `after` for the page after it."""
-        query = SubmissionListQuery(after=after, limit=limit)
+        service principal. Pass a page's `next` as `after` for the page after it.
+
+        `search`, `status` and `kind` keep the runs that match each of them (`SubmissionListQuery`). A platform older
+        than a filter or than `order` ignores it.
+        """
+        query = SubmissionListQuery(after=after, limit=limit, order=order, search=search, status=status, kind=kind)
         return self._get(routes.SUBMISSIONS_LIST, SubmissionListResponse, query=query)
 
     # The view is a discriminated union rather than a model, so it validates through an adapter.
@@ -314,8 +382,78 @@ class PlatformClient:
         query = SubmissionArtifactsQuery(id=submission_id, eval=eval, prefix=prefix, after=after, limit=limit)
         return self._get(routes.SUBMISSIONS_ARTIFACTS, ArtifactListResponse, query=query)
 
+    def get_report(self, submission_id: SubmissionId, version: ReportVersionId) -> str:
+        """The HTML document of one delivered report of a rig plan. `version` is the `id` of an entry of
+        `report_versions`, and the last entry is the latest report. An unknown `version` is refused `not_found`."""
+        query = SubmissionReportQuery(id=submission_id, version=version)
+        return self._send('GET', routes.SUBMISSIONS_REPORT, query=query).text
+
+    def get_interim_report(self, submission_id: SubmissionId, *, dark: bool = False) -> str:
+        """The HTML report of a rig plan from the results that it has now. `dark` gives the dark palette alone, for a
+        page with a dark ground."""
+        query = SubmissionInterimReportQuery(id=submission_id, dark=dark)
+        return self._send('GET', routes.SUBMISSIONS_INTERIM_REPORT, query=query).text
+
+    def list_episodes(self, submission_id: SubmissionId) -> SubmissionEpisodesResponse:
+        """Every episode of a run, each with its outcome, its duration and its pages."""
+        query = SubmissionGetQuery(id=submission_id)
+        return self._get(routes.SUBMISSIONS_EPISODES, SubmissionEpisodesResponse, query=query)
+
+    def get_replay_grant(
+        self, submission_id: SubmissionId, *, eval: EvalRef | None = None, episode: int | None = None
+    ) -> ReplayGrant:
+        """The address of the private replay of a run, or of one `episode` of it, and a grant that `read_replay` takes.
+
+        A 404 says that the caller has no private replay of this run: the replay is public, ended or not built, or the
+        platform has no private replays. A 503 says that the platform is not configured for them. `replay` of the run
+        and of its episodes links a public replay. Call this again when the grant expires.
+        """
+        query = SubmissionReplayQuery(id=submission_id, eval=eval, episode=episode)
+        return self._get(routes.SUBMISSIONS_REPLAY, ReplayGrant, query=query)
+
+    def read_replay(self, grant: ReplayGrant, address: str | None = None) -> bytes:
+        """One file of a private replay: the page at `grant.url`, or the file at `address`, as the page names it.
+
+        The grant goes in a header, over TLS, and to the host of `grant.url` alone. The API key does not go there.
+        """
+        page = httpx.URL(grant.url)
+        file = page if address is None else page.join(address)
+        if (file.scheme, file.host, file.port) != ('https', page.host, page.port):
+            raise ValueError(f'a grant for {page.host} goes to https://{page.netloc.decode()} alone, not to {file}')
+        headers = {AUTH_HEADER: f'Bearer {grant.grant.get_secret_value()}'}
+        response = self._client.get(file, headers=headers, follow_redirects=False)
+        if not response.is_success:
+            raise PlatformError.synthesized(
+                response.status_code, f'{file.host} answered HTTP {response.status_code} for a file of the replay'
+            )
+        return response.content
+
+    def create_share(self, request: ShareCreateRequest) -> ShareView:
+        """Make a link that opens a page of a run for a person with no account. The caller is a member of the
+        organization of the run. After a 502, a 503 or no answer, send the same `request` again."""
+        return self._post(routes.SHARES_CREATE, request, ShareView)
+
+    def list_shares(
+        self, submission_id: SubmissionId | None = None, *, after: ShareId | None = None, limit: int | None = None
+    ) -> ShareListResponse:
+        """One page of the share links of the caller's organizations, newest first, or of one submission. Pass its
+        `next` as `after` until `next` is None."""
+        query = ShareListQuery(submission_id=submission_id, after=after, limit=limit)
+        return self._get(routes.SHARES_LIST, ShareListResponse, query=query)
+
+    def revoke_share(self, share: ShareId) -> ShareView:
+        """Close a share link. The answer is `revoked` after the platform confirms that the link opens nothing. After a
+        502 or a 503 the link can still open: call this again."""
+        return self._post(routes.SHARES_REVOKE, ShareRevokeRequest(id=share), ShareView)
+
     def cancel_submission(self, request: CancelRequest) -> CancelResponse:
         return self._post(routes.SUBMISSIONS_CANCEL, request, CancelResponse)
+
+    def set_station(self, submission_id: SubmissionId, station: StationName) -> StationResponse:
+        """Set the station that runs the rest of a rig plan that has not ended. Recorded episodes stay. The same call
+        again changes nothing, so repeat it after a 503 or no answer."""
+        request = StationRequest(id=submission_id, station=station)
+        return self._post(routes.SUBMISSIONS_STATION, request, StationResponse)
 
     def rankings(self, *, board: BoardRef) -> RankingsResponse:
         """One board by slug."""
@@ -378,6 +516,11 @@ class PlatformClient:
         """The tasks a plan may compose, for each organization of this key. A key in no organization is refused
         `forbidden`."""
         return self._get(routes.CATALOG_TASKS, TaskListResponse)
+
+    def catalog_embodiments(self) -> EmbodimentListResponse:
+        """The real robots that a new plan can name now, for the organizations of this key. The list changes, and it
+        holds no simulator."""
+        return self._get(routes.CATALOG_EMBODIMENTS, EmbodimentListResponse)
 
     # --- plumbing ----------------------------------------------------------------------------
 

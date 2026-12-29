@@ -4,14 +4,17 @@
   <meta charset="utf-8">
   <title>Teleop</title>
   <style>
-    body { font-family: sans-serif; background: #111; color: #eee; margin: 24px; }
+    body { font-family: sans-serif; overflow-wrap: anywhere; background: #111; color: #eee; margin: 24px; }
     #state { font-size: 28px; margin-bottom: 8px; }
     #state.task-running { display: inline-block; padding: 4px 12px; background: #06d6a0; color: #111; }
     #control { font-size: 20px; margin-bottom: 8px; }
+    #clutch-key { font-size: 28px; margin-bottom: 8px; }
     #task { font-size: 20px; margin-bottom: 16px; }
+    #lines { font-size: 20px; margin-bottom: 16px; }
     #no-controller-data { font-size: 22px; margin-bottom: 16px; padding: 8px 12px; background: #ffd166; color: #111; }
     button { font-size: 22px; padding: 12px 28px; margin-right: 12px; }
-    #error { color: #f88; min-height: 1.5em; }
+    #error, #prompt-error { color: #f88; }
+    #error { min-height: 1.5em; }
     #cameras { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 12px; margin-top: 16px; }
     figure { margin: 0; }
     figure img { display: block; width: 100%; }
@@ -21,48 +24,109 @@
 <body>
   <div id="state">Waiting for a trial</div>
   <div id="control"></div>
+  <div id="clutch-key"></div>
   <div id="task"></div>
+  <div id="lines"></div>
   <div id="no-controller-data" hidden>
     The service gets no controller data from the headset or the phone. On its page, press ENTER VR. If the page shows
     EXIT VR, press it, reload the page, and press ENTER VR again.
   </div>
   <button id="cancel" disabled>Cancel</button>
   <div id="error"></div>
+  <div id="prompt-error" role="alert"></div>
   <div id="cameras"></div>
-  <script>
+  <script type="module">
+    import { WindowKeys } from '/window-keys.js';
+
     const ROUTES = {
       status: '/status',
       cancel: '/cancel',
+      clutch: '/clutch',
+      keys: '/keys',
       camera: (name) => `/camera/${encodeURIComponent(name)}.jpg`,
     };
     const PHASE = { idle: 'idle', headsUp: 'heads_up', readyWait: 'ready_wait', running: 'running', ended: 'ended' };
     const STATE = {
       [PHASE.idle]: 'Waiting for a trial',
       [PHASE.headsUp]: 'Waiting for a trial',
-      [PHASE.readyWait]: 'Human trial: put on the headset, then press Ready on the headset or the phone',
+      [PHASE.readyWait]: 'Human trial',
       [PHASE.running]: 'Task running',
       [PHASE.ended]: 'The trial ended: give the verdict on the console',
     };
     // The fields of `/status`, as the server names them. `parseStatus` reads them once.
     const STATUS_FIELD = {
-      phase: 'phase', task: 'task', control: 'control', cameras: 'cameras', tracked: 'tracked',
+      phase: 'phase', task: 'task', control: 'control', cameras: 'cameras', tracked: 'tracked', lines: 'lines',
+      needsWindowPrompt: 'needs_window_prompt',
+      clutchKey: 'clutch_key', clutchIn: 'clutch_in', keys: 'keys', buttonView: 'button_view',
     };
     function parseStatus(json) {
       return Object.fromEntries(Object.entries(STATUS_FIELD).map(([name, field]) => [name, json[field]]));
     }
     let shownPhase = null;
+    let drawing = null;
+    let painted = null;
+    const promptParams = status => new URLSearchParams({ [STATUS_FIELD.buttonView]: status.buttonView });
+    let confirming = null;
+    let reportedPrompt = null;
+    const promptError = document.getElementById('prompt-error');
     // The phase in which the last error came, or 'unreachable'. The error stays until a poll shows another phase.
     let errorPhase = null;
 
-    async function post(path) {
-      const answer = await fetch(path, { method: 'POST' });
-      document.getElementById('error').textContent = answer.ok ? '' : (await answer.json()).detail;
-      errorPhase = answer.ok ? null : shownPhase;
-      render(answer.ok ? parseStatus(await answer.json()) : null);
+    // The window may be visible while the operator has scrolled down to the cameras.
+    const promptElements = ['state', 'control', 'clutch-key', 'task', 'lines'].map(id => document.getElementById(id));
+    function offline() {
+      drawing = null;
+      withdrawPrompt();
+      for (const element of promptElements) element.replaceChildren();
+      document.getElementById('cancel').disabled = true;
+      document.getElementById('no-controller-data').hidden = true;
+      document.getElementById('error').textContent = 'The teleop service does not answer';
+      promptError.textContent = '';
+      errorPhase = 'unreachable';
+    }
+
+    async function post(path, params) {
+      const previous = drawing;
+      try {
+        const answer = await fetch(path + '?' + params, { method: 'POST', signal: AbortSignal.timeout(750) });
+        const result = await answer.json();
+        if (!answer.ok) {
+          console.error('The service refused the command', path, result.detail);
+          if (drawing) {
+            document.getElementById('error').textContent = result.detail;
+            errorPhase = shownPhase;
+          }
+          return;
+        }
+        if (drawing && previous === drawing) {
+          document.getElementById('error').textContent = '';
+          errorPhase = null;
+          render(parseStatus(result));
+        }
+      } catch (error) {
+        // Only a later status poll can restore the prompt.
+        console.error('Could not send the command', path, error);
+        if (previous === drawing) offline();
+      }
+    }
+
+    function promptVisible() {
+      if (document.hidden) return false;
+      const viewport = window.visualViewport;
+      const left = viewport?.offsetLeft ?? 0, top = viewport?.offsetTop ?? 0;
+      const right = left + (viewport?.width ?? window.innerWidth);
+      const bottom = top + (viewport?.height ?? window.innerHeight);
+      return promptElements.every(element => {
+        if (!element.textContent) return true;
+        const bounds = element.getBoundingClientRect();
+        return bounds.left >= left && bounds.top >= top && bounds.right <= right && bounds.bottom <= bottom;
+      });
     }
 
     function render(status) {
-      if (status === null) return;
+      if (drawing && status.buttonView < drawing.buttonView) return;
+      if (!status.needsWindowPrompt || drawing?.buttonView !== status.buttonView) promptError.textContent = '';
+      drawing = status;
       if (errorPhase !== null && status.phase !== errorPhase) {
         document.getElementById('error').textContent = '';
         errorPhase = null;
@@ -72,7 +136,16 @@
       state.textContent = STATE[status.phase];
       state.className = running ? 'task-running' : '';
       document.getElementById('control').textContent = !running ? '' : status.control ? 'Control on' : 'Control off';
+      document.getElementById('clutch-key').textContent = !(running && status.clutchKey) ? ''
+        : status.clutchIn === null ? 'Space: the clutch holds after a countdown'
+        : status.clutchIn > 0 ? `The clutch holds in ${Math.ceil(status.clutchIn)} s. Space: off`
+        : 'The clutch holds. Space: off';
       document.getElementById('task').textContent = status.task;
+      document.getElementById('lines').replaceChildren(...status.lines.map((line) => {
+        const row = document.createElement('div');
+        row.textContent = line;
+        return row;
+      }));
       const waiting = status.phase === PHASE.readyWait;
       document.getElementById('cancel').disabled = !waiting;
       document.getElementById('no-controller-data').hidden = !(waiting || running) || status.tracked;
@@ -83,6 +156,32 @@
         document.title = 'Teleop';
       }
       shownPhase = status.phase;
+      // A key or pedal can answer the prompt only after a paint, not when the poll completes.
+      requestAnimationFrame(() => requestAnimationFrame(async () => {
+        if (drawing !== status) return;
+        if (!promptVisible()) {
+          withdrawPrompt();
+          return;
+        }
+        painted = status;
+        if (!status.needsWindowPrompt || confirming === status.buttonView) return;
+        reportedPrompt = status;
+        confirming = status.buttonView;
+        try {
+          const answer = await fetch(ROUTES.status + '?' + promptParams(status), {
+            method: 'POST', signal: AbortSignal.timeout(750),
+          });
+          if (!answer.ok) throw new Error(`Prompt confirmation returned HTTP ${answer.status}`);
+        } catch (error) {
+          // Keep retrying on each poll while this prompt still needs confirmation.
+          console.error('Could not confirm the station prompt', status.buttonView, error);
+          if (drawing?.buttonView === status.buttonView && drawing.needsWindowPrompt) {
+            promptError.textContent = 'The station cannot confirm the prompt. Release the answer controls. Retrying…';
+          }
+        } finally {
+          if (confirming === status.buttonView) confirming = null;
+        }
+      }));
     }
 
     // One tile for each camera of the run, with its name, as the camera list of the status gives them.
@@ -107,19 +206,107 @@
       }
     }
 
+    const windowKeys = new WindowKeys();
+    let keysOn = false;
+    let keysSending = false;
+    let keysChanged = false;
+    // Send the keys now, or after the send in flight, so the service takes them in order.
+    async function sendKeys() {
+      if (!keysOn) return;
+      if (keysSending) {
+        keysChanged = true;
+        return;
+      }
+      keysSending = true;
+      try {
+        const sample = windowKeys.sample();
+        const answer = await fetch(ROUTES.keys, {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(sample),
+        });
+        if (!answer.ok) throw new Error(`Key report returned HTTP ${answer.status}`);
+        windowKeys.delivered(sample);
+      } catch (e) {
+        // The next send retries any pending reset. The service stops the arms if the gap lasts too long.
+        console.error('Could not report the window keys', e);
+      } finally {
+        keysSending = false;
+      }
+      if (keysChanged) {
+        keysChanged = false;
+        sendKeys();
+      }
+    }
+
     async function poll() {
       try {
-        const status = parseStatus(await (await fetch(ROUTES.status)).json());
+        const response = await fetch(ROUTES.status, { cache: 'no-store', signal: AbortSignal.timeout(750) });
+        if (!response.ok) throw new Error(`Status returned HTTP ${response.status}`);
+        const status = parseStatus(await response.json());
+        keysOn = status.keys;
         render(status);
         showCameras(status.cameras);
-      } catch (e) {
-        document.getElementById('error').textContent = 'The teleop service does not answer';
-        errorPhase = 'unreachable';
+      } catch (error) {
+        // Keep polling so the station can recover.
+        console.error('Status poll failed', error);
+        offline();
       }
       setTimeout(poll, 200);
     }
 
-    document.getElementById('cancel').onclick = () => post(ROUTES.cancel);
+    const cancel = document.getElementById('cancel');
+    let cancelPrompt = null;
+    cancel.onpointerdown = () => { cancelPrompt = painted; };
+    cancel.onclick = event => {
+      const prompt = event.detail ? cancelPrompt : painted;
+      if (prompt) post(ROUTES.cancel, promptParams(prompt));
+    };
+    let lastSpaceView = null;
+    document.addEventListener('keydown', (event) => {
+      if (event.code === 'Space' && !event.repeat) {
+        event.preventDefault();
+        // With no visible prompt, Space can release an armed clutch but cannot start the countdown.
+        const view = painted && promptVisible() ? painted : null;
+        const params = promptParams(view ?? drawing ?? { buttonView: 0 });
+        params.set('repeated', !view || lastSpaceView === view.buttonView);
+        if (view) lastSpaceView = view.buttonView;
+        post(ROUTES.clutch, params);
+      }
+      if (keysOn && windowKeys.press(event.key, event.repeat, promptVisible() ? painted?.buttonView ?? null : null, event.timeStamp)) {
+        event.preventDefault();
+        sendKeys();
+      }
+    });
+    document.addEventListener('keyup', (event) => {
+      if (windowKeys.release(event.key)) sendKeys();
+    });
+    function withdrawPrompt() {
+      painted = cancelPrompt = null;
+      if (!reportedPrompt) return;
+      const params = promptParams(reportedPrompt);
+      reportedPrompt = null;
+      params.set('visible', false);
+      // If the page disappears before delivery, the service expires the prompt without a renewal.
+      fetch(ROUTES.status + '?' + params, { method: 'POST', keepalive: true })
+        .then(answer => {
+          if (!answer.ok) throw new Error(`Prompt withdrawal returned HTTP ${answer.status}`);
+        })
+        .catch(error => console.error('Could not report the hidden station prompt', error));
+    }
+    function checkPrompt() {
+      if (!promptVisible()) withdrawPrompt();
+    }
+    for (const target of [window, window.visualViewport]) {
+      target?.addEventListener('scroll', checkPrompt);
+      target?.addEventListener('resize', checkPrompt);
+    }
+    document.addEventListener('visibilitychange', checkPrompt);
+    window.addEventListener('pagehide', withdrawPrompt);
+    window.addEventListener('blur', () => {
+      windowKeys.releaseAll();
+      sendKeys();
+    });
+    // The service stops the arms when the keys go silent, so the page sends them also with no change
+    setInterval(sendKeys, 100);
     poll();
   </script>
 </body>

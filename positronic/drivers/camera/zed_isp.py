@@ -1,7 +1,7 @@
 """The registers of a ZED's image processor, which the vendor extension unit of the camera's USB video function reads
-and writes.
+and writes, and the serial number that the unit reads from the camera's flash memory.
 
-The register addresses, the request layout and the gamma presets are those of Stereolabs' zed-open-capture (MIT).
+The addresses, the request layouts and the gamma presets are those of Stereolabs' zed-open-capture (MIT).
 """
 
 import ctypes
@@ -32,6 +32,8 @@ GAMMA_PRESETS: tuple[tuple[int, ...], ...] = (
 # The first register of the tone curve of the left and the right sensor. The register 0x10 after it turns it on.
 GAMMA_CURVE_LEFT = 0x80181500
 GAMMA_CURVE_RIGHT = 0x80181D00
+# The flash memory address of the record that holds the serial number: 'OV', then the number as 8 BCD digits
+SERIAL_RECORD = 0x18000
 
 
 class _XuQuery(ctypes.Structure):
@@ -55,8 +57,12 @@ class ZedRegisters:
 
     _TASK_SET = 0x50
     _TASK_GET = 0x51
-    # The camera answers a request this long after it takes it
+    # The camera answers a register request this long after it takes it, and a flash request this long
     _ANSWER_SEC = 0.0003
+    _FLASH_ANSWER_SEC = 0.002
+    # zed-open-capture reads this many bytes of the serial record, and tries the read this many times
+    _SERIAL_READ_LENGTH = 64
+    _SERIAL_TRIES = 500
     # A preset writes this many points of its tone curve
     _GAMMA_POINTS = 15
     _GAMMA_ON = 0x10
@@ -69,14 +75,18 @@ class ZedRegisters:
         request = _XuQuery(XU_UNIT, XU_SELECTOR, query, len(data), ctypes.addressof(data))
         fcntl.ioctl(self.fd, UVCIOC_CTRL_QUERY, request)
 
-    def _request(self, task: int, address: int, value: int = 0) -> ctypes.Array:
-        """Send one register request, and return the buffer that the camera answers in."""
+    def _buffer(self) -> ctypes.Array:
+        """A request of zeros, of the length that the camera states."""
         length = self._length
         if length is None:
             answer = (ctypes.c_uint8 * 2)()
             self._query(UVC_GET_LEN, answer)
             length = self._length = answer[0] | answer[1] << 8
-        data = (ctypes.c_uint8 * length)()
+        return (ctypes.c_uint8 * length)()
+
+    def _request(self, task: int, address: int, value: int = 0) -> ctypes.Array:
+        """Send one register request, and return the buffer that the camera answers in."""
+        data = self._buffer()
         # Task, register access, 4 address bytes, 1 data byte, the address big-endian, 1 byte, 1 byte, the value
         data[0], data[1], data[3], data[4] = task, 0xA2, 0x04, 0x01
         data[5:9] = list(address.to_bytes(4, 'big'))
@@ -99,6 +109,26 @@ class ZedRegisters:
         got = self.read(address)
         if got != value:
             raise OSError(errno.EIO, f'ZED register {address:#010x} reads {got} after a write of {value}')
+
+    def stored_serial(self) -> int:
+        """The serial number in the flash memory of the camera. Raises ``OSError`` when the camera answers no serial
+        record."""
+        record = b''
+        for _ in range(self._SERIAL_TRIES):
+            data = self._buffer()
+            # Task, flash access, 3, the address big-endian, 0x9000 plus the length, the length
+            data[0], data[1], data[2] = self._TASK_GET, 0xA1, 0x03
+            data[5:9] = list(SERIAL_RECORD.to_bytes(4, 'big'))
+            data[9:11] = list((0x9000 + self._SERIAL_READ_LENGTH).to_bytes(2, 'big'))
+            data[11:13] = list(self._SERIAL_READ_LENGTH.to_bytes(2, 'big'))
+            self._query(UVC_SET_CUR, data)
+            # blocking-sleep-ok: an open of the camera makes these requests, and an open blocks already
+            time.sleep(self._FLASH_ANSWER_SEC)
+            self._query(UVC_GET_CUR, data)
+            record = bytes(data[17:23])
+            if record[:2] == b'OV' and record[2:].hex().isdigit():
+                return int(record[2:].hex())
+        raise OSError(errno.EIO, f'The ZED answers {record.hex()}, not its serial record')
 
     def set_gamma_preset(self, preset: int) -> None:
         """Write the tone curve of gamma ``preset``, 1 to 9, to both sensors, and turn it on."""

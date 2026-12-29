@@ -49,6 +49,17 @@ jobs:
         fi
     - name: Check repeated validation and control paths
       run: uv run --locked python -m utilities.check_code_smells
+    - name: Check that integer enums keep 0 for INVALID
+      # RATCHET_BASE is the PR base sha: an exception that the list at the base does not hold fails.
+      env:
+        RATCHET_BASE: ${{ env.BASE_SHA }}
+      run: uv run --locked python -m utilities.check_int_enum_zero
+    - name: Check that only the codec of a channel reads its keys
+      run: |
+        python3 utilities/check_channel_reads.py \
+          --registry utilities/channels.toml --list utilities/channel_reads.json --base "$BASE_SHA"
+    - name: Check that a new struct does not copy the fields of another struct
+      run: python3 -m utilities.check_struct_twins --base "$BASE_SHA"
     - name: Check tests location
       run: |
         CHANGED_PY_FILES=$(git diff --name-only --diff-filter=d $BASE_SHA ${{ github.sha }} | grep -E "\.py$" || true)

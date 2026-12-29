@@ -14,16 +14,19 @@ import torch  # pyright: ignore[reportMissingImports]
 import validate
 from droid_env import DroidEnv
 from env import args
-from isaaclab.utils.math import (  # pyright: ignore[reportMissingImports]
-    matrix_from_quat,
-    quat_apply,
-    quat_inv,
-    quat_mul,
-)
+from isaaclab.utils import math as lab_math  # pyright: ignore[reportMissingImports]
 from pxr import Usd, UsdPhysics  # pyright: ignore[reportMissingImports]
 
 from robolab.core.sensors.contact_sensor_utils import (  # pyright: ignore[reportMissingImports]
     get_batch_contact_sensor,
+)
+from robolab.core.utils.isaaclab_compat import (  # pyright: ignore[reportMissingImports]
+    as_torch,
+    quat_isaaclab_to_wxyz,
+    quat_wxyz_to_isaaclab,
+    write_joint_state,
+    write_root_pose,
+    write_root_velocity,
 )
 from robolab.robots.droid import EEF_OFFSET_ROT  # pyright: ignore[reportMissingImports]
 
@@ -32,6 +35,15 @@ _TOKEN = validate.token(_CAMERAS)
 _HOLD = protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 0.0)
 _POS_TOL = 0.005  # m — run_abs_ik_demo's pass tolerance
 _ROT_TOL = math.radians(2.0)
+
+
+# The quats of this script are wxyz, as the wire and RoboLab give them. Isaac Lab 3 takes xyzw, so each op converts.
+def _quat_mul(q1: torch.Tensor, q2: torch.Tensor) -> torch.Tensor:
+    return quat_isaaclab_to_wxyz(lab_math.quat_mul(quat_wxyz_to_isaaclab(q1), quat_wxyz_to_isaaclab(q2)))
+
+
+def _quat_inv(q: torch.Tensor) -> torch.Tensor:
+    return quat_isaaclab_to_wxyz(lab_math.quat_inv(quat_wxyz_to_isaaclab(q)))
 
 
 def _quat_about_axis(angle: float, axis: int) -> torch.Tensor:
@@ -44,13 +56,17 @@ def _quat_about_axis(angle: float, axis: int) -> torch.Tensor:
 
 def _quat_angle(q1: torch.Tensor, q2: torch.Tensor) -> float:
     """The shortest rotation angle between two wxyz quats, in radians (double-cover safe)."""
-    w = quat_mul(q1.reshape(1, 4), quat_inv(q2.reshape(1, 4)))[0, 0]
+    w = _quat_mul(q1.reshape(1, 4), _quat_inv(q2.reshape(1, 4)))[0, 0]
     return 2.0 * math.acos(min(1.0, abs(float(w))))
+
+
+def _matrix_from_quat(q: torch.Tensor) -> torch.Tensor:
+    return lab_math.matrix_from_quat(quat_wxyz_to_isaaclab(q))
 
 
 def _wire_pose(pos: torch.Tensor, quat: torch.Tensor) -> np.ndarray:
     """A flat ``[translation(3), rotation_matrix(9)]`` wire pose from an env-local position and a world quat."""
-    rot = matrix_from_quat(quat.reshape(1, 4))[0]
+    rot = _matrix_from_quat(quat.reshape(1, 4))[0]
     return np.concatenate([pos.numpy(), rot.numpy().reshape(9)]).astype(np.float32)
 
 
@@ -75,6 +91,9 @@ def _check_obs_contract(env: DroidEnv) -> None:
         protocol.FRAME_DONE,
         protocol.FRAME_SUCCESS,
         protocol.FRAME_CONTROL_DT,
+        protocol.FRAME_REWARD,
+        protocol.FRAME_TERMINATED,
+        protocol.FRAME_TRUNCATED,
     }, f'step keys {sorted(step)}'
     for obs in (out[protocol.FRAME_OBS], step[protocol.FRAME_OBS]):
         for key, (shape, dtype) in _OBS_SPECS.items():
@@ -148,11 +167,17 @@ def _check_joint_vel_anchoring(env: DroidEnv) -> None:
 _EEF_OFFSET_ROT_T = torch.tensor([EEF_OFFSET_ROT], dtype=torch.float32)
 
 
+def _body_quat_wxyz(env: DroidEnv, rows: slice, body: int) -> torch.Tensor:
+    """The world quat of the robot body ``body`` in the clones ``rows``, wxyz, on the CPU."""
+    return quat_isaaclab_to_wxyz(as_torch(env._robot.data.body_quat_w)[rows, body]).cpu()
+
+
 def _check_eef_offset(env: DroidEnv) -> None:
     out = validate.reset(env, _TOKEN)
     eef_quat = torch.as_tensor(out[protocol.FRAME_OBS][protocol.OBS_EEF_QUAT]).reshape(1, 4)
-    base_quat = env._robot.data.body_quat_w[:1, env._body_idx].cpu()
-    recovered = quat_mul(eef_quat, quat_inv(_EEF_OFFSET_ROT_T))
+    assert env._body_idx is not None, 'the reset binds the robot'
+    base_quat = _body_quat_wxyz(env, slice(0, 1), env._body_idx)
+    recovered = _quat_mul(eef_quat, _quat_inv(_EEF_OFFSET_ROT_T))
     err = min(float((recovered - base_quat).abs().max()), float((recovered + base_quat).abs().max()))
     assert err < 1e-3, f'eef->base_link offset round-trip err {err}'
     print('  eef offset: OK (obs eef_quat un-offsets to the base_link body quat)')
@@ -169,18 +194,22 @@ _FLANGE_TO_EEF_QUAT = (-0.707106781, 0.0, 0.0, -0.707106781)
 _FRAME_ROT_TOL = math.radians(0.05)
 
 
+def _quat_apply(q: torch.Tensor, vec: torch.Tensor) -> torch.Tensor:
+    return lab_math.quat_apply(quat_wxyz_to_isaaclab(q), vec)
+
+
 def _check_flange_to_eef(env: DroidEnv) -> None:
     out = validate.reset(env, _TOKEN)
     robot, sim = env._robot, env._env
     assert robot is not None and sim is not None, 'reset builds both'
     flange = robot.data.body_names.index(_FLANGE_BODY)
-    flange_pos = (robot.data.body_pos_w[:1, flange] - sim.scene.env_origins[:1, 0:3]).cpu()
-    flange_quat = robot.data.body_quat_w[:1, flange].cpu()
+    flange_pos = (as_torch(robot.data.body_pos_w)[:1, flange] - sim.scene.env_origins[:1, 0:3]).cpu()
+    flange_quat = _body_quat_wxyz(env, slice(0, 1), flange)
     eef_pos = torch.as_tensor(out[protocol.FRAME_OBS][protocol.OBS_EEF_POS]).reshape(1, 3)
     eef_quat = torch.as_tensor(out[protocol.FRAME_OBS][protocol.OBS_EEF_QUAT]).reshape(1, 4)
 
-    rel_quat = quat_mul(quat_inv(flange_quat), eef_quat)
-    rel_pos = quat_apply(quat_inv(flange_quat), eef_pos - flange_pos)[0]
+    rel_quat = _quat_mul(_quat_inv(flange_quat), eef_quat)
+    rel_pos = _quat_apply(_quat_inv(flange_quat), eef_pos - flange_pos)[0]
     pos_err = float(torch.linalg.norm(rel_pos - torch.tensor(_FLANGE_TO_EEF_POS)))
     rot_err = _quat_angle(rel_quat[0], torch.tensor(_FLANGE_TO_EEF_QUAT))
     assert pos_err <= validate.FRAME_POS_TOL and rot_err <= _FRAME_ROT_TOL, (
@@ -234,7 +263,7 @@ def _run_cartesian_cases(env: DroidEnv) -> int:
     for name, dpos, dquat in cases:
         # Absolute targets built from the captured initial pose, so a diverged case doesn't bias the next.
         target_pos = init_pos + dpos
-        target_quat = quat_mul(dquat.reshape(1, 4), init_quat.reshape(1, 4))[0]  # world-frame rotation on top
+        target_quat = _quat_mul(dquat.reshape(1, 4), init_quat.reshape(1, 4))[0]  # world-frame rotation on top
         command = protocol.single_arm_action(
             {protocol.COMMAND_TYPE: protocol.CARTESIAN, protocol.COMMAND_POSE: _wire_pose(target_pos, target_quat)}, 0.0
         )
@@ -266,7 +295,7 @@ def _check_cartesian_delta(env: DroidEnv) -> None:
     dquat = _quat_about_axis(math.radians(10.0), 2)
     # The contract compose: translation adds, rotation left-multiplies onto the measured pose (world frame).
     target_pos = cur_pos + dpos
-    target_quat = quat_mul(dquat.reshape(1, 4), cur_quat.reshape(1, 4))[0]
+    target_quat = _quat_mul(dquat.reshape(1, 4), cur_quat.reshape(1, 4))[0]
     delta_cmd = {protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA, protocol.COMMAND_DELTA: _wire_pose(dpos, dquat)}
     pose_cmd = {protocol.COMMAND_TYPE: protocol.CARTESIAN, protocol.COMMAND_POSE: _wire_pose(target_pos, target_quat)}
     # Same sim state, no stepping: the delta must solve to the joint targets of the absolute pose it composes to.
@@ -300,10 +329,10 @@ def _check_a_clone_that_ends_first(env: DroidEnv) -> None:
 
     banana, bowl = rl_env.scene['banana'], rl_env.scene['bowl']
     clone_1 = torch.tensor([1], device=rl_env.device)
-    pose = banana.data.root_state_w[1:2, :7].clone()
-    pose[:, :3] = bowl.data.root_pos_w[1:2] + torch.tensor([0.0, 0.0, 0.1], device=rl_env.device)
-    banana.write_root_pose_to_sim(pose, env_ids=clone_1)
-    banana.write_root_velocity_to_sim(torch.zeros(1, 6, device=rl_env.device), env_ids=clone_1)
+    pose = as_torch(banana.data.root_state_w)[1:2, :7].clone()
+    pose[:, :3] = as_torch(bowl.data.root_pos_w)[1:2] + torch.tensor([0.0, 0.0, 0.1], device=rl_env.device)
+    write_root_pose(banana, pose, env_ids=clone_1)
+    write_root_velocity(banana, torch.zeros(1, 6, device=rl_env.device), env_ids=clone_1)
 
     # The last condition of BananaInBowlTask's one chain. RoboLab replaces the chain machine in the step that holds it.
     placed = f'.{keys.GT_STATE_PROGRESS}.0.banana.1.object_in_container'
@@ -425,9 +454,9 @@ def _check_a_clone_that_faults(env: DroidEnv) -> None:
     faulted = env.num_slots - 1
     others = [slot for slot in range(env.num_slots) if slot != faulted]
     # An infinite joint velocity makes the physics step leave the clone's joints not finite.
-    q = robot.data.joint_pos[faulted : faulted + 1].clone()
+    q = as_torch(robot.data.joint_pos)[faulted : faulted + 1].clone()
     inf = torch.full_like(q, float('inf'))
-    robot.write_joint_state_to_sim(q, inf, env_ids=torch.tensor([faulted], device=env._env.device))
+    write_joint_state(robot, q, inf, env_ids=torch.tensor([faulted], device=env._env.device))
     frames = env.step(holds)[protocol.SLOTS]
     frame = frames[faulted]
     assert not torch.isfinite(env._measured_q()[faulted]).all(), 'the physics step left the clone finite'
@@ -435,7 +464,8 @@ def _check_a_clone_that_faults(env: DroidEnv) -> None:
     assert frame.get(protocol.FRAME_FAULT) == protocol.FAULT_NONFINITE_ARM, (
         f'clone {faulted} ended with {sorted(frame)}'
     )
-    pos, quat = (values.cpu() for values in env._eef_pose())
+    pos, quat = env._eef_pose()
+    pos, quat = pos.cpu(), quat_isaaclab_to_wxyz(quat).cpu()
     poses = {
         slot: protocol.single_arm_action(
             {protocol.COMMAND_TYPE: protocol.CARTESIAN, protocol.COMMAND_POSE: _wire_pose(pos[slot], quat[slot])}, 0.0
@@ -488,7 +518,14 @@ def _check_batch(num_envs: int) -> None:
     measured = env._measured_q().cpu().numpy()
     assert len(out[protocol.SLOTS]) == num_envs, f'the step answered {len(out[protocol.SLOTS])} of {num_envs} clones'
     for slot, frame in enumerate(out[protocol.SLOTS]):
-        assert frame.keys() == {protocol.FRAME_OBS, protocol.FRAME_DONE, protocol.FRAME_SUCCESS}, sorted(frame)
+        assert frame.keys() == {
+            protocol.FRAME_OBS,
+            protocol.FRAME_DONE,
+            protocol.FRAME_SUCCESS,
+            protocol.FRAME_REWARD,
+            protocol.FRAME_TERMINATED,
+            protocol.FRAME_TRUNCATED,
+        }, sorted(frame)
         observed = frame[protocol.FRAME_OBS][protocol.OBS_JOINT_POS]
         nearest = int(np.argmin(np.abs(measured - observed).max(axis=1)))
         assert nearest == slot, f'slot {slot} answered the joints of clone {nearest}'
