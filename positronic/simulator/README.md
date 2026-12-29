@@ -10,7 +10,8 @@ this file states those, and each is a claim to check against the running env.
   `Eval.privileged`: its physics state and its task evaluator's metrics, partial progress included. A recorded
   signal holds a scalar, a 1-D vector or a 2-D uint16 image (such as depth) per step, so flatten a value with more
   dimensions.
-- **Seeded scenes.** The trial seed reaches the simulator's reset and draws the whole scene. The task, the
+- **Seeded scenes.** The trial seed reaches the simulator's reset as its [draw](#the-token-and-the-draw-of-a-reset) and
+  draws the whole scene. The task, the
   seed and the pinned simulator version then rebuild an episode, so the scene is not recorded apart.
 - **Independent episodes.** Each reset starts the robot from its initial pose. Some simulators carry the
   robot's state into the next reset unless told not to.
@@ -61,6 +62,30 @@ The env server and its harness send raw frames, and neither end accepts permessa
 the harness's machine, where deflate saves no time and costs ~140 ms of CPU per step on two 720p frames. A sim on
 another machine needs an image codec, as the policy wire has (`compress_images` sends JPEG frames,
 `positronic/policy/remote.py`): deflate shrinks camera frames only to about half.
+
+### The token and the draw of a reset
+
+A reset has two parts, and the adapter states both:
+
+- **The token** (`EnvAdapter.reset_token`) names the scene. It is a function of the eval's config and its arguments, so
+  all trials of one scene give the same token.
+- **The draw** (`EnvAdapter.reset_draw`) is what one trial alone draws in that scene, such as its episode index and its
+  seed.
+
+The slots that reset together are one batch. The server refuses a batch whose slots send different tokens. Each slot
+sends its own draw, so trials that differ only in their draw can share a batch. An env that reads no draw, such as
+RoboLab, has the draw `None`, and its client sends none.
+
+For each adapter, write a test that two trials of one scene give one token and two draws.
+
+| Integration | Draw |
+| --- | --- |
+| RoboLab | none |
+| ABC | the seed |
+| LIBERO | the seed, or the recorded state of a demo replay |
+| MolmoSpaces | the episode index and the seed |
+
+### The instruction of a task
 
 Each task record that an env lists carries `instruction`. By default, the driver publishes that text at episode
 start. An eval can wire the simulator's instruction signal to the harness instead. That simulator sends the initial
