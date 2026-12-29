@@ -44,8 +44,9 @@ def main() -> list[Step | None]:
     manager = Scripted(Step({'joint': 1.0}, 10), Step({'joint': 1.1}, 10), Step({}, 10))
     gate = Selector(Source(BASE, Role.DRIVER, base), Source(MANAGER, Role.HELPER, manager), pick=confidence_gate(0.5))
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
-        with closing(runtime.start(gate)) as run:
-            steps = [run.send({}) for _ in range(3)]
+        with closing(gate.run(runtime)) as run:
+            next(run)
+            steps = [run.send(runtime.start_tick()) for _ in range(3)]
     for step in steps:
         assert step is not None
         print(step.outputs[CONTROL_SOURCE], dict(step.commands))

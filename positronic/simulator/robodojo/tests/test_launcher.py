@@ -9,7 +9,7 @@ from positronic.simulator.robodojo import launcher
 
 
 @pytest.fixture
-def spawned(monkeypatch, tmp_path):
+def spawned(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """The commands, the installs and the server process of one ``_spawn``."""
     runs: list[SimpleNamespace] = []
     installs: list[tuple[list[str], dict]] = []
@@ -46,7 +46,7 @@ def _files(args: list[str], option: tuple[str, ...]) -> set[str]:
     return files | {arg.split('=', 1)[1] for arg in args if arg.split('=', 1)[0] in option and '=' in arg}
 
 
-def test_every_install_runs_in_the_checkout_under_the_pinned_versions(spawned):
+def test_every_install_runs_in_the_checkout_under_the_pinned_versions(spawned: SimpleNamespace):
     # rules-allow: hardcoded-keys — these are the spellings that uv takes for its options.
     constraints = ('-c', '--constraint', '--constraints')
     overrides = ('--override', '--overrides')
@@ -58,7 +58,7 @@ def test_every_install_runs_in_the_checkout_under_the_pinned_versions(spawned):
         assert options['cwd'] == spawned.src
 
 
-def test_each_isaac_lab_package_installs_editable(spawned):
+def test_each_isaac_lab_package_installs_editable(spawned: SimpleNamespace):
     source = spawned.src / 'third_party' / 'IsaacLab' / 'source'
     args = [arg for install, _ in spawned.installs for arg in install]
     editable = {args[index + 1] for index, arg in enumerate(args) if arg == '-e'}
@@ -69,14 +69,14 @@ def test_each_isaac_lab_package_installs_editable(spawned):
 
 # rules-allow: hardcoded-keys — the assertion spells the extra that cuRobo declares, so a test built from the launcher's
 # own constant would check the derivation against itself.
-def test_curobo_installs_editable_for_cuda_12_without_build_isolation(spawned):
+def test_curobo_installs_editable_for_cuda_12_without_build_isolation(spawned: SimpleNamespace):
     (curobo,) = [args for args, _ in spawned.installs if '--no-build-isolation' in args]
 
     assert curobo[curobo.index('-e') + 1] == f'{spawned.src / "third_party" / "curobo"}[cu12]'
 
 
 # rules-allow: hardcoded-keys — the test removes the variable that the Isaac app reads.
-def test_a_spawn_without_home_fails_before_the_install(monkeypatch):
+def test_a_spawn_without_home_fails_before_the_install(monkeypatch: pytest.MonkeyPatch):
     installs: list[None] = []
     monkeypatch.setattr(launcher, 'ensure_robodojo', lambda: installs.append(None))
     monkeypatch.delenv('HOME', raising=False)
@@ -86,32 +86,32 @@ def test_a_spawn_without_home_fails_before_the_install(monkeypatch):
     assert installs == []
 
 
-def test_the_submodules_follow_the_pinned_checkout(spawned):
+def test_the_submodules_follow_the_pinned_checkout(spawned: SimpleNamespace):
     (update,) = [run.command for run in spawned.runs if 'submodule' in run.command]
 
     assert update[-2:] == [str(Path('third_party') / 'IsaacLab'), str(Path('third_party') / 'curobo')]
 
 
-def _fetch(spawned) -> SimpleNamespace:
+def _fetch(spawned: SimpleNamespace) -> SimpleNamespace:
     (fetch,) = [run for run in spawned.runs if str(launcher._FETCH_SCRIPT) in run.command]
     return fetch
 
 
-def test_the_assets_come_from_the_pinned_revision_into_the_checkout(spawned):
+def test_the_assets_come_from_the_pinned_revision_into_the_checkout(spawned: SimpleNamespace):
     fetch = _fetch(spawned).command
 
     assert fetch[-4:] == [launcher._ASSETS_REPO, launcher._ASSETS_REVISION, 'Assets', str(spawned.src)]
 
 
 # rules-allow: hardcoded-keys — the assertion spells the variable that huggingface_hub reads.
-def test_the_assets_download_over_plain_http(spawned):
+def test_the_assets_download_over_plain_http(spawned: SimpleNamespace):
     # Over Xet, each file asks the hub's API for a token, and the API limits an anonymous client to a few hundred
     # requests in 5 minutes.
     assert _fetch(spawned).env['HF_HUB_DISABLE_XET'] == '1'
 
 
 # rules-allow: hardcoded-keys — the assertion spells the script of RoboDojo's own setup.
-def test_the_robot_configs_take_the_asset_path_after_the_fetch(spawned):
+def test_the_robot_configs_take_the_asset_path_after_the_fetch(spawned: SimpleNamespace):
     # cuRobo reads ``Assets/Robots/*/curobo.yml``, which RoboDojo's script writes from each ``curobo_tmp.yml``.
     (configure,) = [run for run in spawned.runs if 'update_embodiment_config_path.py' in ' '.join(run.command)]
 
@@ -121,7 +121,7 @@ def test_the_robot_configs_take_the_asset_path_after_the_fetch(spawned):
 
 
 # rules-allow: hardcoded-keys — these assertions spell the names that the subprocess reads.
-def test_the_server_runs_in_the_checkout_and_reaches_the_wire_modules_and_robodojo(spawned):
+def test_the_server_runs_in_the_checkout_and_reaches_the_wire_modules_and_robodojo(spawned: SimpleNamespace):
     server = spawned.server
 
     assert server['command'][:2] == [str(spawned.src / '.venv' / 'bin' / 'python'), str(launcher._ENV_SCRIPT)]

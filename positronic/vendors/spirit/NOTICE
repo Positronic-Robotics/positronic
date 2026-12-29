@@ -1,0 +1,12 @@
+The image that docker/Dockerfile.serve-spirit-v18-droid builds contains the Spirit v1.8 Franka checkpoint from the
+Spirit AI Team, under the Apache License 2.0. The same checkpoint is at
+https://huggingface.co/Spirit-AI-robotics/Spirit-v1.8-Franka/tree/73b8da7f3606247f6b4b5a3c47e1d7a67a2dec8d.
+Positronic did not change the model weights.
+
+The image also contains:
+- The Spirit v1.8 code of the Spirit AI Team, under the MIT License: /opt/spirit/code/LICENSE.
+- The Qwen3-VL tokenizer and image processor files in the checkpoint's `assets` directory, under the Apache
+  License 2.0.
+
+Positronic packaged the checkpoint with a serving entry point of its own, server.py. This image is not an official
+product of the Spirit AI Team. The Spirit AI Team did not endorse, approve or validate it.

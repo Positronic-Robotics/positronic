@@ -8,15 +8,18 @@ lands in shell history. A one-use coupon code is not a key: the same command spe
 
 import json
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
+from datetime import datetime
 from enum import IntEnum
+from http import HTTPStatus
+from itertools import pairwise
 from typing import TypeVar
 
 import httpx
 from platform_client.client import API_KEY_ENV, API_URL_ENV, CREDENTIAL_ENV, PlatformClient
 from platform_client.config import REGISTER_COMMAND, api_key_from, platform_url_from, record_if_needed
-from platform_client.enums import ErrorCode
+from platform_client.enums import ErrorCode, ListOrder
 from platform_client.errors import PlatformError
 from platform_client.ids import Id64
 from pydantic import ValidationError
@@ -30,8 +33,13 @@ __all__ = [
     'CommandFailed',
     'Fault',
     'gateway',
+    'is_newest_first',
+    'needs_route',
+    'not_available',
     'one_line',
+    'parse_count',
     'parse_id',
+    'parse_order',
     'refusing_bad_input',
 ]
 
@@ -119,6 +127,25 @@ def gateway(
             raise CommandFailed(f'{client.base_url} did not answer: {exc!r}', Fault.PLATFORM) from exc
 
 
+def not_available(what: str, does_not: str) -> CommandFailed:
+    """The failure of a command that needs what an older platform does not do."""
+    return CommandFailed(f'{what}: not available: this platform does not {does_not}', Fault.PLATFORM)
+
+
+@contextmanager
+def needs_route(what: str, does_not: str, *, read_subject: Callable[[], object] | None = None) -> Iterator[None]:
+    """Report a platform that lacks the route. An unknown subject answers the same 404, so `read_subject` reads it
+    through a route that each platform has, and raises its refusal. None is for a route that names no subject."""
+    try:
+        yield
+    except PlatformError as exc:
+        if exc.http_status != HTTPStatus.NOT_FOUND:
+            raise
+        if read_subject is not None:
+            read_subject()
+        raise not_available(what, does_not) from exc
+
+
 def parse_id(token: object, kind: type[ID]) -> ID:
     """One platform id off the command line, parsed as `kind`."""
     # CLI values are literal-evaluated, so an all-digit id arrives as an int, and reading that as
@@ -129,3 +156,22 @@ def parse_id(token: object, kind: type[ID]) -> ID:
         return kind.parse(token)
     except ValueError as exc:
         raise CommandFailed(f'not an id: {exc}', Fault.USAGE) from exc
+
+
+def parse_count(token: object, flag: str) -> int:
+    """One whole number from 1 off the command line. A bare flag arrives as True, which is no number."""
+    if type(token) is not int or token < 1:
+        raise CommandFailed(f'{flag} is a whole number from 1, not {token!r}', Fault.USAGE)
+    return token
+
+
+def parse_order(newest_first: object) -> ListOrder | None:
+    """The order that the flag `--newest-first` asks for."""
+    if not isinstance(newest_first, bool):
+        raise CommandFailed(f'--newest-first takes no value, not {newest_first!r}', Fault.USAGE)
+    return ListOrder.newest_first if newest_first else None
+
+
+def is_newest_first(times: Iterable[datetime]) -> bool:
+    """Whether a list has the order that a command asked for. A platform older than the order ignores it."""
+    return all(newer >= older for newer, older in pairwise(times))

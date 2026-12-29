@@ -83,6 +83,7 @@ class FakeWire(wire.ClientWire[wire.HostPortAddress]):
 
     def __init__(self) -> None:
         self.dialled: list[str] = []
+        self.dial_headers: list[Mapping[str, str] | None] = []
         self.called: list[str] = []
         self.ended: set[str] = set()
         self.refusals: list[wire.Refusal] = []
@@ -99,6 +100,7 @@ class FakeWire(wire.ClientWire[wire.HostPortAddress]):
     def dial(self, address: wire.HostPortAddress, headers: Mapping[str, str] | None, open_timeout: float):
         token = self._token(headers)
         self.dialled.append(token)
+        self.dial_headers.append(headers)
         if self.refusals:
             raise wire.ConnectRefused(self.refusals.pop(0), 'refused')
         if token in self.ended:
@@ -329,6 +331,17 @@ def test_a_warm_up_dial_takes_the_session_of_its_credentials(modal_wire, edge, i
 
     assert inner.dialled == ['token-1']
     assert len(edge.starts) == 1
+
+
+def test_opening_arguments_go_to_the_model_on_the_existing_modal_session(modal_wire, edge, inner):
+    modal_wire.keepalive(_ADDRESS, _CREDENTIALS, 5.0)
+    conn = modal_wire.dial(_ADDRESS, {**_CREDENTIALS, wire.SESSION_ARGUMENTS_HEADER: '1'}, 5.0)
+    with patch.object(inner.connections[-1], 'response_headers', return_value={wire.SESSION_ARGUMENTS_HEADER: '1'}):
+        assert conn.response_headers(timeout=5) == {wire.SESSION_ARGUMENTS_HEADER: '1'}
+    conn.close()
+    assert inner.dial_headers == [{modal.SESSION_HEADER: 'Bearer token-1', wire.SESSION_ARGUMENTS_HEADER: '1'}]
+    assert len(edge.starts) == 1
+    assert wire.SESSION_ARGUMENTS_HEADER not in edge.starts[0]
 
 
 def test_a_warm_up_dial_starts_its_session_without_the_purpose(modal_wire, edge):

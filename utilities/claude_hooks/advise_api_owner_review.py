@@ -243,7 +243,7 @@ def edit_advice(payload: dict, target: Path) -> str | None:
         return None
     config = check.Config.load(root / CONFIG_FILE)
     path = target.relative_to(root).as_posix()
-    if not config.is_guarded(path) and path not in guarded_class_files(config):
+    if not config.is_guarded(path, added=not target.exists()) and path not in guarded_class_files(config):
         return None
     if (marker := advice_marker(payload, path)) is not None:
         try:

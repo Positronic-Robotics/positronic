@@ -93,6 +93,13 @@ def test_a_relative_path_resolves_against_the_session_directory():
     assert advise.advice(payload) is not None
 
 
+@pytest.mark.parametrize('path, tool', [('positronic/policy/new_module.py', 'Write'), ('pimm/world.py', 'Edit')])
+def test_an_edit_in_another_checkout_gets_the_advice(path, tool, other_checkout):
+    text = advise.advice(edit(str(other_checkout / path), tool=tool))
+    assert text is not None
+    assert f'`{path}`' in text
+
+
 @pytest.mark.parametrize(
     'path',
     ['positronic/policy/harness.py', 'pimm/tests/test_world.py', 'positronic/vendors/lerobot/codecs.py', 'README.md'],
@@ -313,12 +320,6 @@ def test_a_github_call_that_names_another_repository_says_the_hook_did_not_check
     assert text is not None
     assert 'names a repository' in text
     assert commands == []
-
-
-def test_an_edit_in_another_checkout_gets_the_advice(other_checkout):
-    text = advise.advice(edit(str(other_checkout / 'pimm' / 'world.py')))
-    assert text is not None
-    assert '`pimm/world.py`' in text
 
 
 def test_a_pull_request_outside_a_checkout_with_the_check_gets_nothing(tmp_path, check_run):

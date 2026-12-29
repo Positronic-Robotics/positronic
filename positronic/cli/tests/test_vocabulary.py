@@ -28,8 +28,13 @@ SCANNED_ROOTS = (
     REPO_ROOT / 'client',
     CLI_ROOT / 'account',
     CLI_ROOT / 'examples',
+    CLI_ROOT / 'eval' / 'list.md',
+    CLI_ROOT / 'eval' / 'pages.md',
+    CLI_ROOT / 'eval' / 'pages.py',
     CLI_ROOT / 'eval' / 'plan.py',
     CLI_ROOT / 'eval' / 'run.py',
+    CLI_ROOT / 'eval' / 'share.md',
+    CLI_ROOT / 'eval' / 'share.py',
     CLI_ROOT / 'eval' / 'submit.py',
     CLI_ROOT / 'eval' / 'submissions.py',
 )
@@ -70,7 +75,7 @@ def test_the_scan_reaches_both_trees_and_stops_at_the_engagement_directory():
     assert REPO_ROOT / 'client' / 'platform_client' / 'responses.py' in scanned
     assert CLI_ROOT / 'eval' / 'submissions.py' in scanned
     assert CLI_ROOT / 'examples' / 'walkthrough.py' in scanned
-    assert ENGAGEMENT_DIR / 'submit_sample.py' not in scanned
+    assert ENGAGEMENT_DIR / 'standings.py' not in scanned
 
 
 def test_every_command_that_speaks_to_the_platform_is_scanned():

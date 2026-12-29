@@ -1,0 +1,11 @@
+# The integer enums that break the rule of utilities/check_int_enum_zero.py, by file. A fixed enum leaves this list.
+# A new enum never joins it: the check fails on an entry that the list of the base branch does not hold.
+"model_server/positronic_model_server/protocol.py" = ["ProtocolVersion"]
+"pimm/world.py" = ["TransportMode"]
+"positronic/cli/account/gateway.py" = ["Fault"]
+"positronic/drivers/gripper/robotiq.py" = ["Activation", "Fingers"]
+"positronic/drivers/roboarm/__init__.py" = ["RobotStatus"]
+"positronic/drivers/roboarm/cron/controller.py" = ["MotionMode", "PowerState"]
+"positronic/drivers/roboarm/yam/chain_log.py" = ["MotorStatus"]
+"positronic/telemetry.py" = ["Level"]
+"positronic/teleop/service.py" = ["Button"]

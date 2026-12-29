@@ -35,30 +35,29 @@ class LiberoAdapter(WireCommandAdapter):
     def _reset_token(self, params: dict[str, Any]) -> Any:
         # The whole scene spec rides the trial params: the server caches its env by ``(suite, task_id,
         # camera_resolution, control_mode)``, so one adapter + one server serve any mix of suites and tasks.
-        # ``seed`` selects a saved init-state (``None`` -> the server draws one at random); ``settle_steps`` is
-        # the hold-arm/open-gripper wait the server runs after a seeded reset so dropped objects settle before
-        # the first observation (openpi's num_steps_wait dummy-action wait).
+        # ``settle_steps`` is the hold-arm/open-gripper wait the server runs after a seeded reset so dropped objects
+        # settle before the first observation (openpi's num_steps_wait dummy-action wait).
         return {
             'suite': params[libero_keys.SUITE],
             'task_id': params[libero_keys.TASK_ID],
             'camera_resolution': params[libero_keys.CAMERA_RESOLUTION],
             'control_mode': params[libero_keys.CONTROL_MODE],
-            'seed': params.get(eval_keys.SEED),
             'settle_steps': params[libero_keys.SETTLE_STEPS],
         }
+
+    def reset_draw(self, params: dict[str, Any]) -> Any:
+        return {libero_keys.DRAW_SEED: params.get(eval_keys.SEED)}
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
         # The env reports the eef pose in the grip-site frame it controls; ``eef_quat`` is scalar-last (xyzw,
         # from ``mat2quat``), so ``from_quat_xyzw`` is the matching decode.
+        observed = protocol.ArmObs.decode(raw_obs)
         ee_pose = self._measure(
-            geom.Transform3D(
-                raw_obs[protocol.OBS_EEF_POS], geom.Rotation.from_quat_xyzw(raw_obs[protocol.OBS_EEF_QUAT])
-            ),
-            raw_obs[protocol.OBS_JOINT_POS],
+            geom.Transform3D(observed.eef_pos, geom.Rotation.from_quat_xyzw(observed.eef_quat)), observed.joint_pos
         )
         state = MujocoFrankaState()
-        state.encode(raw_obs[protocol.OBS_JOINT_POS], raw_obs[protocol.OBS_JOINT_VEL], ee_pose)
-        obs: dict[str, Any] = {keys.ROBOT_STATE: state, keys.GRIP: float(raw_obs[protocol.OBS_GRIP])}
+        state.encode(observed.joint_pos, observed.joint_vel, ee_pose)
+        obs: dict[str, Any] = {keys.ROBOT_STATE: state, keys.GRIP: observed.grip}
         for logical, env_key in self._camera_dict.items():
             # robosuite renders bottom-up; flip to standard top-down orientation (LIBERO's own video path
             # flips the same way).

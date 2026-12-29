@@ -12,7 +12,9 @@ from positronic.simulator.robodojo.launcher import serve_robodojo
 
 
 @cfn.config(task=None, dimension=None, layout_set=0, trial_count=None, timeout=None)
-def _robodojo_eval(task, dimension, layout_set, trial_count, timeout):
+def _robodojo_eval(
+    task: str | list[str] | None, dimension: str | None, layout_set: int, trial_count: int | None, timeout: float | None
+) -> Eval:
     """A RoboDojo eval: the embodiment proxies a remote RoboDojo env with two ARX X5 arms, and the task carries the
     scenario.
 

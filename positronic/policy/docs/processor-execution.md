@@ -1,0 +1,434 @@
+# Processor execution: time, waiting and remote runs
+
+**Design proposal.** [The Policy API](../DESIGN.md) describes the implemented contract. This note records
+which semantics we want, why, and which choices still need an experiment. Names in the examples are provisional.
+
+> Moving a computation to another machine should not decide what the robot does while it waits.
+
+## Why separate execution from serving?
+
+A function call suits a model that predicts from one request. It also gives the simulator a unit of work to
+charge. But a video decoder needs the preceding frames, and [DreamZero](../../vendors/dreamzero/serving/server.py)
+accumulates observations even on requests that produce no prediction. [Model sessions](https://github.com/Positronic-Robotics/positronic/pull/850)
+give that state an owner and a lifetime. A processor run already does the same job locally.
+
+There are two reasons to submit work: to let the policy keep acting and to let the simulator account for
+latency. Tying the two together makes the same expensive operation cost simulated time when submitted and
+nothing when called inline. The choice to keep acting belongs to the policy. Accounting belongs to the harness.
+
+## Decisions
+
+### One run owns one history
+
+A processor defines a computation. Its generator holds the state of one run. A policy is a processor with a
+particular contract: it receives observations, yields a step or a wait condition and returns a `PolicyEnd`.
+A server can serve a processor without knowing what a robot command or a policy step is.
+
+> The only way to observe or change a run's private state is to resume it. Two resumptions of the same run
+> must never overlap.
+
+This applies to a whole submitted stack, including stateful codecs. Inputs and outputs must not give another
+execution context a way to mutate that history. A pure function needs no history and can run independent calls
+in parallel. `max_in_flight` limits outstanding requests at an execution or transport boundary. A run can have
+several requests queued and still process just one at a time.
+
+Keep three choices separate:
+
+- **Composition:** which input reaches each processor and which output comes back. A codec that decodes relative
+  to a request needs that request, not the latest control observation.
+- **Execution:** `Async` lets the caller continue and gives it an `Answer` instead of the value. The caller
+  knows it gets an answer and decides how to wait. Ordinary processors need no executor to express their work.
+- **Placement:** `Remote` forwards a resumption to a session. The transport must support its inputs and outputs.
+  A network boundary alone does not make a call asynchronous.
+
+For example, `Async(Remote(model))` and `Async(model)` should look alike to a scheduler. The server owns the
+loaded weights across runs. Opening a session starts a run; sending another request advances that same run.
+Discarding an answer does not roll back a resumption. Drain work before closing resources it uses.
+
+### Preparation composes like execution
+
+> The embodiment describes what it offers. The policy adapts to that description, not the other way around.
+
+Before its first yield, a parent decides what it can offer each child. Each child can select inputs
+from that description or leave the choice to the parent. The parent decides how to supply them and which
+inputs it needs in turn. It can rename a signal, derive it from others or decline a composition it cannot
+support. For example, `SwitchHold` supplies
+grip feedback from the last command, or from the measured grip before the first command. Only the measured
+grip needs to come from the rig.
+
+The harness prepares one policy. It does not walk the policy tree to collect requirements.
+Avoid reading signals no consumer needs. Recording and device safety can require signals independently of
+what the policy selects.
+
+A Python generator has one yield type for both phases. [Preparing a child](../base.py) lets the
+parent handle an optional `Signature` once and get a `Step` on each subsequent call, without splitting the child's
+locals across two methods. This parent offers all its mapped inputs to a child with no signature:
+
+```python
+sources = {keys.JOINTS: position_signal}
+with prepare(child()) as (signature, run):
+    inputs = sources.keys() if signature is None else signature.resolve(sources)
+    obs = yield
+    while True:
+        try:
+            step = run.send({name: obs[sources[name]] for name in inputs})
+        except StopIteration as end:
+            return end.value
+        obs = yield step
+```
+
+### A stable interface can carry changing values
+
+A run relies on the observation and command descriptions it prepared against. An episode boundary need not
+coincide with a change in calibration. A processor can consume a calibration estimate as a signal, whether
+it arrives once at startup or a calibration procedure refines it while the run continues.
+
+The harness samples and delivers signals without interpreting their contents. A processor that transforms a
+signal also describes the result to its child. For example, a crop changes the pixel coordinates in which
+camera intrinsics are expressed. The dataset and wire encodings do not determine the local value type.
+
+### The parent decides when to advance a child
+
+The same child can run in the background in one composition and stay suspended in another. To suspend a child,
+the parent simply does not advance its generator. This neither stops the decision clock nor cancels submitted work.
+The selector assigns roles; a child does not require siblings by name.
+
+### One observation, one view of the world
+
+> A worker finishing between two lines of policy code must not change the decision halfway through it.
+
+At entry to the outermost policy resumption, the harness supplies decision time and tick with the observation
+and fixes which answers are visible. All branches see the same completion snapshot. A call submitted during
+this resumption can first become visible on a subsequent resumption, even if it costs zero episode time. Two
+resumptions can share a time and tick. A tick alone therefore cannot identify a decision for replay.
+
+Use `obs[OBS.TIME_NS]` and `obs[OBS.TICK]` from [policy keys](../keys.py) in the observation mapping.
+The mapping lets a processor select its inputs without copying every field. A boundary that knows its schema
+can pass just those fields to typed code. Do not send control fields to a model merely because they exist.
+
+Keep decision time distinct from sample time. At 70 ms a prediction may arrive while `Periodic` is still
+using a frame sampled at 50 ms. Its child needs both facts. A processor can transform the input it passes on;
+that never changes the harness clock or the trial deadline. Live send and reply timestamps belong to
+instrumentation, not to the policy's view of time.
+
+The snapshot fixes answer visibility, not whether an external service will accept a request. Submission can
+fail, including with `QueueFull`. To replay a decision, reproduce the observation, visible answers and any
+admission outcomes the decision depended on. This does not make model execution deterministic.
+
+### Persistent observations
+
+> An observation remains valid for as long as a consumer retains it. The producer is responsible for ensuring
+> that guarantee.
+
+Consumers treat the mapping and its contents as read-only. This applies to arrays and nested values, not
+just the top-level keys. A processor that supplies a derived observation is itself a producer. It can share
+unchanged values, but must not overwrite a published value when preparing the next one. A processor may
+retain an input across yields or pass it to a worker without defensively copying it.
+
+> An observation is a consistent selection of independently timestamped signal samples, not a claim that
+> every sensor captured its value at the same instant.
+
+### Codecs and image placement
+
+> A codec is a processor that transforms inputs on the way in and results on the way out.
+
+`encode` and `decode` are convenient for simple transformations. A stateful codec can keep its history in
+its run. Once `Async` can resume a processor, that run can live inside the submitted computation without
+having to masquerade as an `infer` function.
+
+`Codec.wrap` passes the observation mapping to `encode` directly. Selecting one field need not read another.
+A consumer that needs a dictionary, such as a serializer, makes one at that boundary.
+
+Requirements name the cameras. The server's codec specifies how to resize their images. For new stacks,
+let the schedule select the input, then resize eagerly inside the submitted call. This skips unused frames
+and keeps resizing off the control thread without a general lazy-transform API.
+
+**Follow-up:** retire `TransformImages._wrap_run`. Check [deployed stack orders](../codecs/tests/test_image.py)
+for pixel values, validation errors, resize counts and execution thread. Isolate any necessary
+[legacy behavior](https://github.com/Positronic-Robotics/positronic/pull/1849) in compatibility code rather
+than silently moving a resize past a processor that might read the images.
+
+### Signal samples
+
+Carry timing with the value it describes. [Sample](../base.py) holds `value`, `emitted_ns` and `received_ns`.
+The [harness](../harness.py) gives fields of one message the same stamps and reuses their samples until
+another delivery. The recorder still gets plain values and all original timelines.
+
+> Do not invent timestamps. An ordinary value is a valid input.
+
+A mapping can contain both `Sample` instances and plain values, including images. Leave a static task
+or an unstamped image plain. If only one event is known, leave the other timestamp `None`. Freezing the
+wrapper does not freeze its pixels; the producer still owns the stability guarantee.
+
+Both stamps use the episode clock, so they can be compared directly with `OBS.TIME_NS` and `OBS_TIME_NS`.
+Project [signal timestamps](../../../pimm/time.py) onto world time in simulation and host monotonic time
+on a rig. Keep the original timelines available to recording. A camera's hardware capture time may use a
+different clock; it is not the emission time.
+
+| Event | Example | Meaning |
+| --- | ---: | --- |
+| `frame.emitted_ns` | 15 ms | The producer emitted this signal value. |
+| `frame.received_ns` | 23 ms | The harness receiver first read this delivery. Repeated reads keep that stamp. |
+| `obs[OBS_TIME_NS]` | 25 ms | `Periodic` selected the observation for its sample. |
+| `obs[OBS.TIME_NS]` | 40 ms | A new decision reuses that sample. Only the decision clock advances. |
+
+> Transforming the representation of a measurement does not change when it was emitted or received.
+
+`frame.map(resize)` transforms the value and preserves both stamps. Selecting or renaming a field moves
+its sample intact. Combining independent samples does not imply a single timestamp for the result.
+[UnpackSamples](../codecs/observation.py) exposes `sample.value` on access and passes plain fields through.
+Place it before a policy or model that consumes values. A guard can read this view while forwarding the
+original samples to its child.
+
+> Adapt a published contract where it enters the system, not throughout the new implementation.
+
+[Compatibility](../compatibility.py) puts `UnpackSamples` before a server-declared v2/v3 client stack, not
+before every local policy. When a server first needs samples on the client, introduce an explicitly opt-in,
+experimental stack declaration that older clients reject. Keep it out of `latest` and require matching builds
+while its semantics evolve. A client-side change alone needs no new inference messages.
+
+### Measuring observation age
+
+> Instrumentation should observe the computation. The computation should not have to maintain the
+> instrument’s model of what it is doing.
+
+A [rig latency study](https://github.com/Positronic-Robotics/internal/issues/3263) compared sensor delay
+with inference time and arm holds. A single age at worker start cannot distinguish a slow sensor from a
+policy reusing an old observation. [Measure the two delays separately](../../../docs/telemetry.md#reading-holds-and-observation-age).
+
+In the example, the frame is 10 ms old at the 25 ms decision. A worker starting at 43 ms receives a sample
+selected 18 ms ago, even though the current decision is at 40 ms. The harness knows each signal's emission;
+the schedule knows the sample it selected. Neither needs to tell generic submission what a callable reads.
+
+Replay selects a delivery by the episode's playback timeline. Only recorded emission and receipt times
+on the episode clock describe the signal. A harness read or a recording time cannot stand in for either.
+
+### Snapshot cost and image ownership
+
+> Persistent observations are a semantic guarantee. Copying is just one possible implementation of that guarantee.
+
+> Fix which frame the observation refers to when sampling. Defer work on that frame until it is needed.
+
+If a camera publishes frame B after the harness samples A, a first read by an inference worker must still
+produce A. Deferring a read of the latest signal would produce B. A timestamp or delivery number identifies
+A but cannot preserve its pixels.
+
+The [harness](../harness.py) reuses unchanged observations. On a new shared-memory camera delivery the
+[receiver](../../../pimm/world.py) copies pixels into a reusable array and the harness copies the array to
+keep it valid across reads. A policy that finishes using the pixels before the next receiver read could
+borrow that array read-only. But submitted work and retained samples can outlive a call. Recording runs on
+the harness thread and can sample between calls. Read-only access alone cannot stop the next receiver read
+from overwriting the pixels. Defer changing buffer ownership until measurements justify it. A stable, owned
+frame can support lazy transforms; avoiding the initial copy would require the producer or transport to
+retain that version until readers release it.
+
+Investigate whether harness-controlled prefetch and receiver buffer ownership can eliminate the second
+copy. Measure separately the cost of `Periodic` copying a whole observation before the policy-side resize
+in [Dream](../../vendors/dream/stream.py) and [DreamZero](../../vendors/dreamzero/serving/recipe.py).
+Prefer retaining a stable sample and resizing only when needed. Test a new receiver delivery while a worker
+still reads the old frame. A buffer redesign is not a prerequisite for the observation contract.
+
+**Performance requirement:** adding the decision clock must not read or copy unrelated fields. Evaluate
+control cadence and frame age separately: [the teleop experiment](https://github.com/Positronic-Robotics/positronic/pull/1713)
+shows that waiting for image encoding can slow pose updates even when the harness keeps its cadence. It
+does not measure the cost of snapshot copies.
+
+Keep field selection cheap: checking keys, overlaying time or dropping a camera should not force its pixels.
+Expanding the entire mapping with `dict(obs)` or `**obs` can defeat that property. Test a delayed first read
+after the camera has advanced, including a retained observation and an outstanding call.
+
+### WALL charges the whole resumption
+
+> The world advances under the **previous** command while the policy computes the next one.
+
+Charge elapsed wall time from entry into the outermost `send` until it yields or returns, including inline
+Python, codecs and blocking calls. Do not sum nested timings. In simulation the harness must account for
+that interval **before** emitting commands or accepting an episode end. A trial can end during the interval.
+The simulator need not advance inside a nested Python call.
+
+1. Take a snapshot and measure one outer call.
+2. Advance the simulated world to the end of that interval, respecting environment events and trial limits.
+3. If the trial is still active, apply the result. A bare wait emits nothing.
+4. If the requested condition is already satisfied, take the next snapshot. Otherwise advance toward it.
+   A deadline is known in advance. For an unfinished call the executor must bound how far simulation can
+   advance until the completion time is known. A completion alone does not interrupt the outer call.
+
+Consider a resumption starting at episode time 0, with 30 ms of inline work and a submitted call taking 50 ms
+from submission. Ignore tick rounding and assume no other costs:
+
+| Order | Earliest command from this step | Earliest visibility of the submitted answer |
+| --- | ---: | ---: |
+| Inline work, then submit | 30 ms | 80 ms |
+| Submit, then inline work | 30 ms | 50 ms |
+
+The observation may be stamped 0 in both requests. The executor needs the submission offset within the
+resumption, not a new sensor sample. An answer due at 10 ms during the same 30 ms step cannot interrupt it.
+If requested, it can prompt a new decision when control returns. Neither overlap nor time spent advancing the
+simulator should be billed twice.
+
+`NONE` permits same-time answers. Keep `SERVER` separate from the WALL rule. [Its motivation](https://github.com/Positronic-Robotics/positronic/pull/1411)
+is to exclude competition from other evaluation sessions. That does not settle how to charge two dependent
+calls from the **same** session, or client work around a server call.
+
+### A caller chooses what to do while waiting
+
+`answer.done()` asks a question about this resumption. `OnAnswer(answer)` asks for a future resumption.
+`At(t) | OnAnswer(answer)` requests whichever comes first. A parent can combine its children's conditions
+without inspecting everything submitted in the episode.
+
+> An empty decision is a decision. A wait is not.
+
+- `yield Step({}, OnAnswer(answer))` publishes an empty command mapping and asks to resume on the answer.
+- `yield OnAnswer(answer)` publishes no decision. The caller must not manufacture an empty step on its behalf.
+
+At the rig neither emits a command. Inside `Dagger`, an empty manager step lets the base drive. A pending
+manager decision is not a release. A wrapper that only transforms commands forwards a bare wait unchanged;
+it does not decode it as an empty result. A model returning `None` is still an ordinary result.
+
+```python
+def wait_for(answer, obs):
+    while not answer.done():
+        obs = yield OnAnswer(answer)
+    return answer.result(), obs
+```
+
+`result, obs = yield from wait_for(model.send(obs), obs)` with an asynchronous model suspends the caller,
+not the whole stack. A parent can still play a trajectory.
+Delegating to a child that emits commands until it returns has the same shape: forward its steps and return
+its result with the observation it ended on. The next computation can use that observation immediately.
+
+> A child says when it can make progress. Its parent decides what to do until then.
+
+Suppose a player has waypoints at 20, 40 and 60 ms and the scheduler waits for an answer that arrives at 55 ms.
+The player combines the next waypoint deadline with the child's condition. It plays at 20 and 40 without
+resuming the scheduler, then resumes it at 55 before deciding what to play at 60. The answer still passes
+through the outer policy, including guards and selection. A sibling's unrelated completion is not a request
+from this scheduler.
+
+Use ordinary `send` for a resumption and `yield from` for delegation. Only processors on a path that can
+suspend must distinguish a wait from a value. A model that computes a value per request needs neither a
+policy runtime nor a new coroutine protocol.
+
+### Server-local waits
+
+> A wait belongs to the scheduler that can satisfy it. The wire carries requests and replies, not local handles.
+
+A session can keep a request open while its processor waits for a local answer. The server watches the answer,
+resumes that run when it becomes available, and sends the eventual result as the one reply to the request.
+No client poll is necessary. A waiting run must release the model worker, not block it waiting for queued work.
+The server still serializes resumptions of each run and drains work on disconnect.
+
+This case is different from asking for a **new observation**, a deadline on the **client's episode clock**,
+or an unsolicited command after a reply. A local wake supplies none of those.
+
+**Open experiment:** does a wake resume a continuation with no input, or deliver a new observation? A server
+can keep the request in its generator locals and resume with `next(run)` after the answer becomes visible.
+For a policy, compare that with the fresh observation in `wait_for` above. A player may need to know which
+waypoint is due now even when a child only needs its answer. Do not make the cause of a wake implicitly
+select the input type: a deadline and an answer can coincide.
+
+## Removing the processor's dependency on Runtime
+
+A run needs its inputs and its explicit dependencies. The harness still needs a clock, workers and a recorder.
+Separate startup requirements, episode facts and telemetry:
+
+| Information | Consumer | Consequence for the design |
+| --- | --- | --- |
+| Needs and pose frames learned during preparation | [Harness](../harness.py) and [selector](../selector.py) before control starts | Expose a run's requirements at startup, even without recording. |
+| Remote settings and session identity | Episode readers | Publish static values at startup. Replace the session ID only once a reconnected session answers. |
+| Source outcome | [DAgger dataset](../../dagger/reader.py) | Publish the source and its end with `telemetry.set_static` when the selector returns, not while a driver waits for handback. |
+| Skipped samples and schedule statistics | Episode records and profiling | Publish the latest totals with `telemetry.set_static` before cleanup. |
+| LLM usage and transcript | Episode and server records | Publish cumulative usage and the local transcript as static values. Keep the served transcript in the session record. |
+
+> A processor must be able to describe what it needs without a recorder, and report what it did without
+> changing its computation.
+
+Separate the responsibilities of `meta()` before replacing it. A remote run can learn its inputs only when
+its session opens. A parent must see those inputs before it selects its own. Use a [lossless series](../DESIGN.md#recording-and-logging)
+for per-step facts that determine whether data qualifies for training, and static values for episode-wide facts.
+Neither channel supplies control inputs.
+
+For server reporting, distinguish what belongs in a reply from what belongs in a diagnostic stream. The
+[LLM server](../../vendors/llm/server.py) returns cumulative usage with each reply and writes a separate session
+record. Use scoped, write-only reporting for optional diagnostics. A processor cannot read control inputs
+from this channel and must not depend on successful delivery. The representation and delivery guarantees for
+required episode records remain open.
+
+## Open decisions and how to settle them
+
+1. **What exactly wakes a run?** Try an already visible answer, simultaneous completions, a timeout tied with
+   an answer, cancellation and a paused child. A completion between snapshot and registration must not be lost;
+   an unread answer must not spin. Test a waiting manager across a clutch press and release, including a sibling
+   producing commands while the manager has made no decision.
+2. **Where do samples become plain values?** Test selection, resizing, retained inputs and missing stamps.
+   Decide how a run requests timestamped signals, where to measure age and whether a separate metric for
+   selected cameras is useful. Keep policy-only timing out of ordinary model requests.
+3. **Which records must survive?** Test an episode ending while the run is suspended. The harness writes episode
+   metadata before it closes the generator. A summary produced only in the generator's `finally` can be too late.
+   Decide how to associate server reports with a session and request, including calls whose result is discarded.
+4. **What crosses a session boundary?** Test input order under pipelining, generator return versus exception,
+   a disconnect during a wait and cleanup. An uncaught exception closes a Python generator. Retrying after a
+   state change is not necessarily safe.
+5. **Who may see which signals?** Distinguish what the harness exposes to each policy from what a server
+   requests and what the recorder retains. Filtering at transmission cannot undo earlier disclosure.
+6. **How do we describe an embodiment as data?** Try separate and integrated grippers, several limbs,
+   RGB, depth and touch without changing the harness. Which facts belong to a signal description, a sample
+   or the robot model? See [domain types at the wire boundary](https://github.com/Positronic-Robotics/positronic/issues/638).
+   Retain a frame across recalibration. Which estimate applies if the camera moved? What if only the estimate
+   improved?
+7. **How does a run select inputs?** Test a field renamed before a remote call and a selector whose children
+   need different inputs. What must be checked before either child runs? How should pose frames be checked
+   without `meta()`? Verify that the harness never reads an unused sensor just to assemble policy inputs.
+8. **What does a child observe on handback?** Test an interrupted trajectory and commands withheld by a parent.
+
+## Migration plan
+
+Use small, independently reviewable PRs against one integration branch. Move each responsibility before
+removing the `Runtime` argument. Keep the public signature change separate from changes to measured latency.
+
+1. **Decision clock.** Supply `OBS.TIME_NS` and `OBS.TICK` at the outer boundary, including replay. Test same-time
+   resumptions, sibling calls and the reuse of an older periodic sample.
+2. **Signal samples.** Introduce `Sample`, `Sample.map` and the unpacking codec. In a separate PR, migrate
+   replay and separate signal age at decision time from sample age at inference start. Verify both with
+   controlled emission, sampling and worker times.
+   Attach sample age to the nearest enclosing span of the requested name. Skip it if that span is absent;
+   adding an intermediate span must not redirect the measurement. Reuse `policy.submit` for worker calls
+   rather than opening a second span around the same work.
+3. **Run startup.** Let the caller prime and close the generator. Built-in processors decorate `run` to trace each
+   resumption. Callers need no knowledge of instrumentation. Leave requirements and metadata unchanged.
+4. **Reporting.** Use the same scoped names for timestamped series (`telemetry.append`) and static values
+   (`telemetry.set_static`), independent of profiling. Store schedule totals under the same names in the dataset
+   and episode span. The timing report, not the harness, interprets these fields and reads legacy spans.
+   Separate required episode records and startup data before removing `Runtime.set_metadata()`. Test early
+   termination and server reporting.
+   Try targeting `harness.step` by name instead of threading `step_ms` and the GC span through helpers.
+   Compare the cost with batched writes and preserve episode counts for samples taken between steps.
+5. **Policy identification and requirements.** Move observation requirements from metadata to `Signature`.
+   Let parents resolve their children's inputs. Keep the published `needs` wire format at the remote boundary
+   and remove `positronic/policy/needs.py` once its callers have migrated. Test published stacks and replay.
+   After removing `Runtime.set_metadata()`, separate policy and server identification from static telemetry. Remove
+   `_EpisodeTelemetry.describe_policy()` once scalar statics reach the episode span directly. Preserve policy
+   identity when reset fails and server identity when cleanup fails. Do this before changing answer visibility.
+6. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
+   charge the whole outer call. Test overlap, missed deadlines and environment termination with controlled clocks.
+7. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Replace global
+   `has_ready_answers()` checks with each child's declared interests. Add waiting and delegation helpers.
+8. **Execution.** Bind workers to `Async`, move submission out of ordinary processors and test ordering,
+   admission, cancellation and draining. Remove the remaining `Runtime` arguments separately.
+   Simplify telemetry: let `Async` own worker execution and `Remote` own the round trip. Rename
+   `policy.submit` at this boundary: it times execution, not submission. Preserve `charged_ms` and the
+   timing report's grouping of encodes by call.
+9. **Processors inside servers.** Let a model session run a composition of processors around the loaded model.
+   Try moving [DreamZero's frame history and prediction cadence](../../vendors/dreamzero/serving/server.py)
+   into a processor. Verify that sessions share weights but not history, and that the same stack runs locally.
+   Keep the server installation lightweight.
+10. **Remote execution.** Separate `Remote` from policy assembly. Forward resumptions to a session and compare
+    a stateful run locally and remotely, including codec placement. Preserve the wire where possible.
+    Replace `Model.usage()` with generic telemetry propagation across the remote boundary. Start with
+    cumulative usage; keep transcripts on the server. Decide which fields cross, how scopes compose and
+    how to represent timestamps from different clocks.
+11. **Optional: splitting episodes for training.** Explore a dataset transform that maps one recording to zero
+    or more episodes. Use [DAgger corrections](../../dagger/README.md) to test whether generic filtering,
+    splitting and sample alignment can leave only the correction rules in `DaggerDataset`.
+
+Revisit buffer optimizations, `SERVER` charging and cross-machine notifications separately.

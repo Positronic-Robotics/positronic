@@ -60,18 +60,13 @@ def arm_observations(
     """
     obs: dict[str, Any] = {}
     for arm in arms:
-        q = np.asarray(raw_obs[keys.arm_channel(protocol.OBS_JOINT_POS, arm)]).reshape(-1)
-        pose = measure(
-            geom.Transform3D(
-                raw_obs[keys.arm_channel(protocol.OBS_EEF_POS, arm)],
-                geom.Rotation.from_quat(raw_obs[keys.arm_channel(protocol.OBS_EEF_QUAT, arm)]),
-            ),
-            q,
-            arm,
-        )
+        observed = protocol.ArmObs.decode(raw_obs, arm)
+        q = observed.joint_pos.reshape(-1)
+        pose = measure(geom.Transform3D(observed.eef_pos, geom.Rotation.from_quat(observed.eef_quat)), q, arm)
         state = ArmState(q.size)
-        state.encode(q, raw_obs[keys.arm_channel(protocol.OBS_JOINT_VEL, arm)], pose, RobotStatus.AVAILABLE)
+        status = RobotStatus.ERROR if observed.arm_error else RobotStatus.AVAILABLE
+        state.encode(q, observed.joint_vel, pose, status)
         obs[keys.arm_channel(keys.ROBOT_STATE, arm)] = state
         if arm in grip_arms:
-            obs[keys.arm_channel(keys.GRIP, arm)] = float(raw_obs[keys.arm_channel(protocol.OBS_GRIP, arm)])
+            obs[keys.arm_channel(keys.GRIP, arm)] = observed.grip
     return obs
