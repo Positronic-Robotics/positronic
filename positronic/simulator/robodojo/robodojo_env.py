@@ -65,8 +65,8 @@ def object_poses(native: Any, env: int) -> dict[str, np.ndarray]:
 class _EpisodeSeed(int):
     """The seed of an episode for ``EvalEnv.reset``, with the ``layout`` of the episode.
 
-    RoboDojo takes one number for the layout file and for its random choices. ``_find_layouts_by_number`` gives the
-    layout file its own number.
+    RoboDojo takes one number for the layout file and for its random choices.
+    ``RobodojoEnv._find_layouts_by_number`` gives the layout file its own number.
     """
 
     layout: int
@@ -75,12 +75,6 @@ class _EpisodeSeed(int):
         episode_seed = super().__new__(cls, seed)
         episode_seed.layout = layout
         return episode_seed
-
-
-def _find_layouts_by_number(seed_manager: Any) -> None:
-    """Make RoboDojo's ``SeedManager`` find the layout of an ``_EpisodeSeed`` by its ``layout``, not by the seed."""
-    layout_of = seed_manager.get_seed_scene_info
-    seed_manager.get_seed_scene_info = lambda seed: layout_of(seed.layout)
 
 
 @dataclass
@@ -150,10 +144,16 @@ class RobodojoEnv(EnvProtocol):
         if self._key != key:
             self.close()
             self._native = self._eval_env(*key)
-            _find_layouts_by_number(self._native.seed_manager)
+            self._find_layouts_by_number(self._native.seed_manager)
             self._log_ik_failures(self._native.robot_manager)
             self._key = key
         return self._native
+
+    @staticmethod
+    def _find_layouts_by_number(seed_manager: Any) -> None:
+        """Make RoboDojo's ``SeedManager`` find the layout of an ``_EpisodeSeed`` by its ``layout``, not by the seed."""
+        layout_of = seed_manager.get_seed_scene_info
+        seed_manager.get_seed_scene_info = lambda seed: layout_of(seed.layout)
 
     @classmethod
     def _log_ik_failures(cls, manager: Any) -> None:
