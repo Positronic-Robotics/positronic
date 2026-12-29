@@ -40,7 +40,7 @@ from positronic import geom, keys, telemetry
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.base import Policy, PolicyEnd, PolicyGenerator, Runtime, Step
 from positronic.policy.codecs import SetControlMode, UnpackSamples
 from positronic.policy.keys import OBS
 from positronic.utils import check_finite_nonnegative, check_finite_positive, flatten_dict
@@ -624,7 +624,7 @@ class LLMPolicy(Policy):
         })
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         with self.endpoint.open() as request:
             conversation = Conversation(self)
             unpack = UnpackSamples()

@@ -5,12 +5,12 @@ locals hold its state. Control processors yield a ``Step`` with commands and the
 
 Describe a local stack without creating episode state::
 
+    from positronic.policy.base import prepare
     from positronic.policy.sequential import Sequential
 
     definition = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=20))
-    episode = definition.run(runtime, infer)
-    next(episode)
-    step = episode.send(obs)
+    with prepare(definition.run(runtime, infer)) as run:
+        step = run.send(obs)
 """
 
 from abc import ABC, abstractmethod
@@ -35,7 +35,18 @@ from positronic.dataset.serializers import Serializers, expand_suffixed
 from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
+from positronic.policy.base import (
+    Answer,
+    Commands,
+    Obs,
+    Policy,
+    PolicyEnd,
+    PolicyGenerator,
+    PolicyRun,
+    QueueFull,
+    Runtime,
+    Step,
+)
 from positronic.policy.codecs import UnpackSamples
 from positronic.policy.episode_log import ARRAY_KINDS
 from positronic.policy.executor import _episode_executor, check_synchronous_inference
@@ -56,7 +67,7 @@ class EndOnField(Policy):
     WIRE_VERSION = 1
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
+    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyGenerator:
         obs = yield
         while True:
             try:
@@ -113,7 +124,7 @@ class HoldLatestCommands(Policy):
         self._synchronous = synchronous
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
+    def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyGenerator:
         if self._synchronous:
             check_synchronous_inference(runtime)
         span_name = telemetry.component_name(self) if self._synchronous else telemetry_keys.SPAN_POLICY_SUBMIT
@@ -469,7 +480,7 @@ class TrajectoryPlayer(Policy):
         )
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
+    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyGenerator:
         unpack = UnpackSamples()
         plan: deque[TrajectoryPlayer._Waypoint] = deque()
         current_wp: TrajectoryPlayer._Waypoint | None = None
@@ -549,7 +560,7 @@ class Periodic(Policy):
         self._obs_time_key = obs_time_key
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
+    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyGenerator:
         obs = yield
         origin_ns = next_sample_ns = obs[OBS.TIME_NS]
         period_ns = (1 / self._fps) * 1e9
@@ -887,7 +898,7 @@ class InferenceSchedule(Policy):
                 call.answer.cancel()
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands] | None]) -> PolicyRun:
+    def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands] | None]) -> PolicyGenerator:
         duration = self._latency_estimate.run()
         timing = self._request_timing.run()
         calls = self._CallQueue(runtime)

@@ -23,7 +23,7 @@ from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.offboard import roboarena as offboard_roboarena
 from positronic.offboard.client import Reply
 from positronic.offboard.roboarena import DEFAULT_CONNECT_DEADLINE_S, INFER_TIMEOUT_S, RoboarenaClient
-from positronic.policy import Policy, PolicyRun, Runtime, Sequential
+from positronic.policy import Policy, PolicyGenerator, Runtime, Sequential
 from positronic.policy.codecs import ACTION, UnpackSamples
 from positronic.policy.executor import report_server_time
 from positronic.policy.keys import ACTION_FPS, CallLog
@@ -227,7 +227,7 @@ class RoboarenaPolicy(Policy):
         self._binarize_grip = binarize_grip
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         client = RoboarenaClient(
             self._address.host,
             self._address.port,
