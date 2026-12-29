@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import nullcontext
 from typing import Any
 
+import configuronic as cfn
 import numpy as np
 import pytest
 
@@ -51,7 +52,7 @@ class _Listing:
 
 
 @pytest.fixture
-def listing(monkeypatch) -> _Listing:
+def listing(monkeypatch: pytest.MonkeyPatch) -> _Listing:
     """The listing that the proxy reads through the real adapter."""
     fake = _Listing()
     monkeypatch.setattr(RemoteEnvControlSystem, '_connect', lambda self: fake)
@@ -63,7 +64,7 @@ def _layouts(trials: list) -> list[tuple[str, int, int]]:
     return [(s[eval_keys.TASK], s[robodojo_keys.LAYOUT_SET], s[robodojo_keys.LAYOUT]) for s in scenes]
 
 
-def test_the_benchmark_runs_the_episodes_of_robodojos_own_eval_on_layout_set_0(listing):
+def test_the_benchmark_runs_the_episodes_of_robodojos_own_eval_on_layout_set_0(listing: _Listing):
     ev = robodojo_cfg.benchmark.instantiate()
     assert listing.asked == []
 
@@ -90,7 +91,9 @@ def test_the_benchmark_runs_the_episodes_of_robodojos_own_eval_on_layout_set_0(l
         (robodojo_cfg.open, 'open'),
     ],
 )
-def test_a_dimension_eval_asks_the_env_for_the_tasks_of_its_dimension(listing, config, dimension):
+def test_a_dimension_eval_asks_the_env_for_the_tasks_of_its_dimension(
+    listing: _Listing, config: cfn.Config, dimension: str
+):
     list(config.instantiate().tasks())
 
     assert listing.asked == [{robodojo_keys.SELECT_DIMENSION: dimension}]
@@ -99,33 +102,35 @@ def test_a_dimension_eval_asks_the_env_for_the_tasks_of_its_dimension(listing, c
 @pytest.mark.parametrize(
     ('config', 'task'), [(robodojo_cfg.stack_bowls, 'stack_bowls'), (robodojo_cfg.stack_blocks, 'stack_blocks')]
 )
-def test_a_smoke_runs_one_episode_on_the_first_layout_of_each_task_it_names(listing, config, task):
+def test_a_smoke_runs_one_episode_on_the_first_layout_of_each_task_it_names(
+    listing: _Listing, config: cfn.Config, task: str
+):
     trials = list(config.instantiate().tasks())
 
     assert listing.asked == [{robodojo_keys.SELECT_TASK: task}]
     assert _layouts(trials) == [('stack_bowls', 0, 0), ('stack_blocks_by_language', 0, 0)]
 
 
-def test_a_trial_count_runs_that_many_layouts_of_each_task_from_the_first(listing):
+def test_a_trial_count_runs_that_many_layouts_of_each_task_from_the_first(listing: _Listing):
     trials = list(robodojo_cfg.benchmark.override(trial_count=4).instantiate().tasks())
 
     assert [layout for _, _, layout in _layouts(trials)] == [0, 1, 2, 3, 0, 1, 2, 3]
 
 
-def test_the_reset_token_names_the_layout_set_and_the_layout_of_each_trial(listing):
-    trials = list(robodojo_cfg.stack_bowls.override(layout_set=2).instantiate().tasks())
+def test_the_trials_of_one_task_share_a_token_and_draw_their_own_layouts(listing: _Listing):
+    trials = list(robodojo_cfg.benchmark.override(layout_set=2, trial_count=2).instantiate().tasks())
     adapter = RobodojoAdapter(CAMERAS)
+    scenes = [trial.prepare_args[eval_keys.SCENE] for trial in trials]
 
-    tokens = [adapter.reset_token(trial.prepare_args[eval_keys.SCENE]) for trial in trials]
+    first, second, other, _ = [adapter.reset_token(scene) for scene in scenes]
+    assert first == {robodojo_keys.TOKEN_TASK: 'stack_bowls', robodojo_keys.TOKEN_LAYOUT_SET: 2}
+    assert first == second != other
+    assert adapter.reset_token({k: v for k, v in scenes[0].items() if k != robodojo_keys.LAYOUT}) == first
+    draws = [adapter.reset_draw(scene) for scene in scenes[:2]]
+    assert draws == [{robodojo_keys.DRAW_LAYOUT: 0}, {robodojo_keys.DRAW_LAYOUT: 1}]
 
-    assert tokens[0] == {
-        robodojo_keys.TOKEN_TASK: 'stack_bowls',
-        robodojo_keys.TOKEN_LAYOUT_SET: 2,
-        robodojo_keys.TOKEN_LAYOUT: 0,
-    }
 
-
-def test_each_trial_records_its_task_its_layout_and_its_step_limit(listing):
+def test_each_trial_records_its_task_its_layout_and_its_step_limit(listing: _Listing):
     (first, *_) = robodojo_cfg.benchmark.instantiate().tasks()
 
     assert first.meta[eval_keys.TASK] == 'stack_bowls'
@@ -134,13 +139,13 @@ def test_each_trial_records_its_task_its_layout_and_its_step_limit(listing):
     assert first.meta[robodojo_keys.STEP_LIMIT] == 800
 
 
-def test_each_trial_ends_10_s_after_the_step_limit_of_its_task(listing):
+def test_each_trial_ends_10_s_after_the_step_limit_of_its_task(listing: _Listing):
     trials = list(robodojo_cfg.stack_bowls.instantiate().tasks())
 
     assert [trial.timeout_sec for trial in trials] == pytest.approx([800 * 0.04 + 10.0, 400 * 0.04 + 10.0])
 
 
-def test_a_pinned_timeout_is_the_deadline_of_every_trial(listing):
+def test_a_pinned_timeout_is_the_deadline_of_every_trial(listing: _Listing):
     trials = list(robodojo_cfg.stack_bowls.override(timeout=12.0).instantiate().tasks())
 
     assert [trial.timeout_sec for trial in trials] == [12.0, 12.0]
@@ -148,12 +153,12 @@ def test_a_pinned_timeout_is_the_deadline_of_every_trial(listing):
 
 @pytest.mark.parametrize('arg', ['timeout', 'trial_count'])
 @pytest.mark.parametrize('value', [0, -1, float('inf'), float('nan')])
-def test_a_timeout_and_a_trial_count_must_be_finite_and_positive(arg, value):
+def test_a_timeout_and_a_trial_count_must_be_finite_and_positive(arg: str, value: float):
     with pytest.raises(ValueError, match=f'--eval.{arg} must be finite and positive'):
         robodojo_cfg.benchmark.override(**{arg: value}).instantiate()
 
 
-def test_a_trial_lists_the_first_text_of_its_task(listing):
+def test_a_trial_lists_the_first_text_of_its_task(listing: _Listing):
     trials = list(robodojo_cfg.benchmark.instantiate().tasks())
 
     assert [trial.instruction for trial in trials] == ['Stack the three bowls together.'] * 3 + [''] * 2
@@ -192,7 +197,7 @@ class _ServedEnv(EnvProtocol):
             obs[camera] = np.zeros((4, 6, 3), dtype=np.uint8)
         return {**obs, **_PRIVILEGED}
 
-    def reset(self, token: Any, slots: int | None = None) -> dict[str, Any]:
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         self._steps = 0
         slot = {protocol.FRAME_OBS: self._raw_obs(), protocol.FRAME_GOAL: _LAYOUT_TEXT}
         return {
@@ -213,7 +218,7 @@ class _ServedEnv(EnvProtocol):
 
 
 @pytest.fixture
-def served(monkeypatch) -> Iterator[None]:
+def served(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """The eval's env server: a ``_ServedEnv`` on a local port in place of a RoboDojo process."""
     with serve_env(_ServedEnv()) as address:
         monkeypatch.setattr(robodojo_cfg, 'serve_robodojo', lambda: nullcontext(address))
@@ -221,7 +226,7 @@ def served(monkeypatch) -> Iterator[None]:
 
 
 @pytest.mark.timeout(60.0)
-def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_its_verdict(served):
+def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_its_verdict(served: None):
     ev = robodojo_cfg.stack_bowls.instantiate()
     (trial,) = ev.tasks()
     assert trial.instruction == ''
@@ -248,7 +253,7 @@ def test_the_eval_records_the_privileged_signals_that_the_env_sends():
 
 
 @pytest.mark.timeout(60.0)
-def test_the_privileged_signals_reach_the_eval_from_the_served_env(served):
+def test_the_privileged_signals_reach_the_eval_from_the_served_env(served: None):
     ev = robodojo_cfg.stack_bowls.instantiate()
     (trial,) = ev.tasks()
     with pimm.World(virtual_time=True) as world:

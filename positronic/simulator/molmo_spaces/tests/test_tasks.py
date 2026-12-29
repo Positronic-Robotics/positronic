@@ -25,18 +25,17 @@ from positronic.simulator.env_server.server import EnvProtocol
 from positronic.simulator.env_server.tests.conftest import serve_env
 from positronic.simulator.molmo_spaces import keys as molmo_keys
 from positronic.simulator.molmo_spaces import mapping
-from positronic.simulator.molmo_spaces.adapter import ShoulderSide, camera_dict
+from positronic.simulator.molmo_spaces.adapter import ShoulderSide, benchmark_params, camera_dict
 from positronic.simulator.molmo_spaces.success_profile import SuccessProfile
 from positronic.simulator.molmo_spaces.tests.make_fixture import build_payload
 
-_SUITE, _SCENE_DATASET, _TASK_CONFIG, _BENCHMARK = molmo_keys.BENCHMARK_DIMENSIONS
 _PICK = {
-    _SUITE: 'molmospaces-bench-v1',
-    _SCENE_DATASET: 'procthor-10k',
-    _TASK_CONFIG: 'FrankaPickDroidMiniBench',
-    _BENCHMARK: 'pick_20251231',
+    molmo_keys.SUITE: 'molmospaces-bench-v1',
+    molmo_keys.SCENE_DATASET: 'procthor-10k',
+    molmo_keys.TASK_CONFIG: 'FrankaPickDroidMiniBench',
+    molmo_keys.BENCHMARK: 'pick_20251231',
 }
-_PLACE = {**_PICK, _TASK_CONFIG: 'FrankaPickandPlaceDroidMiniBench', _BENCHMARK: 'pnp_20260111'}
+_PLACE = {**_PICK, molmo_keys.TASK_CONFIG: 'FrankaPickandPlaceDroidMiniBench', molmo_keys.BENCHMARK: 'pnp_20260111'}
 _PICK_HORIZON_SEC = 30.0
 _PLACE_HORIZON_SEC = 60.0
 
@@ -81,7 +80,7 @@ def test_the_env_answers_which_episodes_the_sweep_runs(asked):
 
     assert asked == [{mapping.WITH_RIGHT_SHOULDER: True}]
     scenes = [trial.prepare_args[eval_keys.SCENE] for trial in trials]
-    assert [scene[_TASK_CONFIG] for scene in scenes] == [
+    assert [scene[molmo_keys.TASK_CONFIG] for scene in scenes] == [
         'FrankaPickDroidMiniBench',
         'FrankaPickDroidMiniBench',
         'FrankaPickandPlaceDroidMiniBench',
@@ -89,7 +88,7 @@ def test_the_env_answers_which_episodes_the_sweep_runs(asked):
     ]
     assert all(eval_keys.SEED not in scene for scene in scenes)
     assert [trial.meta[eval_keys.TRIAL_INDEX] for trial in trials] == [0, 1, 2, 3]
-    assert trials[0].meta[_BENCHMARK] == 'pick_20251231'
+    assert trials[0].meta[molmo_keys.BENCHMARK] == 'pick_20251231'
     assert [trial.instruction for trial in trials] == ['put the banana in the bowl'] * 2 + [
         'put the mug on the shelf'
     ] * 2
@@ -140,10 +139,9 @@ def test_the_collection_config_asks_the_pick_mini_benchmark_for_a_two_minute_hor
 
 def _listing_of(selection: dict[str, Any]) -> list[EnvTask]:
     """What the env lists for a selection of one benchmark and pinned episodes."""
-    bench = {
-        key: selection[dimension]
-        for dimension, key in zip(mapping.BenchmarkPath._fields, molmo_keys.BENCHMARK_DIMENSIONS, strict=True)
-    }
+    bench = benchmark_params(
+        mapping.BenchmarkPath(**{field: selection[field] for field in mapping.BenchmarkPath._fields})
+    )
     return [
         EnvTask(
             f'pick it, episode {i}',
@@ -175,7 +173,7 @@ def test_episode_paths_list_each_benchmark_once_and_run_the_pins_in_their_order(
         'holodeck-objaverse',
     ]
     scenes = [trial.prepare_args[eval_keys.SCENE] for trial in trials]
-    assert [(scene[_SCENE_DATASET], scene[molmo_keys.EPISODE_INDEX]) for scene in scenes] == [
+    assert [(scene[molmo_keys.SCENE_DATASET], scene[molmo_keys.EPISODE_INDEX]) for scene in scenes] == [
         ('procthor-10k', 11),
         ('procthor-10k', 11),
         ('holodeck-objaverse', 0),
@@ -304,6 +302,7 @@ class _MolmoObservationEnv(EnvProtocol):
         self._done_after = done_after
         self.selections = []
         self.tokens = []
+        self.draws = []
         self.actions = []
         self.observation = {
             **build_payload(),
@@ -320,7 +319,7 @@ class _MolmoObservationEnv(EnvProtocol):
         return [
             {
                 **self.BENCHMARK._asdict(),
-                mapping.TOKEN_EPISODE_INDEX: 3,
+                mapping.DRAW_EPISODE_INDEX: 3,
                 mapping.TASK_NAME: self.INSTRUCTION,
                 protocol.TASK_INSTRUCTION: self.INSTRUCTION,
                 mapping.TASK_HORIZON_SEC: self.HORIZON_STEPS * self.CONTROL_DT,
@@ -328,8 +327,9 @@ class _MolmoObservationEnv(EnvProtocol):
             }
         ]
 
-    def reset(self, token, slots=None):
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         self.tokens.append(token)
+        self.draws.append(draws)
         self.actions.clear()
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: self.observation}],
@@ -377,13 +377,12 @@ def test_molmo_eval_carries_observations_commands_and_trial_results(monkeypatch,
     assert env.tokens == [
         {
             **env.BENCHMARK._asdict(),
-            mapping.TOKEN_EPISODE_INDEX: 3,
-            mapping.TOKEN_SEED: seed,
             mapping.WITH_RIGHT_SHOULDER: True,
             mapping.WITH_OBJECT_IMAGE_POINTS: True,
             mapping.TOKEN_SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value,
         }
     ]
+    assert env.draws == [{0: {mapping.DRAW_EPISODE_INDEX: 3, mapping.DRAW_SEED: seed}}]
     assert policy.observations
     last_obs = policy.observations[-1]
     assert last_obs[keys.TASK] == env.INSTRUCTION

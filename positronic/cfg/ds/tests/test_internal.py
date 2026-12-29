@@ -37,6 +37,7 @@ from positronic.drivers.roboarm.models import (
 )
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.eval import keys as eval_keys
+from positronic.eval import mount_pose
 from positronic.policy.training import ChangeEEFrame
 from positronic.utils import package_assets_path
 
@@ -201,7 +202,7 @@ def _gripper_at(urdf: str, mount: list[float], q) -> geom.Transform3D:
     mujoco.mj_kinematics(compiled, data)  # pyright: ignore[reportAttributeAccessIssue]
     site = data.site(GRIPPER_SITE)
     rotation = geom.Rotation.from_rotation_matrix(site.xmat.reshape(3, 3))
-    return geom.Transform3D(np.array(mount)) * geom.Transform3D(site.xpos.copy(), rotation)
+    return mount_pose(mount) * geom.Transform3D(site.xpos.copy(), rotation)
 
 
 YAMBOX_EARLIER_MOUNTS = {

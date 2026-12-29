@@ -6,19 +6,23 @@ from importlib.metadata import EntryPoint, EntryPoints, entry_points
 from operator import and_, or_
 from typing import Any, cast
 
+from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY
 from positronic_model_server.spec import ARGS, LATEST, NAME, PAR, SEQ, VERSION
 
+from positronic import keys
 from positronic.policy.base import Processor
 from positronic.policy.codecs import (
     BinarizeGripInference,
     BinarizeGripTraining,
     ChangeEEFrame,
     Codec,
+    EncodeDepth,
     EncodeImages,
     EncodeVideo,
     EndCommand,
     FlipGrip,
     Metadata,
+    Resample,
     TransformImages,
 )
 from positronic.policy.codecs.action import (
@@ -52,6 +56,7 @@ from positronic.policy.compatibility import (
     pack_observation_fields_v1,
     restrict_image_size_v1,
     unpack_action_chunk_v1,
+    without_legacy_defaults,
 )
 from positronic.policy.processors import EndOnField, HoldLatestCommands, InferenceSchedule, Periodic, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
@@ -63,6 +68,7 @@ ComponentFactory = Callable[..., Processor | Codec | dict[str, Any]]
 COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
     component.WIRE_NAME: {component.WIRE_VERSION: Version(component.from_spec_args)}
     for component in (
+        EncodeDepth,
         EncodeImages,
         EncodeVideo,
         EndCommand,
@@ -74,7 +80,6 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         BinarizeGripTraining,
         BinarizeGripInference,
         FlipGrip,
-        Metadata,
         TransformImages,
         ChangeEEFrame,
         ConvertPose,
@@ -96,6 +101,7 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
 
 
 COMPONENTS.update({
+    Metadata.WIRE_NAME: {Metadata.WIRE_VERSION: Version(lambda values: Metadata(without_legacy_defaults(values)))},
     BIMANUAL_CARTESIAN_ACTION: {1: Version(bimanual_cartesian_action_v1)},
     BIMANUAL_JOINTS_ACTION: {1: Version(bimanual_joints_action_v1)},
     PauseOnUnavailable.WIRE_NAME: {PauseOnUnavailable.WIRE_VERSION: Version(PauseOnUnavailable.from_spec_args)},
@@ -105,8 +111,32 @@ COMPONENTS.update({
 })
 COMPONENTS[CHUNKED_SCHEDULE] = {2: Version(chunked_schedule_v2), 3: Version(chunked_schedule_v3)}
 COMPONENTS[RTCScheduleV1.WIRE_NAME] = {1: Version(RTCScheduleV1.from_spec_args)}
+# Version 1 has no `close_only` argument and opens the gripper at or below the threshold.
+COMPONENTS[BinarizeGripInference.WIRE_NAME][BinarizeGripInference.BINARY_VERSION] = Version(
+    lambda threshold=0.5, key=keys.TARGET_GRIP: BinarizeGripInference(threshold, key)
+)
 # Version 1 takes no arguments and flips the one-arm channels.
 COMPONENTS[FlipGrip.WIRE_NAME][FlipGrip.ONE_ARM_VERSION] = Version(lambda: FlipGrip())
+COMPONENTS[HoldLatestCommands.WIRE_NAME][HoldLatestCommands.ASYNC_VERSION] = Version(
+    lambda fps: HoldLatestCommands(fps)
+)
+# Version 1 has no `encoder` argument and encodes with Pillow.
+COMPONENTS[EncodeImages.WIRE_NAME][EncodeImages.PILLOW_VERSION] = Version(
+    lambda paths=None, quality=DEFAULT_JPEG_QUALITY: EncodeImages(paths, quality)
+)
+# Version 1 has no `optional` argument, so each field is required.
+COMPONENTS[SelectObservationFields.WIRE_NAME][SelectObservationFields.REQUIRED_VERSION] = Version(
+    lambda mapping: SelectObservationFields(mapping)
+)
+# Versions 1 and 2 have no `crop` argument.
+COMPONENTS[TransformImages.WIRE_NAME] |= dict.fromkeys(
+    (TransformImages.BILINEAR_OR_AREA_VERSION, TransformImages.LINEAR_VERSION),
+    Version(
+        lambda width, height, mode, resample=Resample.BILINEAR.value, paths=None: TransformImages.from_spec_args(
+            width=width, height=height, mode=mode, resample=resample, paths=paths
+        )
+    ),
+)
 
 
 COMPONENT_ENTRY_POINTS = 'positronic.policy.components'

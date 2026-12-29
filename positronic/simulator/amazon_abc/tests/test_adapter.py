@@ -18,6 +18,10 @@ _EEF = {
 }
 
 
+def test_the_arms_of_abc_are_the_bimanual_arms_of_positronic():
+    assert mapping.ARMS == keys.BIMANUAL_ARMS
+
+
 def _raw_obs() -> dict:
     raw: dict = {}
     for arm, eef in _EEF.items():

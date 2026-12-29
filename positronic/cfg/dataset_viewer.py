@@ -6,7 +6,6 @@ import configuronic as cfn
 import pos3
 from eval_vocabulary.outcome import ABSENT, OUTCOME, SUCCESSFUL_ITEMS, TOTAL_ITEMS, Outcome, is_scored
 from eval_vocabulary.progress import LADDER, STATE_SIGNAL, Stage
-from eval_vocabulary.timeline import recording_timeline
 
 from pimm.logging import init_logging
 from positronic import keys
@@ -57,9 +56,7 @@ def uph(ep: Episode) -> float | None:
     items = ep['units']
     if items == 0:
         return None
-    timeline = recording_timeline(ep.timelines)
-    first, last = ep.bounds(timeline)
-    return items / ((last - first) / 1e9 / 3600)
+    return items / (analysis_cfg.recording_duration_s(ep) / 3600)
 
 
 finetune_ds = ds.transform.override(
@@ -121,9 +118,7 @@ def finetune_group_by_task():
     def group_fn(episodes: list[Episode]):
         duration, units = 0, 0
         for ep in episodes:
-            timeline = recording_timeline(ep.timelines)
-            first, last = ep.bounds(timeline)
-            duration += (last - first) / 1e9 / 3600
+            duration += analysis_cfg.recording_duration_s(ep) / 3600
             units += ep['units']
 
         result = {'task': episodes[0][keys.TASK]}

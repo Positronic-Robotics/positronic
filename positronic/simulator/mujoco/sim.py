@@ -367,24 +367,9 @@ class MujocoSim(pimm.ControlSystem):
     def _to_joints(self, cmd: roboarm_command.CommandType) -> np.ndarray:
         """The joints ``cmd`` asks the arm to hold. A control mode it pins is not honored: the sim runs its
         own law."""
-        match cmd:
-            case roboarm_command.CartesianPosition(pose=pose):
-                return self._ik(pose)
-            case roboarm_command.CartesianDelta() as delta_cmd:
-                return self._ik(delta_cmd.apply(self._ee_pose))
-            case roboarm_command.JointPosition(positions=positions):
-                return self._joints(positions)
-            case roboarm_command.JointDelta(velocities=delta):
-                return self._q + self._joints(delta)
-            case other:
-                raise NotImplementedError(f'Unsupported command {other}')
-
-    def _joints(self, values: np.ndarray) -> np.ndarray:
-        """``values`` as a joint vector; NumPy would broadcast one that names fewer joints across them all."""
-        joints = np.asarray(values, dtype=np.float64)
-        if joints.shape != (len(self._joint_names),):
-            raise ValueError(f'{joints} does not name every joint')
-        return joints
+        return roboarm_command.joint_target(
+            cmd, len(self._joint_names), start_q=lambda: self._q, start_pose=lambda: self._ee_pose, ik=self._ik
+        )
 
     def _apply_command(self, cmd: roboarm_command.CommandType) -> None:
         """Aim the actuators at what ``cmd`` asks for, leaving the arm where it is if it cannot be met."""
@@ -417,11 +402,7 @@ class MujocoSim(pimm.ControlSystem):
         return qpos[self._joint_qpos_ids]
 
     def _set_actuator_values(self, values: np.ndarray) -> None:
-        """Aim every arm actuator at ``values``; a target the arm cannot be put at leaves it alone."""
-        # Checked whole before the first write, so a refused target retargets nothing. A non-finite one
-        # steps the sim to NaN, and no comparison against NaN ever reports the arm arrived.
-        if not np.all(np.isfinite(values)):
-            raise ValueError(f'{np.asarray(values)} is not a joint target')
+        """Aim every arm actuator at ``values``, finite joints that ``joint_target`` checked."""
         for name, value in list(zip(self._actuator_names, values, strict=True)):
             self.data.actuator(name).ctrl = value
 

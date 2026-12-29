@@ -1,14 +1,14 @@
-"""Drive one submission from registration to a leaderboard, against any platform.
+"""Drive one private run from registration to its score, against any platform.
 
-    uv run positronic/cli/examples/walkthrough.py --eval=<name> --policy-image=<reference>
+    uv run positronic/cli/examples/walkthrough.py --eval=<name> --policy-image=<reference> --org=<org>
 
 `uv run` builds the environment this needs from the checkout, so nothing has to be installed first.
 The credential is read from the environment rather than taken as an argument: a command line is
 readable by every process on the box and lands in shell history.
 
-`--eval` names the eval to run. The platform owns the list: with no `--eval`, the script prints the
-leaderboards of `nebius_competition` runs and the eval each one ranks, and stops. A name the platform
-does not offer is refused, and the refusal names the evals on offer.
+`--eval` names the eval to run, and `--org` the organization that the run is for. The platform owns
+the list of evals: `positronic eval catalog` prints it. A name the platform does not offer is refused,
+and the refusal names the evals on offer.
 
 The key comes from POSITRONIC_PLATFORM_API_KEY, else from the record `positronic account register` saves.
 With no key, the script registers with the token in POSITRONIC_PLATFORM_CREDENTIAL, which the platform's identity
@@ -25,19 +25,16 @@ import argparse
 import os
 import time
 
-import httpx
 from platform_client.client import API_KEY_ENV, CREDENTIAL_ENV, PlatformClient
 from platform_client.config import REGISTER_COMMAND, api_key_from, platform_url_from, record_if_needed
 from platform_client.enums import NO_RESULT_STATUSES, TERMINAL_STATUSES
 from platform_client.errors import PlatformError
-from platform_client.eval_plan import plan_of_image
-from platform_client.ids import SubmissionId
+from platform_client.eval_plan import EvalPlan, plan_of_image
+from platform_client.ids import OrgSlug, SubmissionId
 from platform_client.policy_images import PolicyImage
 from platform_client.requests import RegisterRequest
 from platform_client.responses import ErroredSubmissionView, FinishedSubmissionView, SubmissionView
 from positronic_evals.evals import EvalRef
-
-from positronic.cli.examples.nebius_competition.leaderboards import LEADERBOARD_TAG
 
 
 def authenticate(client: PlatformClient, *, credential: str, alias: str) -> None:
@@ -79,21 +76,8 @@ def print_quota(client: PlatformClient) -> None:
         print(f'   {limit.key} ({limit.window}): {remaining:g} of {allowed:g} {limit.unit} left')
 
 
-def anonymous_client(platform_url: str | None = None, *, client: httpx.Client | None = None) -> PlatformClient:
-    """A client that sends no key, whatever the environment holds: a published leaderboard is readable by anyone."""
-    anonymous = PlatformClient(platform_url, client=client)
-    anonymous.api_key = None
-    return anonymous
-
-
 def walkthrough(
-    client: PlatformClient,
-    *,
-    credential: str | None,
-    alias: str,
-    eval_ref: EvalRef,
-    policy_image: PolicyImage,
-    timeout_s: float,
+    client: PlatformClient, *, credential: str | None, alias: str, plan: EvalPlan, timeout_s: float
 ) -> None:
     print('1. register')
     if client.api_key is not None:
@@ -106,7 +90,7 @@ def walkthrough(
     print('2. submit')
     # The eval is the whole of the choice: it names the embodiment its tasks run on, and asking for
     # one the platform does not offer comes back with the names it does, under `PlatformError.evals`.
-    submission = client.create_submission(plan_of_image(policy_image, eval_ref))
+    submission = client.create_submission(plan)
     print(f'   submission {submission.submission_id} ({submission.status.name})')
     if submission.status in NO_RESULT_STATUSES:
         reason = submission.reason_code.name if submission.reason_code else submission.status.name
@@ -125,59 +109,26 @@ def walkthrough(
     print(f'   primary {view.scores.primary}')
     print(f'   result  {view.artifacts.result}')
 
-    print('5. leaderboard')
-    with anonymous_client(client.base_url) as public:
-        listed = public.list_leaderboards(LEADERBOARD_TAG).leaderboards
-        ranking = [summary for summary in listed if summary.descriptor.eval == eval_ref]
-        if not ranking:
-            print(f'   no {LEADERBOARD_TAG} leaderboard ranks {eval_ref}')
-        for summary in ranking:
-            print(f'   {summary.leaderboard}')
-            leaderboard = public.get_leaderboard(summary.leaderboard)
-            for row in leaderboard.rows:
-                rank = 'base' if row.rank is None else str(row.rank)
-                score = row.metrics.get(leaderboard.descriptor.ranked_by)
-                value = None if score is None else score.value
-                name = row.display_name if row.user_tag is None else f'{row.display_name}#{row.user_tag}'
-                submission = None if row.submission is None else row.submission.id
-                print(f'   {rank:>4}  {name}  {value}  {submission}')
-
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--platform-url', default=None, help='a platform other than the default one')
     parser.add_argument('--alias', default='demo', help='the name a leaderboard displays you by')
-    parser.add_argument(
-        '--eval', default=None, help='the eval to run; with none, the leaderboards name the ones on offer'
-    )
-    parser.add_argument(
-        '--policy-image', default=None, help='the image the platform pulls and runs; needed with --eval'
-    )
+    parser.add_argument('--eval', required=True, help='the eval to run; `positronic eval catalog` lists them')
+    parser.add_argument('--policy-image', required=True, help='the image the platform pulls and runs')
+    parser.add_argument('--org', required=True, help='the organization that the run is for')
     parser.add_argument('--timeout', type=float, default=60.0, help='seconds to wait for a terminal status')
     args = parser.parse_args(argv)
-    if (args.eval is None) != (args.policy_image is None):
-        parser.error('--eval and --policy-image go together: pass both, or neither to list the leaderboards')
-    # Every value the wire types refuse — a name, a reference, a platform URL — is refused here,
+    # Every value the wire types refuse — a name, a reference, an org, a platform URL — is refused here,
     # before any request.
     try:
-        eval_ref = EvalRef(args.eval) if args.eval is not None else None
-        policy_image = PolicyImage(args.policy_image) if args.policy_image is not None else None
-        record = record_if_needed(os.environ, args.platform_url, key_required=eval_ref is not None)
-        platform_url = platform_url_from(os.environ, args.platform_url, record)
-        if eval_ref is None:
-            client = anonymous_client(platform_url)
-        else:
-            client = PlatformClient(platform_url, api_key=api_key_from(os.environ, record))
+        plan = plan_of_image(PolicyImage(args.policy_image), EvalRef(args.eval), org=OrgSlug(args.org))
+        record = record_if_needed(os.environ, args.platform_url, key_required=True)
+        client = PlatformClient(
+            platform_url_from(os.environ, args.platform_url, record), api_key=api_key_from(os.environ, record)
+        )
     except ValueError as exc:
         parser.error(str(exc))
-
-    if eval_ref is None or policy_image is None:
-        with client as public:
-            print(f'pass --eval=<name>; the {LEADERBOARD_TAG} leaderboards rank these evals:')
-            for summary in public.list_leaderboards(LEADERBOARD_TAG).leaderboards:
-                if summary.descriptor.eval is not None:
-                    print(f'   {summary.leaderboard}: ranks {summary.descriptor.eval}')
-        return
 
     with client:
         try:
@@ -185,8 +136,7 @@ def main(argv: list[str] | None = None) -> None:
                 client,
                 credential=os.environ.get(CREDENTIAL_ENV) or None,
                 alias=args.alias,
-                eval_ref=eval_ref,
-                policy_image=policy_image,
+                plan=plan,
                 timeout_s=args.timeout,
             )
         except PlatformError as exc:

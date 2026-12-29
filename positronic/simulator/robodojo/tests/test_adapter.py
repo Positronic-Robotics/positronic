@@ -1,4 +1,5 @@
-"""The client mapping of the RoboDojo env: its task params, its reset token, its observations and its terminal."""
+"""The client mapping of the RoboDojo env: its task params, its reset token and draw, its observations and its
+terminal."""
 
 import numpy as np
 
@@ -29,7 +30,7 @@ def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_and_its_a
     }
 
 
-def test_the_reset_token_names_the_task_the_layout_set_and_the_layout():
+def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_the_layout():
     params = {
         eval_keys.TASK: 'stack_bowls',
         robodojo_keys.STEP_LIMIT: 800,
@@ -37,11 +38,10 @@ def test_the_reset_token_names_the_task_the_layout_set_and_the_layout():
         robodojo_keys.LAYOUT: 12,
     }
 
-    assert RobodojoAdapter(CAMERAS).reset_token(params) == {
-        robodojo_keys.TOKEN_TASK: 'stack_bowls',
-        robodojo_keys.TOKEN_LAYOUT_SET: 1,
-        robodojo_keys.TOKEN_LAYOUT: 12,
-    }
+    adapter = RobodojoAdapter(CAMERAS)
+
+    assert adapter.reset_token(params) == {robodojo_keys.TOKEN_TASK: 'stack_bowls', robodojo_keys.TOKEN_LAYOUT_SET: 1}
+    assert adapter.reset_draw(params) == {robodojo_keys.DRAW_LAYOUT: 12}
 
 
 def _raw_obs() -> dict:

@@ -255,6 +255,14 @@ def test_survives_the_wire_spec_round_trip(commands_path):
     assert rebuilt.meta == codec.meta
 
 
+def test_the_wire_spec_states_the_frame_as_the_frame_entry_does():
+    """The spec's ``transform`` is the ``offset`` of the frame, in the vector form of the ``EE_FRAMES`` entry."""
+    codec = ChangeEEFrame(ROBOLAB_FRAME)
+    args = codec.to_spec()[ARGS]
+    for stated in codec.meta[roboarm_keys.EE_FRAMES].values():
+        assert (args['site'], args['transform']) == (stated['site'], stated['offset'])
+
+
 @pytest.mark.parametrize(
     ('action_codec', 'prediction'),
     [

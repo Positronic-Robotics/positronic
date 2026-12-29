@@ -13,7 +13,7 @@ from positronic.dataset.vector import RECORDED_TIME
 from positronic.dataset_viewer.rerun_replay import DURATION_COLUMN, INDEX_COLUMN
 from positronic.dataset_viewer.rollout_cells import NO_RATE, NO_STAGE, StageCell
 from positronic.dataset_viewer.web_app import filter_spelling
-from positronic.drivers.recording import HARNESS_WORLD
+from positronic.drivers.recording import HARNESS_WORLD, REQUESTED_JOINTS
 from positronic.policy import keys as policy_keys
 
 
@@ -42,6 +42,22 @@ def test_finetuning_rates_use_the_recording_clock(timelines):
     assert row['duration'] == pytest.approx(2 / 60)
     assert row['uph'] == pytest.approx(120)
     assert row['count'] == 2
+
+
+@pytest.mark.parametrize('signal', [REQUESTED_JOINTS, keys.arm_signal(REQUESTED_JOINTS, 'left')])
+def test_finetuning_rates_use_the_full_recording_with_one_last_joint_request(signal: str) -> None:
+    finish = 60_000_000_000
+    episode = EpisodeContainer({
+        keys.GRIP: DummySignal([0, finish], [0, 1], timelines=(HARNESS_WORLD,)),
+        signal: DummySignal([finish], [1], timelines=(HARNESS_WORLD,)),
+        keys.TASK: 'pick',
+        'units': 2,
+    })
+    assert cfg_viewer.uph(episode) == pytest.approx(120)
+    row = cfg_viewer.finetune_group_by_task().group_fn([episode])
+    assert row['duration'] == pytest.approx(1 / 60)
+    assert row['uph'] == pytest.approx(120)
+    assert list(episode[signal].timestamps(HARNESS_WORLD)) == [finish]
 
 
 def _with_stages(*codes):

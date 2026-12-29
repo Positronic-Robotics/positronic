@@ -27,7 +27,7 @@ def _refused_upgrade(status: HTTPStatus) -> InvalidStatus:
 @pytest.fixture
 def opened(monkeypatch) -> Iterator[MagicMock]:
     """Stands in for the socket a probe opens, so the handshake a test patches runs on it."""
-    with patch('positronic_wire.roboarena.connected_socket') as connected_socket:
+    with patch('positronic_wire.websocket.connected_socket') as connected_socket:
         yield connected_socket
 
 
@@ -140,6 +140,13 @@ def test_a_probe_of_a_port_nothing_answers_on_is_no_answer():
     assert roboarena.RoboarenaClientWire().probe(roboarena.RoboarenaAddress(host, port), None, 1.0) is (
         wire.Refusal.SILENT
     )
+
+
+def test_a_probe_asks_the_proxy_that_the_environment_names(proxy_named_in):
+    tunnels = proxy_named_in('http_proxy', {})
+    address = roboarena.RoboarenaAddress('policy-box.invalid', 8000)
+    assert roboarena.RoboarenaClientWire().probe(address, None, 5.0) is wire.Refusal.SILENT
+    assert tunnels == ['policy-box.invalid:8000']
 
 
 def test_a_probe_whose_name_lookup_outlasts_the_timeout_is_no_answer_in_time(monkeypatch):

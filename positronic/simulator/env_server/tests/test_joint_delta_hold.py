@@ -25,6 +25,9 @@ class _JointsAdapter(WireCommandAdapter):
     def _reset_token(self, params: dict) -> None:
         return None
 
+    def reset_draw(self, params: dict) -> None:
+        return None
+
     def task_params(self, records):
         return []
 

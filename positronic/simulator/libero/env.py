@@ -35,14 +35,15 @@ payloads. The control mode in the reset token selects the controller LIBERO uses
 Cartesian, ``JOINT_POSITION``/``JOINT_VELOCITY`` for joints — and any command is bridged into it: a Cartesian
 goal is solved to joints with damped-least-squares IK and a joint goal is turned into an OSC pose delta with
 forward kinematics, both on the MuJoCo site Jacobian OSC itself computes. The reset token carries the task spec
-(suite, task_id, camera resolution, control mode) plus the per-trial seed; the env builds that task on the first
-reset and caches it, rebuilding only when the spec changes. The seed selects a saved init-state and re-randomizes
-object positions; a ``None`` seed draws one at random.
+(suite, task_id, camera resolution, control mode); the env builds that task on the first reset and caches it,
+rebuilding only when the spec changes. The reset draw carries the per-trial seed, which selects a saved init-state and
+re-randomizes object positions; a ``None`` seed draws one at random.
 """
 
 import argparse
 import builtins
 import fcntl
+import logging
 import os
 import pathlib
 import random
@@ -74,6 +75,8 @@ with _config_dir.with_name(_config_dir.name + '.lock').open('w') as _config_lock
 from libero.libero import benchmark, get_libero_path  # noqa: E402  # pyright: ignore[reportMissingImports]
 from libero.libero.envs import OffScreenRenderEnv  # noqa: E402  # pyright: ignore[reportMissingImports]
 
+logger = logging.getLogger(__name__)
+
 # An IK solve stops within these errors, so a Cartesian delta of a joint mode that is smaller moves no joint.
 _IK_POSITION_TOLERANCE = 1e-4  # m
 _IK_ROTATION_TOLERANCE = 1e-4  # rad
@@ -83,8 +86,8 @@ class LiberoEnv(EnvProtocol):
     """A LIBERO task behind the ``tasks``/``reset``/``step``/``close`` the env server serves.
 
     Built from the reset token's task spec (suite, task_id, resolution, control mode) and cached; ``reset``
-    rebuilds when the spec changes, then re-seeds and selects a saved init-state (drawing the seed when the token
-    carries ``None``), or restores an exact recorded full state when the token carries one (demo replay).
+    rebuilds when the spec changes, then re-seeds and selects a saved init-state (picking a random seed when the draw
+    carries ``None``), or restores an exact recorded full state when the draw carries one (demo replay).
     ``step`` maps the forwarded command into the active controller's action (FK/IK bridging pose<->joint) and
     returns LIBERO's raw obs plus the full physics state — the privileged ground truth, so success is
     recomputable downstream — and ``done``.
@@ -106,6 +109,7 @@ class LiberoEnv(EnvProtocol):
         self._jnt_low = None
         self._jnt_high = None
         self._grip_open_aperture = None
+        self._grip = 0.0  # The last grip, which the arm keeps on a wire grip that is not finite.
 
     # LIBERO runs with ``hard_reset=True``, so each reset destroys and recreates the sim, model, and controller
     # objects; these read the live ones from the env rather than caching a copy that would go stale after a reset.
@@ -178,12 +182,13 @@ class LiberoEnv(EnvProtocol):
         gripper_jids = [self._sim.model.joint_name2id(j) for j in robot.gripper.joints]
         self._grip_open_aperture = float(np.sum(np.diff(self._sim.model.jnt_range[gripper_jids], axis=1)))
 
-    def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
+    def reset(self, token: dict[str, Any], draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         key = (token['suite'], token['task_id'], token['camera_resolution'], token['control_mode'])
         if key != self._key:
             self._build(*key)
             self._key = key
-        state = token.get('state')
+        draw = draws[0]
+        state = draw.get(keys.DRAW_STATE)
         if state is not None:
             # Exact-state replay: restore a recorded full physics state (a demo's own scene). The seed/init-state
             # selection is moot — ``set_init_state`` overwrites the whole state.
@@ -191,7 +196,8 @@ class LiberoEnv(EnvProtocol):
             raw = self._env.set_init_state(np.asarray(state))
         else:
             # An absent seed draws a fresh scene, matching ``MujocoSim.reset(seed=None)``.
-            seed = int(token['seed']) if token['seed'] is not None else random.randrange(2**31)
+            drawn = draw[keys.DRAW_SEED]
+            seed = int(drawn) if drawn is not None else random.randrange(2**31)
             self._env.seed(seed)
             self._env.reset()
             raw = self._env.set_init_state(self._init_states[seed % len(self._init_states)])
@@ -200,10 +206,12 @@ class LiberoEnv(EnvProtocol):
             # zero-pose-delta/open-gripper action openpi waits out as ``LIBERO_DUMMY_ACTION``.
             for _ in range(token.get('settle_steps', 10)):
                 raw, _reward, _done, _info = self._env.step(np.zeros(len(self._controller.input_max)).tolist() + [-1.0])
+        obs = self._observe(raw)
+        self._grip = obs[protocol.OBS_GRIP]
         # ``robot_meta`` is empty: the 3.10 server can't import positronic to emit the Panda model, so the eval
         # supplies it via ``static_meta`` (``bundled_panda_model``). ``meta`` carries the scene/task identity.
         return {
-            protocol.SLOTS: [{protocol.FRAME_OBS: self._observe(raw)}],
+            protocol.SLOTS: [{protocol.FRAME_OBS: obs}],
             protocol.FRAME_META: self._meta,
             protocol.FRAME_ROBOT_META: {},
             protocol.FRAME_CONTROL_DT: self._control_dt,
@@ -212,10 +220,15 @@ class LiberoEnv(EnvProtocol):
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         (action,) = actions.values()  # LIBERO runs one scene per process, so this server serves one slot
         wire = protocol.single_arm(action)
-        arm = self._arm_action(wire[protocol.ROBOT_COMMAND])
+        command = wire[protocol.ROBOT_COMMAND]
+        if (reason := arm_action.refusal(command, self._cur_q().size)) is not None:
+            logger.warning(f'{command[protocol.COMMAND_TYPE]} command not applied, the arm holds: {reason}')
+            command = {protocol.COMMAND_TYPE: protocol.HOLD}
+        arm = self._arm_action(command)
+        self._grip = arm_action.applied_grip(wire[protocol.TARGET_GRIP], self._grip)
         # positronic grip in [0, 1] maps to robosuite's [-1, 1]; robosuite's PandaGripper opens at -1 and closes
         # at +1, so grip=1 closes.
-        grip = wire[protocol.TARGET_GRIP] * 2.0 - 1.0
+        grip = self._grip * 2.0 - 1.0
         # LIBERO's ``BDDLBaseDomain.step`` overrides robosuite's horizon-based ``done`` with ``_check_success()``,
         # so ``done`` is the task-success flag (the adapter's ``eval.success``), not a step-limit timeout.
         raw, _reward, done, _info = self._env.step(np.concatenate([arm, [grip]]).tolist())

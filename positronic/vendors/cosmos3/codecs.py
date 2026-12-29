@@ -21,14 +21,12 @@ _obs_3cam = codecs.observation.override(
     images=_views_3cam,
     task_field=cosmos3.PROMPT,
 )
-# Each action holds seven absolute joint positions and the gripper's closed fraction, as DROID records them.
-_action = codecs.droid_execution.override(
-    action=codecs.absolute_joints_action.override(tgt_joints_key=keys.JOINTS, tgt_grip_key=keys.GRIP)
-)
 
 # This codec sends both exterior views, as the policy learned from them. NVIDIA's RoboLab client closes the
 # gripper above 0.5, and the codec does the same.
-droid_3cam = codecs.compose.override(obs=_obs_3cam, action=_action, training_fps=FPS, binarize_grip=(keys.GRIP,))
+droid_3cam = codecs.compose.override(
+    obs=_obs_3cam, action=codecs.droid_jointpos_action, training_fps=FPS, binarize_grip=(keys.GRIP,)
+)
 # This codec sends one exterior view in both exterior slots, for an eval that renders only one.
 droid = droid_3cam.override(
     obs=_obs_3cam.override(images={**_views_3cam, cosmos3.EXTERIOR_IMAGE_2: (keys.EXTERIOR_IMAGE, VIEW_SIZE)})

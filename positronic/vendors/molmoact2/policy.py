@@ -5,6 +5,7 @@ import torch
 from transformers import AutoModelForImageTextToText, AutoProcessor
 
 from positronic import keys
+from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.offboard.spec import Model
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs
@@ -14,11 +15,9 @@ from positronic.vendors import molmoact2
 # Both checkpoints take three views, at the 378x378 the model tiles every image to.
 _NUM_VIEWS = 3
 _IMAGE_SIZE = (378, 378)
-DROID_STATE_DIM = 8  # [joint_positions(7), grip(1)]
-BIMANUAL_YAM_STATE_DIM = 14  # per arm, left first: [joint_positions(6), gripper_width(1)]
 
 
-def warm_observation(state_dim: int = DROID_STATE_DIM) -> dict[str, Any]:
+def warm_observation(state_dim: int = FRANKA_JOINTS_GRIP_WIDTH) -> dict[str, Any]:
     """Zero-filled inputs one inference can run on, so the model's first-call cost is paid before it serves."""
     return {
         molmoact2.IMAGES: [np.zeros((*_IMAGE_SIZE, 3), dtype=np.uint8) for _ in range(_NUM_VIEWS)],

@@ -20,6 +20,15 @@ repos:
         always_run: true
         pass_filenames: false
         stages: [pre-commit]
+      - id: int-enum-zero
+        name: integer enums keep 0 for INVALID
+        # Reads every tracked module, so takes no filenames. Runs on every commit: a deleted enum is in no
+        # staged file, and its entry must leave the exception list too.
+        entry: uv run --locked python -m utilities.check_int_enum_zero
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [pre-commit]
       - id: code-complexity
         name: complexity signals (review candidates)
         entry: uv run --locked ruff check --config utilities/code_smells.toml

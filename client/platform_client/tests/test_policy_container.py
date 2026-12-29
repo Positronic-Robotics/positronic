@@ -2,7 +2,7 @@
 
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from platform_client import policy_container
@@ -25,7 +25,7 @@ def _size(value: int) -> str:
 
 def _shown(name: str, value: object) -> str:
     """How the doc's table writes the value of the constant `name`."""
-    if isinstance(value, str):
+    if isinstance(value, str | PurePosixPath):
         return f'`{value}`'
     assert isinstance(value, int | float)
     if name.endswith('_BYTES_PER_S'):
