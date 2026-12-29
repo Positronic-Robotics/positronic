@@ -308,6 +308,16 @@ def test_rig_notes_are_added_to_the_prompt_and_change_nothing_else_in_it(model):
     assert policy.meta()['rig_notes'] == notes
 
 
+def test_the_call_limit_does_not_change_the_prompt(model):
+    requests, replies = model
+    replies.extend([finish(), finish()])
+    for max_calls in (1, 40):
+        with execution(llm(model='test', max_calls=max_calls)) as episode:
+            episode.complete(observation())
+    first, second = requests
+    assert prompt([first]) == prompt([second])
+
+
 def without_cache_points(messages):
     """The indices of the messages that end with a cache point, and the request as the stored history holds it."""
     marked, stored = [], []

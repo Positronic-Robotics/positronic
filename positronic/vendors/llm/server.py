@@ -39,11 +39,9 @@ class _Session:
 
     def __init__(self, policy: LLMPolicy):
         self._resources = ExitStack()
-        self.client = self._resources.enter_context(policy.endpoint.open())
+        self.request = self._resources.enter_context(policy.endpoint.open())
         self.log = EpisodeLog()
         with telemetry.scope(None), telemetry.records_to(self.log):
-            if self.client.api_key_fingerprint is not None:
-                telemetry.set_static(policy_keys.API_KEY_FINGERPRINT, self.client.api_key_fingerprint)
             self.conversation = Conversation(policy)
         self.pending: deque[list[dict[str, Any]]] = deque()
         self.end: PolicyEnd | None = None
@@ -89,7 +87,7 @@ class LLMModel(Model):
             messages = conversation.request(obs, time.monotonic_ns())
             if isinstance(messages, PolicyEnd):
                 return messages
-            decision = conversation.respond(session.client.request(messages, self._policy.tools))
+            decision = conversation.respond(session.request(messages, self._policy.tools))
             if decision is not None:
                 return conversation.accept(*decision, obs, time.monotonic_ns())
             follow_up = True

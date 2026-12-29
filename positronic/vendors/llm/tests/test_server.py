@@ -1,4 +1,3 @@
-import hashlib
 import json
 import secrets
 import time
@@ -8,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ToolCallPart, UserPromptPart
 from pydantic_ai.usage import RequestUsage
 
@@ -27,6 +27,7 @@ from positronic.vendors.llm.client import ANTHROPIC_API_KEYS_ENV, Endpoint
 from positronic.vendors.llm.motion import Motion
 from positronic.vendors.llm.policy import Images, LLMPolicy, Tool
 from positronic.vendors.llm.server import LLMModel, deployment, serve
+from positronic.vendors.llm.tests import test_client
 from positronic.vendors.llm.tests.test_policy import (
     bimanual_observation,
     execution,
@@ -324,22 +325,32 @@ def test_each_session_opens_its_own_client_and_closes_it_when_the_session_ends_f
 
 
 @pytest.mark.extra('llm-anthropic')
-def test_each_session_draws_a_key_from_the_pool_and_records_only_its_fingerprint(
-    model, make_model, monkeypatch, tmp_path
-):
+def test_each_session_draws_a_key_from_the_pool_and_records_only_its_fingerprint(make_model, monkeypatch, tmp_path):
     pool = ['test-secret-first-org', 'test-secret-second-org']
     draws = iter([1, 0])
     monkeypatch.setattr(secrets, 'choice', lambda keys: keys[next(draws)])
     monkeypatch.setenv(ANTHROPIC_API_KEYS_ENV, ','.join(pool))
-    _, replies = model
-    replies.extend([finish(), finish()])
+    test_client.serve(monkeypatch, [test_client.anthropic_reply('done', test_client.FINISHED) for _ in pool])
     llm_model = make_model(model_id='anthropic:test-model')
     for session_id in ('a', 'b'):
         llm_model(observation(), session_id=session_id)
     for session_id, key in zip(('a', 'b'), (pool[1], pool[0]), strict=True):
         record = session_record(tmp_path, session_id)
-        assert record[policy_keys.API_KEY_FINGERPRINT] == hashlib.sha256(key.encode()).hexdigest()[:8]
+        assert record[policy_keys.API_KEY_FINGERPRINTS] == [test_client.fingerprint(key)]
         assert 'test-secret' not in json.dumps(record)
+
+
+@pytest.mark.extra('llm-anthropic')
+def test_a_session_that_fails_on_each_pool_key_records_each_key_it_used(
+    anthropic_pool, make_model, monkeypatch, tmp_path
+):
+    test_client.serve(monkeypatch, [test_client.no_credit(), test_client.no_credit()])
+    llm_model = make_model(model_id='anthropic:test-model')
+    with pytest.raises(ModelHTTPError, match='credit balance'):
+        llm_model(observation(), session_id='a')
+    record = session_record(tmp_path, 'a')
+    assert record[policy_keys.API_KEY_FINGERPRINTS] == list(map(test_client.fingerprint, anthropic_pool))
+    assert 'test-secret' not in json.dumps(record)
 
 
 @pytest.mark.parametrize('error', [TimeoutError(), RuntimeError('API unavailable')])

@@ -10646,14 +10646,14 @@ requires-dist = [
 
 [[package]]
 name = "positronic-franka"
-version = "0.12.24"
+version = "0.12.25"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.2.6", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-yam' or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-lerobot-0-3-3') or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-lerobot-0-7') or (extra == 'extra-10-positronic-lerobot' and extra == 'extra-10-positronic-molmoact2') or (extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-lerobot-0-7') or (extra == 'extra-10-positronic-lerobot-0-3-3' and extra == 'extra-10-positronic-molmoact2') or (extra == 'extra-10-positronic-lerobot-0-7' and extra == 'extra-10-positronic-molmoact2')" },
     { name = "numpy", version = "2.3.5", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-10-positronic-lerobot' or extra == 'extra-10-positronic-lerobot-0-3-3' or extra == 'extra-10-positronic-lerobot-0-7' or extra == 'extra-10-positronic-molmoact2' or extra != 'extra-10-positronic-yam'" },
     { name = "requests" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/14/b7/0fc0a244cf3b36037a5c7e70e0ff80deade6721604389d8efc1cab9a3a72/positronic_franka-0.12.24.tar.gz", hash = "sha256:6bb7ac1e177acdb8cfebb45dc9c6060c3c7d54a3dd08bce60b0b889bbc968c38", size = 2010668, upload-time = "2026-12-23T17:35:24.511Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/d6/3c/e16f6b32e8b94e4795aef2970f06b87864744dbd11190c36e46c17d9a86e/positronic_franka-0.12.25.tar.gz", hash = "sha256:b4de50eaf4acee36af6940dacbd89c1dddea0b645922b366a426d9747b6f6154", size = 2011511, upload-time = "2026-12-28T19:42:49.758Z" }
 
 [[package]]
 name = "positronic-model-server"
