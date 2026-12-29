@@ -62,21 +62,6 @@ def object_poses(native: Any, env: int) -> dict[str, np.ndarray]:
     return poses
 
 
-class _EpisodeSeed(int):
-    """The seed of an episode for ``EvalEnv.reset``, with the ``layout`` of the episode.
-
-    RoboDojo takes one number for the layout file and for its random choices.
-    ``RobodojoEnv._find_layouts_by_number`` gives the layout file its own number.
-    """
-
-    layout: int
-
-    def __new__(cls, seed: int, layout: int) -> '_EpisodeSeed':
-        episode_seed = super().__new__(cls, seed)
-        episode_seed.layout = layout
-        return episode_seed
-
-
 @dataclass
 class _Slot:
     """What the env keeps of the episode in one slot. ``grips`` holds the last grip applied to each arm."""
@@ -274,6 +259,20 @@ class RobodojoEnv(EnvProtocol):
         self._slots[slot].fault = fault
         self._native.end_flag[slot], self._native.success[slot] = True, False
 
+    class _EpisodeSeed(int):
+        """The seed of an episode for ``EvalEnv.reset``, with the ``layout`` of the episode.
+
+        RoboDojo takes one number for the layout file and for its random choices. ``_find_layouts_by_number`` gives the
+        layout file its own number.
+        """
+
+        layout: int
+
+        def __new__(cls, seed: int, layout: int) -> 'RobodojoEnv._EpisodeSeed':
+            episode_seed = super().__new__(cls, seed)
+            episode_seed.layout = layout
+            return episode_seed
+
     @telemetry.traced(telemetry.SPAN_ENV_RESET)
     def reset(self, token: dict[str, Any], draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         # The key of the text that the layout draws, in a RoboDojo observation.
@@ -286,7 +285,7 @@ class RobodojoEnv(EnvProtocol):
         if native.sim is not None:
             native.close()
         self._slots = [_Slot() for _ in range(num_envs)]
-        seeds = {slot: _EpisodeSeed(draw[keys.DRAW_SEED], draw[keys.DRAW_LAYOUT]) for slot, draw in draws.items()}
+        seeds = {slot: self._EpisodeSeed(draw[keys.DRAW_SEED], draw[keys.DRAW_LAYOUT]) for slot, draw in draws.items()}
         try:
             # RoboDojo ends a slot with no seed at once.
             native.reset(seed=[seeds.get(slot) for slot in range(num_envs)])
