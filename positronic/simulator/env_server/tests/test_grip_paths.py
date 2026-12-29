@@ -71,9 +71,42 @@ def _as_tensor(values: Any, **_options: Any) -> _Tensor:
     return np.asarray(values, dtype=np.float32).view(_Tensor)
 
 
+class _JointPositionAction:
+    """The part of Isaac Lab's ``JointPositionAction`` that a subclass uses, over an asset that records its targets."""
+
+    def __init__(self, cfg: Any, env: Any):
+        self.cfg, self.num_envs, self.device = cfg, env.num_envs, 'cpu'
+        self._asset, self._joint_ids = env.asset, [0]
+        self.processed_actions = np.zeros((env.num_envs, 1))
+
+    def reset(self, env_ids: Any = None) -> None:
+        pass
+
+
+class _FingerAsset:
+    """One finger joint per env, which stays at ``joint_pos``."""
+
+    def __init__(self, joint_pos: list[float]):
+        self.data = types.SimpleNamespace(joint_pos=np.array(joint_pos)[:, None])
+        self.targets: list[np.ndarray] = []
+
+    def set_joint_position_target(self, target: np.ndarray, joint_ids: list[int]) -> None:
+        assert joint_ids == [0]
+        self.targets.append(target[:, 0].copy())
+
+
 _STAND_IN_NAMES: dict[str, dict[str, Any]] = {
     'isaaclab.utils': {'configclass': lambda cls: cls},
-    'torch': {'zeros': _zeros, 'as_tensor': _as_tensor, 'Tensor': _Tensor},
+    'isaaclab.envs.mdp': {'JointPositionAction': _JointPositionAction},
+    'robolab.core.utils.isaaclab_compat': {'as_torch': np.asarray},
+    'torch': {
+        'zeros': _zeros,
+        'as_tensor': _as_tensor,
+        'Tensor': _Tensor,
+        'bool': bool,
+        'ones': lambda *shape, dtype, device: np.ones(shape, dtype=dtype),
+        'where': np.where,
+    },
 }
 
 
@@ -144,7 +177,8 @@ def _robolab_env_module() -> types.ModuleType:
 @pytest.fixture
 def yam_robolab(server_module: ServerModule) -> GripPath:
     module = server_module('robolab', 'yam_env', env=_robolab_env_module())
-    spec, terms = sys.modules['yam_spec'], sys.modules['yam_robolab'].YamJointPositionActionCfg
+    spec = sys.modules['yam_spec']
+    terms = sys.modules['yam_robolab'].actions_cfg(spec.YAMBOX)
     env = module.YamEnv.__new__(module.YamEnv)
     env._num_envs, env._env = 1, types.SimpleNamespace(device='cpu')
     env._grip = _zeros(1, len(_ARMS))
@@ -208,6 +242,37 @@ def test_each_hand_opens_in_proportion_to_the_grip(path: str, request: pytest.Fi
 
     expected = np.broadcast_to(1.0 - np.array(_SWEEP)[:, None], commanded.shape)
     np.testing.assert_allclose(commanded, expected, rtol=0, atol=1e-6)
+
+
+def test_a_rig_finger_target_closes_at_the_ramp_and_a_reset_restarts_only_its_env(server_module: ServerModule):
+    server_module('robolab', 'yam_env', env=_robolab_env_module())
+    spec, robot = sys.modules['yam_spec'], sys.modules['yam_robolab']
+    cfg = robot.actions_cfg(spec.YAMBOX).left_gripper
+    asset = _FingerAsset([spec.FINGER_OPEN, spec.FINGER_OPEN])
+    action = cfg.class_type(cfg, types.SimpleNamespace(num_envs=2, asset=asset, physics_dt=0.01))
+    action.processed_actions = np.full((2, 1), spec.FINGER_CLOSED)
+    step = cfg.ramp.close * 0.01
+
+    for _ in range(3):
+        action.apply_actions()
+    action.reset([1])
+    action.apply_actions()
+
+    travel = spec.FINGER_OPEN - np.array(asset.targets)
+    np.testing.assert_allclose(travel, step * np.array([[1, 1], [2, 2], [3, 3], [4, 1]]), atol=1e-12)
+
+
+def test_the_arms_and_the_abc_fingers_take_plain_joint_targets(server_module: ServerModule):
+    server_module('robolab', 'yam_env', env=_robolab_env_module())
+    spec, robot = sys.modules['yam_spec'], sys.modules['yam_robolab']
+    ramped = {
+        (station, name)
+        for station in ('YAMBOX', 'ABC')
+        for name, _ in spec.ACTION_TERMS
+        if isinstance(getattr(robot.actions_cfg(getattr(spec, station)), name), robot.RampedJointPositionActionCfg)
+    }
+
+    assert ramped == {('YAMBOX', 'left_gripper'), ('YAMBOX', 'right_gripper')}
 
 
 @pytest.mark.parametrize('path', ['yam_robolab', 'yam_molmo_spaces', 'panda_libero'])

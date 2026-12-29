@@ -23,6 +23,10 @@ Changes from the source:
   `linear_4310.xml`, written as URDF. The fingertips of the source URDF are 2.1 mm longer. Thus the URDF and the MJCF
   draw the same gripper.
 
+`tip_left_pad.stl`, `tip_left_carriage.stl`, `tip_right_pad.stl` and `tip_right_carriage.stl` are not from i2rt. Each
+is one convex piece of the outline of `tip_left.stl` or `tip_right.stl`, in the frame of `link6` with the fingers
+closed. The pad narrows from 36 x 8 mm to 13 x 3 mm at its end. The RoboLab YAM uses them as its finger colliders.
+
 ## The `gripper` site
 
 `yam.xml` has the site `gripper` in the body `gripper`. `models.bundled_yam_model()` adds the link `gripper` to the
