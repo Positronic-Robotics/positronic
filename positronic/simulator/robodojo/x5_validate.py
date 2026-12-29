@@ -202,8 +202,8 @@ class _NativeActions:
         self.actions: list[dict[str, Any]] = []
         native_action = env._native_action
 
-        def kept(action: dict[str, Any]) -> dict[str, np.ndarray]:
-            native = native_action(action)
+        def kept(action: dict[str, Any], slot: int) -> dict[str, np.ndarray]:
+            native = native_action(action, slot)
             self.actions.append(native)
             return native
 

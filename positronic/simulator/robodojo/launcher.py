@@ -138,17 +138,19 @@ def robodojo_process_env(pythonpath: Sequence[Path] = ()) -> dict[str, str]:
 _ENV_SCRIPT = Path(__file__).parent / 'serve.py'
 
 
-def _spawn(host: str, port: int) -> subprocess.Popen:
+def _spawn(host: str, port: int, max_envs: int = 1) -> subprocess.Popen:
     env = robodojo_process_env()
     python = ensure_robodojo()
-    command = [str(python), str(_ENV_SCRIPT), '--host', host, '--port', str(port), '--headless']
+    command = [str(python), str(_ENV_SCRIPT), '--host', host, '--port', str(port)]
+    command += ['--max-envs', str(max_envs), '--headless']
     return subprocess.Popen(command, cwd=str(ROBODOJO_SRC), env=env)
 
 
-def serve_robodojo(host: str = 'localhost') -> AbstractContextManager[tuple[str, int]]:
+def serve_robodojo(host: str = 'localhost', max_envs: int = 1) -> AbstractContextManager[tuple[str, int]]:
     """Run a RoboDojo server for the context's lifetime and yield its address (the ``serve_subprocess`` contract).
 
-    The server runs one episode at a time. Each reset token names the task and the layout set, and each draw
-    names the layout and the seed.
+    The server steps at most ``max_envs`` episodes at a time, each in a slot of its own. The reset token, which the
+    slots of a batch share, names the task and the layout set. The draw of each slot names its layout and its seed.
+    RoboDojo limits the slots of a ``_random`` task, and the server refuses a larger batch.
     """
-    return serve_subprocess(_spawn, host)
+    return serve_subprocess(partial(_spawn, max_envs=max_envs), host)

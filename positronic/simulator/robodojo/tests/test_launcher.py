@@ -47,7 +47,7 @@ def spawn(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _Spawn:
         launcher, 'uv_pip_install', lambda venv, args, cwd=None: installs.append((list(args), {'cwd': cwd}))
     )
 
-    def spawn_once(fetch: Callable[[Path], None] = _write_assets) -> SimpleNamespace:
+    def spawn_once(fetch: Callable[[Path], None] = _write_assets, max_envs: int = 1) -> SimpleNamespace:
         def run(command: list[Any], **kwargs: Any) -> None:
             runs.append(
                 SimpleNamespace(command=[str(part) for part in command], cwd=kwargs.get('cwd'), env=kwargs.get('env'))
@@ -60,7 +60,7 @@ def spawn(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _Spawn:
             'subprocess',
             SimpleNamespace(run=run, Popen=lambda command, **kwargs: server.update(command=command, **kwargs)),
         )
-        launcher._spawn('localhost', 4242)
+        launcher._spawn('localhost', 4242, max_envs)
         return SimpleNamespace(runs=runs, installs=installs, server=server, src=tmp_path)
 
     return spawn_once
@@ -224,3 +224,10 @@ def test_each_package_has_one_constraint():
 def test_isaac_sims_starlette_overrides_the_pin_of_isaac_lab():
     # Isaac Lab pins starlette==0.49.1, and Isaac Sim's fastapi takes starlette<0.46: uv resolves neither alone.
     assert 'starlette==0.45.3' in _pins(launcher._ROBODOJO_OVERRIDES)
+
+
+@pytest.mark.parametrize('max_envs', [1, 5])
+def test_the_server_steps_the_episodes_that_the_launcher_asks_for(spawn: _Spawn, max_envs: int):
+    command = spawn(max_envs=max_envs).server['command']
+
+    assert command[command.index('--max-envs') + 1] == str(max_envs)
