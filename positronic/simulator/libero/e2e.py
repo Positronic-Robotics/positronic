@@ -72,14 +72,14 @@ def _replay_episode(
     conn: EnvConnection, actions: np.ndarray, init_state: np.ndarray, scene: dict, *, command_mode: str
 ) -> bool:
     # Exact-state reset: the draw is the demo's own recorded full state to restore.
-    obs = conn.reset(scene, {DRAW_STATE: init_state})['obs']
+    obs = conn.reset(scene, {DRAW_STATE: init_state})[protocol.FRAME_OBS]
     for _ in range(_SETTLE_STEPS):
         obs = conn.step(protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 0.0))[protocol.FRAME_OBS]
     success = False
     for action in actions:
         grip = (float(action[6]) + 1.0) / 2.0  # robosuite gripper [-1, 1] -> positronic [0, 1]
         out = conn.step(protocol.single_arm_action(_step_command(obs, action[:6], command_mode), grip))
-        obs = out['obs']
+        obs = out[protocol.FRAME_OBS]
         success = success or out['done']
     return success
 
