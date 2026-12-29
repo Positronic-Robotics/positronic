@@ -30,7 +30,8 @@ FAULT_COUNTS_SUFFIX = '.fault_counts'
 # The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
 MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
-# The torque in Nm that the gripper motor of an arm reads, as ``State.gripper_effort`` gives it.
+# The effort that the gripper motor of an arm reads, as ``State.gripper_effort`` gives it: in Nm on a YAM, and in N
+# along the finger joint on a Trossen.
 GRIPPER_EFFORT_SUFFIX = '.gripper_effort'
 POSE_SUFFIX = '.pose'
 STATUS_SUFFIX = '.status'
@@ -137,6 +138,8 @@ JOINT_VEL = f'{ROBOT_STATE}{JOINT_VEL_SUFFIX}'
 EE_POSE = f'{ROBOT_STATE}{EE_POSE_SUFFIX}'
 EE_WRENCH = f'{ROBOT_STATE}{EE_WRENCH_SUFFIX}'
 ROBOT_STATUS = f'{ROBOT_STATE}{STATUS_SUFFIX}'
+# How many commands the other arm of a shared work space held an arm short of. The arm sends it beside its state.
+GUARD_OTHER_ARM_BINDINGS = f'{ROBOT_STATE}.guard.other_arm_bindings'
 GRIP = 'grip'
 # The embodiment an observation came from, so a multi-embodiment policy can tell which robot it is driving.
 DESCRIPTOR = 'descriptor'

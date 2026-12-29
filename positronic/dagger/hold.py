@@ -17,7 +17,7 @@ from typing import Annotated, Any
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
-from positronic import geom, keys
+from positronic import geom, keys, telemetry
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
     CartesianPosition,
@@ -26,9 +26,8 @@ from positronic.drivers.roboarm.command import (
     JointPosition,
 )
 from positronic.policy import control
-from positronic.policy.base import Commands, Policy, PolicyRun, Runtime, Step
+from positronic.policy.base import Commands, Policy, PolicyGenerator, Runtime, Step, prepare
 from positronic.policy.codecs import UnpackSamples
-from positronic.policy.needs import stated_needs
 from positronic.utils.lazy import OverlayMapping
 
 logger = logging.getLogger(__name__)
@@ -203,19 +202,9 @@ class SwitchHold(Policy):
     """Run ``policy``, which names its owner in ``control.source``, and give the rig the commands of the owner.
     ``channels`` are the command channels of the rig. After a switch, the rig gets no command while the commands of the
     new owner are over the step limit of an arm in ``step_limits``, by the arm name of its channels, or while the new
-    owner has no command yet. ``policy`` also observes ``CONTROL_GRIP``. A source that pauses while it does not drive
-    is not supported."""
+    owner has no command yet. ``policy`` also observes ``CONTROL_GRIP``."""
 
     def __init__(self, policy: Policy, channels: Collection[str], step_limits: Mapping[str | None, StepLimit]):
-        # TODO: Support a source that pauses. The selector calls it at each held step, because it does not know about
-        # the hold, so the clock of the source moves while the rig gets no command.
-        # A selector states the metadata of each source under the name of the source.
-        if pausing := sorted(
-            name
-            for name, meta in policy.meta().items()
-            if isinstance(meta, Mapping) and stated_needs(meta).pause_while_not_driving
-        ):
-            raise ValueError(f'The hold does not support a source that pauses while it does not drive: {pausing}')
         self._policy = policy
         self._channels = tuple(channels)
         self._step_limits = dict(step_limits)
@@ -223,12 +212,12 @@ class SwitchHold(Policy):
     def meta(self) -> dict[str, Any]:
         return self._policy.meta()
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    @telemetry.instrument(profile=telemetry.Level.STEP)
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         hold = _Hold(self._channels, self._step_limits)
         unpack = UnpackSamples()
-        run = runtime.start(self._policy)
-        try:
-            obs = yield
+        with prepare(self._policy.run(runtime)) as run:
+            obs = yield run.signature
             while True:
                 values = unpack.encode(obs)
                 try:
@@ -245,5 +234,3 @@ class SwitchHold(Policy):
                         event = control.Event(kind='hold', source=rig.held_back, cause=rig.cause)
                         outputs[control.CONTROL_EVENT] = control.encode_events([event])
                 obs = yield Step(rig.commands, step.resume_at_ns, outputs=outputs)
-        finally:
-            run.close()

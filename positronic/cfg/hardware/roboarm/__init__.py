@@ -18,10 +18,10 @@ from positronic.drivers.roboarm.trossen import pace as trossen_pace_limits
 if TYPE_CHECKING:
     import shared_kinematics as sk
 
+    from positronic.drivers.gripper.grasp import GraspTuning
     from positronic.drivers.roboarm.obstacles import Box, Obstacles
     from positronic.drivers.roboarm.trossen.leader import TrossenLeader
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
-    from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.heat import HeatLimits
     from positronic.drivers.roboarm.yam.settle import SettleTuning
     from positronic.drivers.roboarm.yam.stream import StreamTuning
@@ -389,7 +389,9 @@ yambox_compensation = yam_compensation.override(
     clip_self_collision=True,
     slide_along_sides=False,
     slide_approach_per_s=None,
+    slide_along_own_links=False,
     heat_limits=yam_heat_limits,
+    joint1_range=None,
 )
 def yam(
     channel: str,
@@ -409,7 +411,9 @@ def yam(
     clip_self_collision: bool,
     slide_along_sides: bool,
     slide_approach_per_s: float | None,
+    slide_along_own_links: bool,
     heat_limits: 'HeatLimits',
+    joint1_range: tuple[float, float] | None,
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -431,5 +435,7 @@ def yam(
         clip_self_collision=clip_self_collision,
         slide_along_sides=slide_along_sides,
         slide_approach_per_s=slide_approach_per_s,
+        slide_along_own_links=slide_along_own_links,
         heat_limits=heat_limits,
+        joint1_range=joint1_range,
     )

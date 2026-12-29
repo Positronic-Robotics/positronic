@@ -205,7 +205,7 @@ def _started(runtime: Executor, policy: Policy) -> Iterator[PolicyRun]:
     """
     run = None
     try:
-        run = runtime.start(policy)
+        run = PolicyRun(policy.run(runtime))
         yield run
     finally:
         runtime.close()

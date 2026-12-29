@@ -8,15 +8,16 @@ that hears nothing from the other arm holds still.
 
 import logging
 from collections import deque
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import numpy as np
 
 import pimm
 from pimm.logging import LogEvery
+from positronic.drivers.roboarm.motion import StepRange
 
 if TYPE_CHECKING:
     import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
@@ -28,9 +29,13 @@ logger = logging.getLogger(__name__)
 class SharedSpace:
     """How an arm shares its work space with one other arm.
 
-    A part of the arm keeps ``arm_gap_m`` from each part of the other arm. A finger may touch a finger. Where each arm
-    holds the other for ``mutual_hold_s``, the arm that ``goes_back`` goes back along its own path, ``back_rad`` at
-    most, and waits ``wait_s`` at most for the other arm to move on. Exactly one arm of a pair goes back.
+    A link of the arm keeps ``arm_gap_m`` from each link of the other arm. The parts of a hand are the gripper body, the
+    fingers and the attachments fixed to the link that carries the gripper. A part of a hand keeps ``hand_gap_m`` from
+    each part of the other arm, but a finger may touch each part of the other hand.
+
+    Where each arm holds the other for ``mutual_hold_s``, the arm that ``goes_back`` goes back along its own path,
+    ``back_rad`` at most, and waits ``wait_s`` at most for the other arm to move on. Exactly one arm of a pair goes
+    back.
 
     An arm holds still while the newest pose of the other arm is older than ``silent_s``. A blocking move waits
     ``meet_timeout_s`` at most for a pose of the other arm, and ``blocked_timeout_s`` longer than a free move while the
@@ -39,6 +44,7 @@ class SharedSpace:
 
     goes_back: bool
     arm_gap_m: float = 0.025
+    hand_gap_m: float = 0.005
     mutual_hold_s: float = 0.3
     back_rad: float = 0.5
     wait_s: float = 1.0
@@ -51,8 +57,14 @@ class SharedSpace:
 class PartCapsules:
     """The parts of an arm in the world frame, one capsule per row: the ends ``a`` and ``b``, then the radius, in m."""
 
-    rigid: np.ndarray  # the links, the gripper body and the attachments
+    links: np.ndarray  # with the attachments fixed to them
+    hand: np.ndarray  # the parts of the hand but the fingers
     fingers: np.ndarray
+
+    @property
+    def rigid(self) -> np.ndarray:
+        """The links and the hand without its fingers."""
+        return np.concatenate([self.links, self.hand])
 
 
 @dataclass(frozen=True)
@@ -66,6 +78,40 @@ class ArmPose:
     parked: bool = False  # the arm parked and let go, so this pose stands until a newer one comes
 
 
+@runtime_checkable
+class PairedArm(Protocol):
+    """An arm that can share its work space with one other arm."""
+
+    shared_space: SharedSpace | None  # None: the arm runs no arm-to-arm guard
+    # How many commands the other arm held this arm short of; an arm with a ``shared_space`` sends it with each state
+    other_arm_bindings: pimm.ControlSystemEmitter[int]
+    pose: pimm.ControlSystemEmitter[ArmPose]
+    other_pose: pimm.ControlSystemReceiver[ArmPose]
+
+
+def connect_shared_space(world: pimm.World, devices: Iterable[object]) -> None:
+    """Send the pose of each arm in ``devices`` that has a ``SharedSpace`` to the other such arm. Raise ``ValueError``
+    where these arms are not one pair, with one arm that goes back."""
+    spaces = [
+        (arm, arm.shared_space)
+        for arm in devices
+        if isinstance(arm, PairedArm) and isinstance(arm.shared_space, SharedSpace)
+    ]
+    if not spaces:
+        return
+    if len(spaces) != 2:
+        raise ValueError(f'two arms share a work space, so two arms need a SharedSpace, not {len(spaces)}')
+    (one, space), (other, other_space) = spaces
+    if space.goes_back == other_space.goes_back:
+        raise ValueError('exactly one arm of a shared work space goes back: give goes_back=True to one SharedSpace')
+    world.connect(one.pose, other.other_pose)
+    world.connect(other.pose, one.other_pose)
+
+
+class HeldByOtherArm(TimeoutError):
+    """A blocking move that the other arm held until its deadline."""
+
+
 @dataclass(frozen=True)
 class ArmParts:
     """The parts of one arm: its model, and the indices of the fingers in the bodies of the model."""
@@ -75,42 +121,44 @@ class ArmParts:
 
 
 class GapChecks:
-    """The checks of the ``parts`` of one arm against the parts of another arm. Each pair keeps ``gap_m``, but a finger
-    and a finger keep nothing."""
+    """The checks of the ``parts`` of one arm against the parts of another arm, with the gaps of a ``SharedSpace``."""
 
-    def __init__(self, parts: ArmParts, gap_m: float):
+    def __init__(self, parts: ArmParts, arm_gap_m: float, hand_gap_m: float):
         import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-        model, params = parts.model, sk.GuardParams(other_clearance=gap_m)
-        finger, rigid = [], []
+        model, params = parts.model, sk.GuardParams(other_clearance=hand_gap_m)
+        hand_links = {model.bodies[i].capsule.link for i in parts.fingers}
+        links, hand, fingers = [], [], []
         for i, body in enumerate(model.bodies):
-            (finger if i in parts.fingers else rigid).append(body)
-        self._rigid, self._fingers = (
+            (fingers if i in parts.fingers else hand if body.capsule.link in hand_links else links).append(body)
+        self._links, self._hand, self._fingers = (
             sk.guard(sk.ArmModel(model.chain, bodies, model.self_collision, model.base_pose), None, params)
-            for bodies in (rigid, finger)
+            for bodies in (links, hand, fingers)
         )
-
-    @staticmethod
-    def _rows(capsules: Sequence['sk.WorldCapsule']) -> np.ndarray:
-        return np.array([[*c.a, *c.b, c.radius] for c in capsules], dtype=np.float64).reshape(-1, 7)
+        self._link_widening_m = arm_gap_m - hand_gap_m  # a check of two links adds it to the clearance of the checks
 
     def at(self, joints: np.ndarray) -> PartCapsules:
-        rigid, fingers = (self._rows(guard.capsules_at(joints)) for guard in (self._rigid, self._fingers))
-        return PartCapsules(rigid, fingers)
+        return PartCapsules(*(guard.capsule_rows_at(joints) for guard in (self._links, self._hand, self._fingers)))
 
-    @staticmethod
-    def _bodies(rows: np.ndarray) -> list['sk.WorldCapsule']:
-        import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-
-        return [sk.WorldCapsule(row[:3], row[3:6], row[6]) for row in rows]
+    def _wider(self, rows: np.ndarray) -> np.ndarray:
+        rows = rows.copy()
+        rows[:, 6] += self._link_widening_m
+        return rows
 
     def clear_step(self, starts: Sequence[np.ndarray], step: np.ndarray, others: Sequence[PartCapsules]) -> np.ndarray:
         """``step``, or the part of it, with one slide, that each check lets through from each of ``starts``. A pair
-        nearer than the gap may only stay or go apart."""
-        rigid = [self._bodies(other.rigid) for other in others]
-        fingers = [self._bodies(other.fingers) for other in others]
+        nearer than its gap may only stay or go apart."""
+        links = [other.links for other in others]
+        wide_links = [self._wider(rows) for rows in links]
+        hands = [other.hand for other in others]
+        fingers = [other.fingers for other in others]
+        checks = (
+            (self._links, [*wide_links, *hands, *fingers]),
+            (self._hand, [*links, *hands]),
+            (self._fingers, links),
+        )
         for start in starts:
-            for guard, bodies in ((self._rigid, [*rigid, *fingers]), (self._fingers, rigid)):
+            for guard, bodies in checks:
                 clip = guard.clip(start, start + step, bodies)
                 if clip.others_bound:
                     step = np.asarray(clip.q, dtype=np.float64) - start
@@ -155,7 +203,7 @@ class ArmToArmGuard:
         clock: pimm.Clock,
     ):
         self.shared = shared
-        self._checks = GapChecks(parts, shared.arm_gap_m)
+        self._checks = GapChecks(parts, shared.arm_gap_m, shared.hand_gap_m)
         self._out, self._in, self._clock = out, other, clock
         self._log = LogEvery(logger, clock, self._LOG_EVERY_S)
         self._pose: ArmPose | None = None  # the newest pose of the other arm
@@ -199,6 +247,32 @@ class ArmToArmGuard:
         """Whether the other arm held the last step, or this arm makes way for it."""
         return self.holding or self._mode is not _Mode.FOLLOW
 
+    def waits_to_meet(self, since: float) -> bool:
+        """Whether a blocking move that waits from ``since`` has no pose of the other arm to move by. Raise
+        ``TimeoutError`` after ``SharedSpace.meet_timeout_s``."""
+        if not self.silent:
+            return False
+        if self._clock.now() - since > self.shared.meet_timeout_s:
+            raise TimeoutError(
+                f'the arm does not move: it heard nothing from the other arm for {self.shared.meet_timeout_s:g}s'
+            )
+        return True
+
+    def move_deadline_s(self, free_s: float) -> float:
+        """How long a blocking move may take beside the other arm, where it may take ``free_s`` alone."""
+        return free_s + self.shared.blocked_timeout_s
+
+    def holds_move(self, elapsed_s: float, deadline_s: float) -> bool:
+        """Whether the other arm holds up a blocking move that runs for ``elapsed_s``. After ``deadline_s``, raise
+        ``HeldByOtherArm`` where the other arm is in the way, and ``TimeoutError`` where it is silent."""
+        if not self.other_arm_in_the_way:
+            return False
+        if elapsed_s > deadline_s:
+            if self.silent:
+                raise TimeoutError(f'the other arm is silent, and the move did not end in {elapsed_s:g}s')
+            raise HeldByOtherArm(f'the other arm is in the way, and the move did not end in {elapsed_s:g}s')
+        return True
+
     def start_command(self) -> None:
         """A new command is in force: it counts once in ``held_commands`` where the other arm holds it."""
         self._counted = False
@@ -213,20 +287,28 @@ class ArmToArmGuard:
             self._path.pop()
         return self._path[-1]
 
+    def stay(self) -> None:
+        """Make way no more: the arm follows its command again from its next step."""
+        if self._mode is not _Mode.FOLLOW:
+            self._enter(_Mode.FOLLOW, self._clock.now(), self._turned_at)
+
     def step(
         self,
         sent: np.ndarray,
         read: np.ndarray,
         joints: np.ndarray,
+        within: StepRange,
         checked: Callable[[np.ndarray], np.ndarray],
         *,
         shutting_down: bool,
     ) -> np.ndarray:
         """The joints to send in place of ``joints``, from the joints ``sent`` last and the joints ``read``. The other
-        arm gets the pose of the arm there. ``checked`` gives joints that the other checks of the arm let through: a
-        cut step goes through them again. An arm that is ``shutting_down`` parks also past an arm that is silent."""
+        arm gets the pose of the arm there. A step that the other arm turns stays inside ``within``, the
+        ``turned_step_range`` of the step to ``joints``. ``checked`` gives joints that the other checks of the arm let
+        through: a cut step goes through them again. An arm that is ``shutting_down`` parks also past an arm that is
+        silent."""
         silent = self.silent
-        admitted = sent if silent and not shutting_down else self._admitted(sent, read, joints, checked)
+        admitted = sent if silent and not shutting_down else self._admitted(sent, read, joints, within, checked)
         now = self._clock.now()
         wanted = np.max(np.abs(joints - sent))
         self.holding = bool(wanted > self._STEP_RAD and np.max(np.abs(admitted - sent)) < wanted / 2)
@@ -239,7 +321,12 @@ class ArmToArmGuard:
         return admitted
 
     def _admitted(
-        self, sent: np.ndarray, read: np.ndarray, joints: np.ndarray, checked: Callable[[np.ndarray], np.ndarray]
+        self,
+        sent: np.ndarray,
+        read: np.ndarray,
+        joints: np.ndarray,
+        within: StepRange,
+        checked: Callable[[np.ndarray], np.ndarray],
     ) -> np.ndarray:
         if self._pose is None:
             return joints
@@ -250,7 +337,7 @@ class ArmToArmGuard:
                 return joints
             # A slide turns joints that the step did not turn; no joint goes farther than the farthest one of the step
             most, farthest = np.max(np.abs(step)), np.max(np.abs(clear))
-            joints = checked(sent + clear * min(1.0, most / max(farthest, 1e-12)))
+            joints = checked(sent + np.clip(clear * min(1.0, most / max(farthest, 1e-12)), *within))
         return sent
 
     def _report_hold(self, silent: bool) -> None:

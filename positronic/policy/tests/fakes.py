@@ -1,25 +1,21 @@
 """Fakes for the `policy` interfaces, for tests that drive a runtime on a virtual clock."""
 
-from collections.abc import Generator
-from typing import Any, cast
+from typing import Any
 
 import pimm
-from positronic.policy.base import Answer, NotAnswered, Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
+from positronic.policy.base import Answer, NotAnswered, Policy, PolicyGenerator, PolicyRun, Processor, prepare
 from positronic.policy.codecs import Codec
 from positronic.policy.executor import Executor
 from positronic.utils.lazy import OverlayMapping
 
 
-def start_policy(
-    runtime: Executor, policy: Policy | Codec, /, *args: Any, **kwargs: Any
-) -> Generator[Step, Obs, PolicyEnd]:
+def start_policy(runtime: Executor, policy: Policy | Codec, /, *args: Any, **kwargs: Any) -> PolicyRun:
     """Drive an outer policy with sensor inputs, stamping each decision as the harness does."""
 
-    def drive() -> PolicyRun:
+    def drive() -> PolicyGenerator:
         assert isinstance(policy, Processor)
-        run = runtime.start(policy, *args, **kwargs)
-        try:
-            obs = yield
+        with prepare(policy.run(runtime, *args, **kwargs)) as run:
+            obs = yield run.signature
             while True:
                 obs = OverlayMapping(obs, add=runtime.start_tick())
                 try:
@@ -28,12 +24,8 @@ def start_policy(
                     return end.value
                 assert step is not None
                 obs = yield step
-        finally:
-            run.close()
 
-    driver = drive()
-    next(driver)
-    return cast(Generator[Step, Obs, PolicyEnd], driver)
+    return PolicyRun(drive())
 
 
 class DueAnswer(Answer):

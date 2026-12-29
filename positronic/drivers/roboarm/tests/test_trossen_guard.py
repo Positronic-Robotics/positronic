@@ -47,6 +47,7 @@ from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmi
 sk = pytest.importorskip('shared_kinematics')
 
 DESK = WorkspaceBox({BoxSide.DESK: Side('surface', (0.0, 0.0, 1.0), 0.0)})  # the desk top at the arm base
+NO_BOX_META = {roboarm_keys.GRIPPER_FORCE_CAP: None}  # the arm meta with no box and no gripper force cap
 # Joint 1 leans the arm forward from home: with no guard the gripper goes 7 cm below the desk top
 BELOW = np.array([0.0, 2.2, 1.178, 0.0, 0.0, 0.0])
 # Joint 1 lifts the arm back from home: the gripper stays 20 cm above the desk top
@@ -505,9 +506,9 @@ def test_the_arm_meta_carries_the_box_of_the_guard_with_the_base_pose_and_the_ha
     }
 
 
-def test_an_arm_with_no_box_sends_an_empty_arm_meta():
-    assert _arm_meta(Guard(box=None)) == {}
-    assert _arm_meta(None) == {}
+def test_an_arm_with_no_box_sends_an_arm_meta_with_no_box():
+    assert _arm_meta(Guard(box=None)) == NO_BOX_META
+    assert _arm_meta(None) == NO_BOX_META
 
 
 @dataclass
@@ -593,7 +594,7 @@ DESK_HASH = bounds_hash(shared_box(DESK).planes(), np.eye(4), DESK.touch_speed, 
 
 def test_a_set_bounds_call_at_rest_gives_the_arm_the_box_and_answers_the_hash_of_its_arm_meta(world):
     bench = _Bench(world, Guard(box=None)).at_rest()
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
     assert bench.set_bounds(DESK).result() == DESK_HASH
     assert bench.arm_meta[roboarm_keys.WORKSPACE_BOUNDS][roboarm_keys.BOUNDS_HASH] == DESK_HASH
     assert bench.report == GuardReport(dict.fromkeys(BoxSide, 0), 0, dict.fromkeys(BoxSide, 0.0), None)
@@ -657,7 +658,7 @@ def test_a_set_bounds_call_while_the_arm_moves_is_refused_and_changes_nothing(wo
     bench.run_for(6.0)
     with pytest.raises(RuntimeError, match='at rest'):
         refused.result()
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
     assert bench.report is None
     np.testing.assert_allclose(_held(bench.arm), BELOW, atol=1e-6)
 
@@ -671,7 +672,7 @@ def test_a_set_bounds_call_during_a_blocking_move_is_refused_and_changes_nothing
     assert move.result() is MoveStatus.ARRIVED
     with pytest.raises(RuntimeError, match='at rest'):
         refused.result()
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
 
 
 def test_a_set_bounds_call_after_a_blocking_move_waits_for_the_end_of_its_plan(world):
@@ -694,13 +695,13 @@ def test_a_set_bounds_call_during_the_travel_home_is_refused(world):
     bench.run_for(4.0)
     with pytest.raises(RuntimeError, match='travelled home'):
         refused.result()
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
 
 
 def test_a_set_bounds_call_with_no_box_turns_the_box_off_and_keeps_the_self_collision_clip(world):
     bench = _Bench(world, Guard(DESK)).at_rest()
     assert bench.set_bounds(None).result() is None
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
     bench.commands.push(command.JointPosition(BELOW))
     bench.run_for(6.0)
     np.testing.assert_allclose(_held(bench.arm), BELOW, atol=1e-6)
@@ -715,7 +716,7 @@ def test_with_no_guard_a_set_bounds_call_with_a_box_is_refused_and_one_with_none
     with pytest.raises(ValueError, match='needs a guard'):
         bench.set_bounds(DESK).result()
     assert bench.set_bounds(None).result() is None
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
 
 
 def test_each_arm_of_the_trossen_embodiment_takes_a_box_at_rest(monkeypatch: pytest.MonkeyPatch, world: pimm.World):
@@ -752,7 +753,7 @@ def test_a_set_bounds_call_while_the_link_is_down_answers_with_a_connection_erro
     bench.arm.raises = trossen_driver.trossen_arm.RuntimeError('Broken pipe')
     with pytest.raises(ConnectionError):
         bench.set_bounds(DESK).result()
-    assert bench.arm_meta == {}
+    assert bench.arm_meta == NO_BOX_META
 
 
 def test_a_set_bounds_call_while_a_stream_holds_one_pose_gives_the_arm_the_box(world):

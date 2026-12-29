@@ -1,7 +1,9 @@
+import os
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import BinaryIO
 
 import numpy as np
 import pyarrow as pa
@@ -11,7 +13,7 @@ from eval_vocabulary.episode import LEGACY_TIME_COLUMN, TIMELINE_METADATA_KEY
 
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.local_dataset import DiskEpisode, DiskEpisodeWriter
-from positronic.dataset.signal import Kind
+from positronic.dataset.signal import BackgroundFile, Kind
 from positronic.dataset.time import Time, TimeBounds, covering_grid
 from positronic.dataset.transforms.signals import Join, diff, norm
 from positronic.dataset.vector import (
@@ -373,6 +375,85 @@ class TestSignalWriterChunkWrite:
         assert not path.exists()
         with pytest.raises(RuntimeError, match='aborted'):
             writer.append(3, Time(**{RECORDED_TIME: 3}))
+
+
+class TestBackgroundFile:
+    BLOCKS = [bytes([i]) * 100_000 for i in range(20)]
+
+    @pytest.fixture
+    def pipe(self, tmp_path: Path) -> Iterator[tuple[Path, BinaryIO]]:
+        """A path whose writes stand still until the test reads or closes the other end."""
+        path = tmp_path / 'pipe'
+        os.mkfifo(path)
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), 'rb') as reader:
+            os.set_blocking(reader.fileno(), True)
+            yield path, reader
+
+    def test_write_returns_while_the_disk_stands_still_and_close_waits_for_every_byte(
+        self, pipe: tuple[Path, BinaryIO], chunk_writer: ThreadPoolExecutor
+    ):
+        path, reader = pipe
+        file = BackgroundFile(path)
+        for block in self.BLOCKS:
+            assert file.write(block) == len(block)
+        closing = chunk_writer.submit(file.close)
+        with pytest.raises(TimeoutError):
+            closing.result(timeout=0.2)
+
+        assert reader.read() == b''.join(self.BLOCKS)
+        closing.result(timeout=5)
+        file.raise_error()
+
+    def test_write_waits_while_the_limit_of_bytes_waits_for_the_disk(
+        self, pipe: tuple[Path, BinaryIO], chunk_writer: ThreadPoolExecutor
+    ):
+        path, reader = pipe
+        file = BackgroundFile(path, max_waiting_bytes=4 * len(self.BLOCKS[0]))
+        accepted = []
+
+        def write_all():
+            for block in self.BLOCKS:
+                file.write(block)
+                accepted.append(block)
+            file.close()
+
+        writing = chunk_writer.submit(write_all)
+        with pytest.raises(TimeoutError):
+            writing.result(timeout=0.5)
+        assert len(accepted) <= 4
+
+        assert reader.read() == b''.join(self.BLOCKS)
+        writing.result(timeout=5)
+
+    def test_a_write_after_a_seek_replaces_the_bytes_there(self, tmp_path: Path):
+        with BackgroundFile(tmp_path / 'file') as file:
+            file.write(b'size mdat')
+            file.seek(0)
+            file.write(b'1234')
+            assert file.tell() == 4
+            file.seek(9)
+            file.write(b' end')
+        assert (tmp_path / 'file').read_bytes() == b'1234 mdat end'
+
+    def test_a_file_with_no_write_leaves_no_file(self, tmp_path: Path):
+        BackgroundFile(tmp_path / 'file').close()
+        assert not (tmp_path / 'file').exists()
+
+    def test_a_failed_write_frees_a_write_that_waits_and_keeps_its_error(
+        self, pipe: tuple[Path, BinaryIO], chunk_writer: ThreadPoolExecutor
+    ):
+        path, reader = pipe
+        file = BackgroundFile(path, max_waiting_bytes=1)
+        file.write(self.BLOCKS[0])
+        waiting = chunk_writer.submit(file.write, self.BLOCKS[1])
+        with pytest.raises(TimeoutError):
+            waiting.result(timeout=0.2)
+
+        reader.close()
+        waiting.result(timeout=5)
+        file.close()
+        with pytest.raises(BrokenPipeError):
+            file.raise_error()
 
 
 class TestVectorInterface:

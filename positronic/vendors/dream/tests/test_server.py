@@ -518,7 +518,9 @@ def _send_until_uploaded(run, video: _UploadLog, sample: dict, index: int) -> li
         time.sleep(1 / dream.FPS)
 
 
-def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(start_server, model, gateway, tmp_path):
+def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(
+    start_server, model, gateway, tmp_path, statics
+):
     predicting, release = threading.Event(), threading.Event()
     observations = []
 
@@ -537,7 +539,7 @@ def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(s
     clock = [0]
     runtime = Executor(lambda: clock[0], simulated=False, charge=InferenceCharge.WALL)
     run = start_policy(runtime, RemotePolicy(wire.NAME, address))
-    session_id = runtime.metadata_snapshot()[policy_keys.SESSION_ID]
+    session_id = statics[policy_keys.SESSION_ID]
     cameras = (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)
     commands = []
     try:
@@ -585,7 +587,9 @@ def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(s
 
 
 @pytest.mark.parametrize('missed_sample', [None, 5])
-def test_video_keeps_arriving_while_dream_predicts_and_a_replan_discards_the_stale_chunk(start_server, missed_sample):
+def test_video_keeps_arriving_while_dream_predicts_and_a_replan_discards_the_stale_chunk(
+    start_server, missed_sample, statics
+):
     started, release = threading.Event(), threading.Event()
     requests = []
 
@@ -605,7 +609,7 @@ def test_video_keeps_arriving_while_dream_predicts_and_a_replan_discards_the_sta
     clock = [0]
     runtime = Executor(lambda: clock[0], simulated=False, charge=InferenceCharge.WALL)
     run = start_policy(runtime, RemotePolicy(wire.NAME, address))
-    session_id = runtime.metadata_snapshot()[policy_keys.SESSION_ID]
+    session_id = statics[policy_keys.SESSION_ID]
     try:
         for index in range(13):
             if index == missed_sample:

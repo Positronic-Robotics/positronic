@@ -88,6 +88,17 @@ def test_the_adapter_names_a_task_the_way_the_reset_token_does():
     }
 
 
+def test_the_trials_of_one_task_share_a_token_and_draw_nothing(listing: _Listing):
+    trials = robolab_cfg.benchmark.override(trial_count=2).instantiate().tasks()
+    adapter = RobolabDroidAdapter({})
+    scenes = [trial.prepare_args[eval_keys.SCENE] for trial in trials]
+
+    first, second, other, _ = [adapter.reset_token(scene) for scene in scenes]
+    assert first == second != other
+    assert adapter.reset_token({**scenes[0], eval_keys.SEED: 7}) == first
+    assert [adapter.reset_draw({**scene, eval_keys.SEED: 7}) for scene in scenes] == [None] * 4
+
+
 def test_the_reset_token_carries_an_episode_length_only_when_one_replaces_the_budget():
     adapter = RobolabDroidAdapter({keys.EXTERIOR_IMAGE: 'over_shoulder_left_camera'})
     params = {

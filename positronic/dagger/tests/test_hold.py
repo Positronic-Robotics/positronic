@@ -1,5 +1,6 @@
 import json
 from collections.abc import Sequence
+from contextlib import closing
 from typing import Any
 
 import numpy as np
@@ -20,13 +21,12 @@ from positronic.keys import (
     TARGET_EE_POSE,
     TARGET_GRIP,
 )
-from positronic.policy.base import Policy, PolicyEnd, Sample, Step
-from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURCE, NO_SOURCE
+from positronic.policy.base import Policy, PolicyEnd, PolicyGenerator, Runtime, Sample, Signature, Step, prepare
+from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURCE, NO_SOURCE, SHADOW
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind
 from positronic.policy.keys import OBS, TYPE
-from positronic.policy.needs import Needs, needs_entry
 from positronic.policy.tests.fakes import start_policy
 
 CHANNELS = (ROBOT_COMMAND, TARGET_GRIP)
@@ -95,6 +95,8 @@ def _held_steps(
     manager: Sequence[dict[str, Any]],
     observations: Sequence[dict[str, Any]],
     step_limits: dict[str | None, StepLimit] | None = None,
+    *,
+    shadow_base: bool = True,
 ) -> list[Step]:
     """The steps of a ``SwitchHold`` of a ``Dagger`` of ``base`` and ``manager``, one for each of ``observations``, with
     the step limit ``LIMIT`` on the one arm unless ``step_limits`` gives others. ``manager`` gives the commands of each
@@ -102,7 +104,8 @@ def _held_steps(
     base = Source(base, meta=POSE_FRAMES) if isinstance(base, Sequence) else base
     limits: dict[str | None, StepLimit] = {None: LIMIT} if step_limits is None else step_limits
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = start_policy(runtime, SwitchHold(Dagger(base, Source(manager, meta=POSE_FRAMES)), CHANNELS, limits))
+    policy = Dagger(base, Source(manager, meta=POSE_FRAMES), shadow_base=shadow_base)
+    run = start_policy(runtime, SwitchHold(policy, CHANNELS, limits))
     try:
         return [_send(run, obs) for obs in observations]
     finally:
@@ -129,11 +132,16 @@ def _events(steps: list[Step]) -> dict[int, list[dict[str, str]]]:
     return {i: json.loads(step.outputs[CONTROL_EVENT]) for i, step in enumerate(steps) if CONTROL_EVENT in step.outputs}
 
 
-def test_after_hand_back_the_rig_keeps_the_last_commands_until_the_base_is_within_the_step_limit_of_the_arm():
+@pytest.mark.parametrize('shadow_base', [True, False])
+def test_handback_holds_until_the_base_target_is_within_the_step_limit(shadow_base: bool):
     teleop = {ROBOT_COMMAND: _joints(1.0, 1.0)}
     at_teleop, near_base = {_Q: [1.0, 1.0]}, {_Q: [0.03, 0.0]}
     observations = [{_Q: [0.0, 0.0]}, at_teleop, at_teleop, at_teleop, at_teleop, near_base]
-    steps = _held_steps([{ROBOT_COMMAND: _joints(0.0, 0.0)}], [{}, teleop, teleop, {}], observations)
+    steps = _held_steps(
+        [{ROBOT_COMMAND: _joints(0.0, 0.0)}], [{}, teleop, teleop, {}], observations, shadow_base=shadow_base
+    )
+    for step in steps[1:3]:
+        assert any(name.startswith(f'{SHADOW}.{B}.{ROBOT_COMMAND}') for name in step.outputs) is shadow_base
 
     np.testing.assert_allclose(_rig_joints(steps), [[0, 0], [1, 1], [1, 1], [1, 1], [1, 1], [0, 0]])
     assert _sources(steps) == [B, M, M, NO_SOURCE, NO_SOURCE, B]
@@ -381,6 +389,20 @@ def test_a_delta_of_the_base_in_an_earlier_step_does_not_hold_the_rig_after_hand
     assert _sources(steps) == [B, M, M, B]
 
 
+def test_the_hold_forwards_its_policy_first_yield():
+    initial = Signature(required=(GRIP,))
+
+    class Wrapped(Policy):
+        def run(self, runtime: Runtime) -> PolicyGenerator:
+            yield initial
+            return PolicyEnd.COMPLETE
+
+    policy = SwitchHold(Wrapped(), CHANNELS, {None: LIMIT})
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with prepare(policy.run(runtime)) as run:
+            assert run.signature is initial
+
+
 def test_the_hold_ends_with_the_end_of_its_policy_and_closes_its_run():
     base, manager = Source([{ROBOT_COMMAND: _joints(0.0, 0.0)}], returns_at=1), Source([{}])
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
@@ -438,12 +460,6 @@ def test_an_end_of_the_base_during_an_intervention_ends_the_rollout_at_the_hand_
 def test_the_hold_states_the_metadata_of_its_policy():
     policy = Dagger(Source([{}], meta={TYPE: 'model'}), Source([{}], meta={TYPE: 'teleop'}))
     assert SwitchHold(policy, CHANNELS, {}).meta() == policy.meta()
-
-
-def test_a_hold_of_a_base_that_pauses_while_it_does_not_drive_is_refused():
-    base = Source([{}], meta=needs_entry(Needs(pause_while_not_driving=True)))
-    with pytest.raises(ValueError, match=f"does not support a source that pauses while it does not drive: \\['{B}'\\]"):
-        SwitchHold(Dagger(base, Source([{}])), CHANNELS, {})
 
 
 @pytest.mark.parametrize(

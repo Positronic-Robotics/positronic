@@ -33,6 +33,7 @@ from pimm.logging import LogEvery
 from positronic import geom
 from positronic.drivers import vendor_import
 from positronic.drivers.faults import DeviceFault
+from positronic.drivers.gripper.force_cap import capped_finger_step, checked_gripper_force_cap
 from positronic.drivers.utils import (
     CommandReceipt,
     DriverRun,
@@ -173,10 +174,12 @@ class _Arm(DriverRun[command.CommandType]):
         base_pose: geom.Transform3D,
         stops: StopRule,
         pace: PaceLimits,
+        gripper_force_cap_n: pimm.SignalReceiver[float | None],
         guard: TrossenGuard | None = None,
         follow: FollowTuning = DEFAULT_FOLLOW,
     ):
         super().__init__(sync_move, async_move, should_stop, clock, hz=_HZ)
+        self._gripper_force_cap_input = gripper_force_cap_n
         self._follow_tuning = follow
         self._follow: PoseFollow | None = None  # None while no stream of Cartesian targets runs
         self._stops = stops
@@ -208,6 +211,8 @@ class _Arm(DriverRun[command.CommandType]):
         # The finger travel that grip is normalized against
         self._grip_closed = float(limits[_GRIPPER_JOINT].position_min)
         self._grip_travel = self._pace.grip_open - self._grip_closed
+        self._closing_sign = float(np.sign(self._grip_closed - self._pace.grip_open))
+        self.gripper_force_cap_n: float | None = None  # the cap in force, in N, from the first take of requests
         tolerance = np.array([limits[i].position_tolerance for i in range(_ARM_JOINTS)])
         self._arrived_tol = float(np.min(tolerance) * _ARRIVED_SHARE)
         # What a delta still owes: a delta is consumed once, and its travel takes more than the one step a
@@ -433,13 +438,16 @@ class _Arm(DriverRun[command.CommandType]):
         return _Ease.RAISES
 
     def advance(self) -> None:
-        """Move the setpoint one tick's travel towards what was last asked for, fingers included.
+        """Move the setpoint one tick's travel towards what was last asked for, fingers included. At the gripper force
+        cap, the finger setpoint stops where it is in a close; an open moves it.
 
         A move the firmware is planning owns the setpoint until it arrives: it is making its own trajectory
         there, and a setpoint moved under it would be a new move every tick. Once its time is over, the setpoint
         rises where a pad presses with more than the press cap.
         """
-        finger = self._pace.finger_step(self._finger_target, self._grip_metres(self._grip_wanted))
+        step = self._pace.finger_step(self._finger_target, self._grip_metres(self._grip_wanted))
+        effort = float(self._output.joint.gripper.effort)
+        finger = capped_finger_step(self._finger_target, step, self._closing_sign, effort, self.gripper_force_cap_n)
         if finger != self._finger_target:
             self._finger_target, self._grip_unsent = finger, True
         weight = np.asarray(self._output.joint.arm.compensation_efforts, dtype=np.float64)
@@ -695,7 +703,9 @@ class _Arm(DriverRun[command.CommandType]):
             yield from self.taking_control(until=deadline)
 
     def take_requests(self) -> _Requests:
-        """Take this tick's requests for the fingers and the arm, and put the grip on the finger setpoint."""
+        """Take this tick's gripper force cap and requests for the fingers and the arm, and put the grip on the finger
+        setpoint."""
+        self.gripper_force_cap_n = checked_gripper_force_cap(self._gripper_force_cap_input.value)
         # `advance` walks the finger setpoint to the grip, by what the finger drive may travel in a tick
         reading = self._grip_at(self._output.joint.gripper.position)
         if (grip := grip_setpoint(self.fingers, reading, self.clock.now())) is not None:
@@ -953,7 +963,9 @@ class _Arm(DriverRun[command.CommandType]):
         if self._guard is not None:
             self._guard.record_depth(self.q, self._gripper.measured(self.clock.now()))
         report = None if self._guard is None else self._guard.report
-        self.state.encode(self.q, velocities, self._base_pose * self.ee_pose, status, report, self.temperatures)
+        effort = float(self._output.joint.gripper.effort)
+        pose = self._base_pose * self.ee_pose
+        self.state.encode(self.q, velocities, pose, status, report, self.temperatures, effort)
         self.out.emit(self.state)
         self.grip_out.emit(self._grip_at(self._output.joint.gripper.position))
         if self._sent is not None:
@@ -990,7 +1002,7 @@ class Robot(ParkingArm):
 
     ``base_pose`` places the arm base in the world frame, so that a bimanual embodiment mounts both arms in one frame.
     The gripper shares the arm's controller, so this driver carries the ``grip``/``target_grip``/``sync_grip`` ports.
-    ``arm_meta`` carries the workspace box of the guard, or an empty dict for no box.
+    ``arm_meta`` carries the gripper force cap in force, and the workspace box of the guard where it has one.
 
     The arm parks at rest before it goes idle: at the end of a run, after ``park_after_idle_s`` with no command, for a
     motor at a stop level of ``heat_limits``, and for ``power_off``.
@@ -1007,6 +1019,7 @@ class Robot(ParkingArm):
         heat_limits: HeatLimits = DEFAULT_HEAT_LIMITS,
         pace: PaceLimits = DEFAULT_PACE_LIMITS,
         follow: FollowTuning = DEFAULT_FOLLOW,
+        gripper_force_cap_n: float | None = None,
         connect: Callable[[str], Any] = _connect,
     ) -> None:
         """
@@ -1029,6 +1042,11 @@ class Robot(ParkingArm):
         :param pace: The speed of a streamed setpoint and of a planned move, and how the fingers brake short of open.
         :param follow: How the arm follows a streamed Cartesian target, holds at the edge of reach, and turns to
             the IK answer in another posture. A turn moves no joint faster than ``pace`` allows.
+        :param gripper_force_cap_n: The cap in newtons on the gripper effort that a close pushes with, until the
+            ``gripper_force_cap_n`` input carries another cap. Where the controller reports that effort at the cap
+            or above, the finger setpoint stops closing and holds where it is. An open is never held. The cap acts
+            on the reading of the last tick, so a close can pass it by one finger step. None or 0 sets no cap: the
+            controller pushes up to its own effort limit. The arm meta carries the cap in force.
         :param connect: ``ip -> TrossenArmDriver`` factory; the fake-mode smoke injects ``_FakeTrossen``.
         """
         self._ip = ip
@@ -1067,6 +1085,11 @@ class Robot(ParkingArm):
         self._stops = StopRule(words, heat_limits, self.power_off, Overheat)
         # Gives the guard a box at rest, or no box for None, and answers the hash that the arm meta carries
         self.set_bounds = pimm.calls.ControlSystemHandler[WorkspaceBox | None, str | None](self)
+        # Read on each tick that the arm takes requests. None or 0 sets no cap
+        self.gripper_force_cap_n = pimm.DefaultingReceiver[float | None](
+            self, default=checked_gripper_force_cap(gripper_force_cap_n)
+        )
+        self._meta_cap_n: float | None = None  # the gripper force cap in the last arm meta
 
     @property
     def base_pose(self) -> geom.Transform3D:
@@ -1116,6 +1139,7 @@ class Robot(ParkingArm):
                     self._base_pose,
                     self._stops,
                     self._pace,
+                    self.gripper_force_cap_n,
                     guard,
                     self._follow_tuning,
                 )
@@ -1125,7 +1149,7 @@ class Robot(ParkingArm):
                     call.set_exception(exc)
                 raise
             self.robot_meta.emit(bundled_trossen_model())
-            self._emit_arm_meta(guard)
+            self._emit_arm_meta(arm, guard)
             end = yield from serve_then_park(
                 self._serve(arm, guard, asked, should_stop),
                 lambda stop: self._park(arm, stop, should_stop),
@@ -1192,9 +1216,12 @@ class Robot(ParkingArm):
             )
         )
 
-    def _emit_arm_meta(self, guard: TrossenGuard | None) -> None:
-        box = None if guard is None else guard.bounds_meta
-        self.arm_meta.emit({} if box is None else {roboarm_keys.WORKSPACE_BOUNDS: box})
+    def _emit_arm_meta(self, arm: _Arm, guard: TrossenGuard | None) -> None:
+        self._meta_cap_n = arm.gripper_force_cap_n
+        meta: dict[str, Any] = {roboarm_keys.GRIPPER_FORCE_CAP: self._meta_cap_n}
+        if guard is not None and (box := guard.bounds_meta) is not None:
+            meta[roboarm_keys.WORKSPACE_BOUNDS] = box
+        self.arm_meta.emit(meta)
 
     def _set_bounds(
         self, arm: _Arm, guard: TrossenGuard | None, call: pimm.calls.Call[WorkspaceBox | None, str | None]
@@ -1211,7 +1238,7 @@ class Robot(ParkingArm):
             refuse_box_while_moving(arm.rest_s(), moving=moving)
             if guard is not None:
                 guard.set_box(box)
-            self._emit_arm_meta(guard)
+            self._emit_arm_meta(arm, guard)
             call.set_result(None if guard is None else guard.box_hash)
 
     def _opening(self, arm: _Arm) -> Iterator[pimm.Command]:
@@ -1272,6 +1299,8 @@ class Robot(ParkingArm):
                     arm.settle()
                 else:
                     grip, request, _ = requests = arm.take_requests()
+                    if arm.gripper_force_cap_n != self._meta_cap_n:
+                        self._emit_arm_meta(arm, guard)
                     park_on, now = self.idle_park_on.value, arm.clock.now()
                     if parking.stop_on_request(park_on, grip, request, arm.idle, now) is ParkTick.STOPPED:
                         arm.hold()
@@ -1345,6 +1374,7 @@ class _FakeTrossen:
         self.goal_times: list[float] = []
         self.gripper_goals: list[float] = []
         self._gripper_goal: float | None = None
+        self.gripper_effort = 0.0  # in N, along the finger joint
         self.cleaned_up = False
 
     def configure(self, model: Any, end_effector: Any, serv_ip: str, clear_error: bool, timeout: float = 20.0):
@@ -1378,7 +1408,7 @@ class _FakeTrossen:
             velocities=self._velocity[:_ARM_JOINTS].copy(),
             compensation_efforts=self.compensation_efforts.copy(),
         )
-        gripper = SimpleNamespace(position=float(self._position[_GRIPPER_JOINT]))
+        gripper = SimpleNamespace(position=float(self._position[_GRIPPER_JOINT]), effort=self.gripper_effort)
         motors = SimpleNamespace(
             rotor_temperatures=self.rotor_temperatures.copy(), driver_temperatures=self.driver_temperatures.copy()
         )

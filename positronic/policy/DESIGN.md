@@ -157,8 +157,8 @@ One algorithm may drive several robots at once.
   together with the time it wants to be called next.
 - Several runs of the same definition can exist independently, each remembering
   its own episode.
-- The runtime starts a run and prepares it to receive input. Each resumption
-  supplies an input and gets an output back.
+- A parent can delegate to the generator with `yield from` or prepare it
+  to send inputs and receive outputs itself.
 - The framework receives a complete policy definition, creates one runtime per
   episode, and starts the policy. The definition resolves its own dependencies;
   inner runs share the runtime and receive their dependencies explicitly.
@@ -231,7 +231,7 @@ real latency.
 - Submitted functions must not mutate the run's episode state. Their inputs
   must also remain unchanged until the call finishes. The framework does not
   enforce this restriction; callers must copy buffers they need to reuse.
-- A submitted function may call `runtime.record` but no other runtime method.
+- Submitted functions inherit the telemetry context but must not call runtime methods.
 - Submission returns an answer handle. The run can check it without waiting
   when it next has control. Reading a result before it is available on the
   episode clock raises an error.
@@ -299,8 +299,8 @@ its run directly.
 
 A processor reports metadata about its definition, and writes episode values with
 `runtime.set_metadata(name, value)`. Each write copies its input and replaces the named value.
-It appends values to series of the episode with `runtime.record(name, value)`, as
-[Recording and logging](#recording-and-logging) says.
+For diagnostics, `telemetry.append(name, value)` appends to an episode series and `telemetry.set_static(name, value)`
+replaces a scoped static value. See [Recording and logging](#recording-and-logging).
 
 ### Remote policies
 
@@ -365,9 +365,10 @@ Writing is synchronous and may slow execution. An episode's answer waits for rec
 The harness stores episode metadata with the policy definition metadata before policy cleanup.
 
 A run, or a function that it submitted, appends a value to a series of the episode with
-`runtime.record(name, value)`. The call returns at once on any thread. A value is a number, a bool, a str, bytes, a
-numeric array of one dimension and one length per series, or a flat mapping of those, which makes one series for
-each key. The harness records the series as `policy.log.<name>`, with the timelines of a policy output, stamped at
+`telemetry.append(name, value)`. The harness binds the episode log while running the policy. Without a
+recorder the call does nothing. A value is a number that fits 64 bits, a bool, a str, bytes, a numeric array
+of one dimension and one length per series, or a flat mapping of at most 64 such values, one series per key.
+The harness records the series as `policy.log.<name>`, with the timelines of a policy output, stamped at
 the call. A selector source adds its name: `policy.log.<source>.<name>`. A component names its series by its role,
 and records its own values. `RemotePolicy` and `RoboarenaPolicy` record each call under `call.`: its timing, the
 answer as the wire carried it, and a digest of the request ([call records](../offboard/README.md#call-records)).
@@ -376,16 +377,25 @@ time of its first step, the chunk length, and each numeric command value of the 
 its steps, made flat, with the step count of the first chunk of the run. An output name is not `log` and does not
 start with `log.`.
 
-The log is best effort, and it adds no failure path. The runtime queues a bounded number of bytes, and a full queue
-drops the new value. The harness moves the queued values into the recording on its control thread, for a bounded
-time in each pass of its loop, and moves the rest at the episode end. The log rejects a value of another type, such
-as an image, and a value that the recording refuses, such as an array of a new length. The static items
-`policy_log.dropped` and `policy_log.rejected` count both by series, and `policy_log.version` is the version of the
-names and timelines of the log. A value that a call records after the recording closed is lost.
+Series are best effort by default. A full queue drops new samples. The log rejects unsupported values and
+samples the writer refuses. `policy_log.dropped` and `policy_log.rejected` count these by series.
+`policy_log.version` identifies the names and timelines of the log.
 
-Timing is part of logging: framework spans cover processor resumptions, codecs,
-and submitted jobs, with parent-child links. The outermost processor span times
-the whole policy call; suspended generators keep no span open. Background jobs
+Use `telemetry.append(name, value, lossless=True)` when a missing sample would invalidate the recording.
+Use one mode per series. Mixing modes or rejecting a lossless sample fails the recording. Lossless samples
+queue without a byte limit. Each pass of the control loop writes all pending lossless samples first, then
+uses any remaining time for best-effort samples. Writes can delay the next step. Episode end drains both
+queues. After close, best-effort samples are lost and lossless appends raise.
+
+`telemetry.set_static(name, value)` replaces the value under that name without a timestamp or an event queue.
+Do not mutate a published value. The harness includes these values in `inference.policy`. When profiling
+without a dataset writer, the episode log ignores series but retains static values for the episode span.
+It takes the final snapshot before cleanup, so publish updates as the run progresses, not only in `finally`.
+Static telemetry does not declare requirements or pose frames.
+
+Profiling is independent of recording. Spans cover instrumented processor resumptions, codecs and
+submitted jobs, with parent-child links. A scope identifies the same computation across resumptions;
+each resumption gets a separate span. Suspended generators keep no span open. Background jobs
 remain children of the call that submitted them. These are wall-clock timings,
 independent of simulation charging. Parent durations include synchronous children
 and should not be added to them.
@@ -415,50 +425,64 @@ class PolicyEnd(StrEnum):
     GIVE_UP = 'give_up'
 
 
-# Keep input first in both Processor and ProcessorRun.
-ReturnT = TypeVar('ReturnT', default=Any)
-ProcessorRun = TypeAliasType(
-    'ProcessorRun', Generator[OutputT | None, InputT, ReturnT],
-    type_params=(InputT, OutputT, ReturnT),
-)
+# Input, output and final result, in that order.
+PolicyGenerator = ProcessorGenerator[Obs, Step, PolicyEnd]
 PolicyRun = ProcessorRun[Obs, Step, PolicyEnd]
 ```
 
-The runtime primes a generator to its first yield, which must be `None`.
-After that, sending an input returns its next output. A policy run must yield
-a step for each observation, or return its `PolicyEnd`.
+`policy.run(runtime)` returns a native `PolicyGenerator`. Its first yield is a `Signature` or `None`.
+Each observation then produces a `Step` or ends the run with a `PolicyEnd`. Delegate the entire exchange
+with `return (yield from child.run(runtime))`.
 
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
 processors. The harness records each outermost output under `policy.<name>`, timestamped at the decision
 before commands are emitted. The `policy.` prefix is reserved for these outputs and the policy log in recordings.
-A value that only the episode reads goes to `runtime.record`.
+For diagnostics that no processor reads, use `telemetry.append` for a timestamped series or
+`telemetry.set_static` for one value per episode.
 An output whose value is a mapping fails the step.
 Codecs decode commands, including empty ones, while
 preserving outputs and the requested wake-up time.
 
+### Preparing a child from its signature
+
+To drive a child, enter `with prepare(child.run(runtime)) as run:`. Entry reads the first yield into
+`run.signature`. A bare `obs = yield` leaves input selection to the parent; `obs = yield Signature()`
+selects nothing. `run.signature.resolve(offered)` rejects missing required names and selects the requested
+names the parent offers, without reading values. The parent chooses which optional inputs to supply and
+how to produce them. The harness checks [declared needs](docs/needs.md) independently.
+
+The prepared `PolicyRun` exposes the generator's `send`, `throw` and `close` methods. `run.send(obs)`
+returns a `Step` or raises `StopIteration` with the final `PolicyEnd` in `value`.
+
+To delegate after preparation, use `result, obs = yield from run.delegate(obs)`. This sends the current
+observation first, forwards steps, exceptions and closure, and returns the child's result together with the
+last observation sent to it. The next child can act on that same observation without an extra decision.
+A prepared run itself is not iterable: `yield from run` cannot accidentally send `None` to a primed child.
+
+Finish submitted work that uses the run before closing it. `prepare` closes the run on exit. A caller that
+manages cleanup separately can construct `PolicyRun(generator)` directly and must close it.
+
 ### Selectors
 
 A selector runs named sources on each observation, and a pick rule names the source that drives.
-`Selector(*sources, pick=...)` in [selector.py](selector.py) is the loop. Each `Source(name, role, policy)` has a role:
+`Selector(*sources, pick=...)` in [selector.py](selector.py) is the loop. Each `Source` has a role:
 
-- The loop calls each `helper` before each `driver`. The end of a helper ends the run at once.
+- Within each group of calls, helpers run before drivers. The end of a helper ends the run at once.
 - The loop does not call a `driver` after its end. Its end ends the run at the first step where no helper drives.
 
-`pick` gets the step of each source that has not ended, by name. It returns the name of the source that drives,
-and the rig gets the commands of that source. Or it returns a `Mix` of two sources and a weight,
-and the rig gets the mixed commands. A rule cannot change the order or the ends.
+By default, the selector advances each live source before `pick`. A `Source(name, role, policy, shadow=False)`
+advances only when selected, so `pick` does not see its step. The rule returns a source name or a `Mix` of two
+sources and a weight. Only a nonzero share selects a source.
 To make a selector, write a pick rule: [examples/confidence_gate.py](examples/confidence_gate.py).
 
 `Dagger(base, manager)` is a selector of a `base` driver and a `manager` helper.
 Its rule is "the manager drives when it sends commands".
-A manager that only holds the robot at its last target sends that target with the field `hold` (`dagger.HOLD`) set
-to true. `Dagger` moves the field to the outputs of the manager, so the record keeps it as `manager.hold`, and the
-DAgger reader counts that step as no correction.
 `--policy=.dagger` runs the configured `base` and `manager` policies on the same observations.
 The defaults are a remote model and the local teleop service. Use `--policy.base.address.host`
 to select a model host and `--policy.manager` to select a different manager.
-The selector asks for the earlier child deadline and advances both policies on each observation.
+By default both policies advance and the earlier deadline wins. `Dagger(base, manager, shadow_base=False)`
+suspends the base while the manager drives. Only the manager contributes a deadline then.
 Any manager command selects the manager for the whole robot. To keep control between replies,
 the manager must emit a command on each step, including early wakeups. The teleop client uses
 `HoldLatestCommands` for this. A channel omitted by the selected policy receives no new target.
@@ -520,7 +544,7 @@ class Answer(ABC, Generic[T]):
 ### The runtime
 
 The harness scopes the rollout's discard signal to the call that starts the policy. Direct callers can
-wrap `runtime.start(policy)` in `with cancel_opening_if(discarded):` from `positronic.utils.opening`.
+wrap `PolicyRun(generator)` in `with cancel_opening_if(discarded):` from `positronic.utils.opening`.
 During startup, nested policies share that recording's signal. A startup wait can obtain it with
 `opening_cancellation()`. The signal expires when the policy first yields or startup raises.
 
@@ -530,13 +554,6 @@ Add `executor.start_tick()` to each outer observation for its decision time and 
 # One runtime shared by the runs in an episode.
 class Runtime(ABC):
     def set_metadata(self, name: str, value: Any) -> None: ...
-
-    # Append a value to the episode's series `name`. Any thread may call it.
-    def record(self, name: str, value: Any) -> None: ...
-
-    def start(
-        self, processor: Processor[InputT, OutputT, ReturnT], /, *args: Any, **kwargs: Any
-    ) -> ProcessorRun[InputT, OutputT, ReturnT]: ...
 
     def submit(
         self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
@@ -549,7 +566,7 @@ class Runtime(ABC):
 
 ```python
 class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
-    def run(self, runtime: Runtime, *args: Any, **kwargs: Any) -> ProcessorRun[InputT, OutputT, ReturnT]: ...
+    def run(self, runtime: Runtime, *args: Any, **kwargs: Any) -> ProcessorGenerator[InputT, OutputT, ReturnT]: ...
 
     def meta(self) -> dict[str, Any]: ...
 
@@ -566,12 +583,12 @@ name, version, and plain-data constructor arguments; compositions contain nested
 A minimal policy yields no commands and asks to be called in 100 ms:
 
 ```python
-from positronic.policy.base import Policy, PolicyRun, Runtime, Step
+from positronic.policy.base import Policy, PolicyGenerator, Runtime, Step
 from positronic.policy.keys import OBS
 
 
 class Hold(Policy):
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         obs = yield
         while True:
             obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
@@ -594,7 +611,7 @@ class Codec:
 `encode` and the wrapped function receive read-only mappings, not private dictionaries. A codec can return
 its input or a lazy view of it. Materialize a dictionary only where needed, for example at serialization.
 
-For example, `runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20)), infer)`
+For example, priming `Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20)).run(runtime, infer)`
 passes the inference callable into the scheduler, and the scheduler's live run
 into `TrajectoryPlayer`. The caller sends observations to the returned run.
 

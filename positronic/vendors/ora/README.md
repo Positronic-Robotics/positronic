@@ -50,7 +50,7 @@ kinematics. An arm that Ora's kinematics finds still in a chunk keeps the joints
 A session picks the rig with the `rig` query parameter, for example `ws://<host>:<port>/api/v1/session?rig=yam`.
 Each command sets a default.
 
-| `rig` | Model frames (top, wrists), height x width | Frames the client sends | Arm-base height | IK continuity | Decode settings | After Ora's done | Stalled arm or fast base turn |
+| `rig` | Model frames (top, wrists), height x width | Frames the client sends | Arm-base height | IK continuity | Decode settings | After Ora's done | Stalled arm, fast base turn or swing |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | `abc_sim` | 450x600, 450x600, 450x600 | 600x450 | 0.75 m | 0.3 | Ora's sim preset: text 0.0, actions 0.05 | hold | plays on |
 | `yam` | 320x512 (top rows), 200x320, 200x320 | 640x480 | 0.75 m | 0.3 | Ora's real preset: text 0.1, actions 0.6 | end | ends the run |
@@ -97,6 +97,13 @@ renders ABC's own cameras at 600x450. The `.sim.amazon_abc` eval renders a ZED X
   `--model.base_speed_rad_s` and `--model.base_speed_seconds` set. An arm that Ora moves over its own base folds and
   turns in this way, and it follows its targets, so it does not stall. The reply is a row that holds the last targets
   of both arms, with `end` set to `give_up`, and each later request gets the same row.
+- When an arm swings between two places on a real rig, the server holds both arms for one chunk. An arm swings when 6
+  chunks in a row each go back on the chunk before, and each moves the joints of the arm by more than 0.05 rad.
+  A chunk goes back when the cosine of its angle to the chunk before is below -0.7. `--model.swing_reversals`,
+  `--model.swing_step_rad` and `--model.swing_reversal_cos` set these limits. Ora plans a chunk from the pose at the
+  start of the chunk before it. In a swing it leaves out the motion of that chunk, so odd and even chunks go to two
+  places. After the hold, the pose that Ora saw is the last target. The server holds 2 swings in a run
+  (`--model.swings_held`). The next swing ends the run, as a fast base turn does.
 - The end of the session closes the Ora episode, if Ora has not closed it, and the kinematics session.
 
 ## Timing

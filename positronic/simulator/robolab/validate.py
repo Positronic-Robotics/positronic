@@ -50,7 +50,7 @@ def token(cameras: str) -> dict:
 
 def reset(env: RobolabEnv, token: dict) -> dict:
     """Reset the env under validation and report its one slot's frame: these checks drive a single scene."""
-    return protocol.slot_frame(env.reset(token), 0)
+    return protocol.slot_frame(env.reset(token, {}), 0)
 
 
 def step(env: RobolabEnv, action: dict) -> dict:

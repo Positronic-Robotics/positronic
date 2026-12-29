@@ -10,12 +10,13 @@ import numpy as np
 from positronic_model_server.spec import ARGS, NAME, VERSION, component, sequence
 
 from positronic import keys as obs_keys
+from positronic import telemetry
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Get
 from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.drivers.roboarm import RobotStatus
 from positronic.policy import keys as policy_keys
 from positronic.policy import training
-from positronic.policy.base import Obs, Policy, PolicyRun, Processor, Runtime, Step
+from positronic.policy.base import Obs, Policy, PolicyGenerator, PolicyRun, Processor, Runtime, Step
 from positronic.policy.codecs import (
     ACTION,
     TASK_FIELD,
@@ -44,6 +45,19 @@ from positronic.utils.lazy import OverlayMapping
 
 BIMANUAL_JOINTS_ACTION = 'bimanual_joints_action'
 BIMANUAL_CARTESIAN_ACTION = 'bimanual_cartesian_action'
+
+
+def without_legacy_defaults(meta: dict[str, Any]) -> dict[str, Any]:
+    """Discard only empty requirements from published server and stack metadata, never an active requirement."""
+    needs = meta.get(policy_keys.NEEDS)
+    if not isinstance(needs, dict):
+        return meta
+    needs = needs.copy()
+    if needs.get('helpers') == []:
+        del needs['helpers']
+    if needs.get('pause_while_not_driving') is False:
+        del needs['pause_while_not_driving']
+    return {**meta, policy_keys.NEEDS: needs}
 
 
 def value_only_stack(stack: Processor) -> Processor:
@@ -109,7 +123,8 @@ class PauseOnUnavailable(Policy):
             RobotStatus(value) is RobotStatus.AVAILABLE for name, value in obs.items() if obs_keys.is_robot_status(name)
         )
 
-    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
+    @telemetry.instrument(profile=telemetry.Level.STEP)
+    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyGenerator:
         obs = yield
         while True:
             if self._arms_available(obs):
@@ -283,7 +298,8 @@ class RTCScheduleV1(Policy):
             RTCSchedule(fps, call_after_sec, ConstantDuration()),
         )
 
-    def run(self, runtime: Runtime, infer: Callable[[Obs], Any]) -> PolicyRun:
+    @telemetry.instrument(profile=telemetry.Level.STEP)
+    def run(self, runtime: Runtime, infer: Callable[[Obs], Any]) -> PolicyGenerator:
         duration = self._latency_estimate.run()
         measured: float | None = None
         estimated = 0.0

@@ -8,9 +8,9 @@ from threading import Event
 from attr import asdict
 from positronic_model_server.spec import ARGS, NAME, VERSION
 
-from positronic import keys
+from positronic import keys, telemetry
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
+from positronic.policy.base import Obs, Policy, PolicyGenerator, Runtime, Step
 from positronic.policy.codecs import EncodeVideo, ResizeMode, TransformImages
 from positronic.policy.executor import ExecutionRuntime, report_server_time
 from positronic.policy.keys import OBS
@@ -46,7 +46,8 @@ class DreamStream(Policy):
     def meta(self) -> dict:
         return {policy_keys.ACTION_FPS: dream.FPS, **observations_entry(CAMERAS)}
 
-    def run(self, runtime: Runtime, infer: Callable[[Obs], list[dict] | None]) -> PolicyRun:
+    @telemetry.instrument(profile=telemetry.Level.STEP)
+    def run(self, runtime: Runtime, infer: Callable[[Obs], list[dict] | None]) -> PolicyGenerator:
         paths = [[name] for name in CAMERAS]
         encode = TransformImages(*dream.UPLOAD_SIZE, mode=ResizeMode.BOUND, paths=paths) | EncodeVideo(
             paths, bitrate=self._bitrate, fps=dream.VIDEO_FPS

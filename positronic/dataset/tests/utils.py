@@ -1,6 +1,10 @@
+import fcntl
 import gc
+import signal
+import sys
 import threading
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, cast
 
@@ -114,6 +118,23 @@ def hold_parquet_writes(monkeypatch: pytest.MonkeyPatch) -> tuple[threading.Even
 
     monkeypatch.setattr(pq.ParquetWriter, 'write_table', held)
     return started, release
+
+
+NEEDS_FILE_LEASES = pytest.mark.skipif(sys.platform != 'linux', reason='A file lease is a Linux interface')
+
+
+@contextmanager
+def file_that_stands_still(path: Path) -> Iterator[None]:
+    """Create ``path`` and make the next open of it wait until this block ends, as on a disk that stands still.
+
+    The kernel ends the wait itself after ``/proc/sys/fs/lease-break-time``, 45 s by default.
+    """
+    assert sys.platform == 'linux'
+    with path.open('wb') as file:
+        # In place of SIGIO, whose default action ends the process.
+        fcntl.fcntl(file, fcntl.F_SETSIG, signal.SIGURG)
+        fcntl.fcntl(file, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+        yield
 
 
 class InMemoryS3:

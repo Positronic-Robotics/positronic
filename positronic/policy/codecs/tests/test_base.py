@@ -439,10 +439,10 @@ class TestCodecComposition:
 
     @pytest.mark.parametrize('compose', [operator.or_, operator.and_], ids=['|', '&'])
     def test_the_needs_of_both_codecs_join(self, compose: Callable[[Codec, Codec], Codec]):
-        wrist = Metadata(needs_entry(Needs(observations=(obs_keys.WRIST_IMAGE, obs_keys.TASK), helpers=('manager',))))
+        wrist = Metadata(needs_entry(Needs(observations=(obs_keys.WRIST_IMAGE, obs_keys.TASK))))
         exterior = Metadata(needs_entry(Needs(observations=(obs_keys.EXTERIOR_IMAGE, obs_keys.TASK))))
         assert stated_needs(compose(wrist, exterior).meta) == Needs(
-            observations=(obs_keys.WRIST_IMAGE, obs_keys.TASK, obs_keys.EXTERIOR_IMAGE), helpers=('manager',)
+            observations=(obs_keys.WRIST_IMAGE, obs_keys.TASK, obs_keys.EXTERIOR_IMAGE)
         )
 
     def test_two_frame_codecs_refuse_to_advertise_one_frame(self):

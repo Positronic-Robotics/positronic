@@ -44,7 +44,6 @@ class RobolabAdapter(WireCommandAdapter):
         ]
 
     def _reset_token(self, params: dict[str, Any]) -> Any:
-        # No seed rides the token: RoboLab's eval path has no seed hook, so a recorded seed would only mislead.
         return {
             robolab_keys.TOKEN_TASK: params[eval_keys.TASK],
             robolab_keys.TOKEN_INSTRUCTION_TYPE: params[robolab_keys.INSTRUCTION_TYPE],
@@ -55,6 +54,10 @@ class RobolabAdapter(WireCommandAdapter):
                 else {}
             ),
         }
+
+    def reset_draw(self, params: dict[str, Any]) -> None:
+        """None: RoboLab's eval path has no seed hook, so a recorded seed would only mislead."""
+        return None
 
     @abstractmethod
     def _arm_observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:

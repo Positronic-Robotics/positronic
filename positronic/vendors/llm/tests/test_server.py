@@ -1,4 +1,3 @@
-import hashlib
 import json
 import secrets
 import time
@@ -8,10 +7,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from pydantic_ai.exceptions import ModelHTTPError
 from pydantic_ai.messages import ModelMessagesTypeAdapter, ModelRequest, ModelResponse, ToolCallPart, UserPromptPart
 from pydantic_ai.usage import RequestUsage
 
-from positronic import keys
+from positronic import keys, telemetry
 from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.command import CartesianPosition, to_wire
@@ -19,6 +19,7 @@ from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, parse_ee_fr
 from positronic.offboard import server as offboard_server
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import PolicyEnd
+from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.processors import ChunkedSchedule, EndOnField, TrajectoryPlayer
 from positronic.utils import flatten_dict
 from positronic.vendors.llm import server
@@ -26,9 +27,9 @@ from positronic.vendors.llm.client import ANTHROPIC_API_KEYS_ENV, Endpoint
 from positronic.vendors.llm.motion import Motion
 from positronic.vendors.llm.policy import Images, LLMPolicy, Tool
 from positronic.vendors.llm.server import LLMModel, deployment, serve
+from positronic.vendors.llm.tests import test_client
 from positronic.vendors.llm.tests.test_policy import (
     bimanual_observation,
-    complete,
     execution,
     finish,
     move,
@@ -224,6 +225,26 @@ def test_each_answer_states_the_usage_of_the_session_so_far_and_the_record_keeps
     assert session_record(tmp_path, 'a')[policy_keys.USAGE] == asdict(total)
 
 
+def test_interleaved_sessions_keep_their_own_records_and_restore_the_callers_recorder(model, make_model, tmp_path):
+    _, replies = model
+    first = RequestUsage(input_tokens=20)
+    second = RequestUsage(input_tokens=50)
+    replies.extend([replace(move(), usage=first), replace(finish(), usage=second), finish()])
+    llm_model = make_model()
+    outer = EpisodeLog()
+    with telemetry.records_to(outer), telemetry.scope('caller'):
+        llm_model(observation(), session_id='a')
+        llm_model(observation(), session_id='b')
+        assert llm_model.usage('a') == asdict(first)
+        assert llm_model.usage('b') == asdict(second)
+        llm_model(observation(), session_id='a')
+        telemetry.set_static('outside', 1)
+    assert outer.statics == {'caller.outside': 1}
+    for session, calls in [('a', [1, 2]), ('b', [1])]:
+        record = session_record(tmp_path, session)
+        assert [e['call'] for e in record[policy_keys.TRANSCRIPT] if e['event'] == 'request'] == calls
+
+
 def test_a_session_with_no_call_yet_states_no_usage(make_model):
     llm_model = make_model()
     assert llm_model.usage('a') is None
@@ -304,22 +325,32 @@ def test_each_session_opens_its_own_client_and_closes_it_when_the_session_ends_f
 
 
 @pytest.mark.extra('llm-anthropic')
-def test_each_session_draws_a_key_from_the_pool_and_records_only_its_fingerprint(
-    model, make_model, monkeypatch, tmp_path
-):
+def test_each_session_draws_a_key_from_the_pool_and_records_only_its_fingerprint(make_model, monkeypatch, tmp_path):
     pool = ['test-secret-first-org', 'test-secret-second-org']
     draws = iter([1, 0])
     monkeypatch.setattr(secrets, 'choice', lambda keys: keys[next(draws)])
     monkeypatch.setenv(ANTHROPIC_API_KEYS_ENV, ','.join(pool))
-    _, replies = model
-    replies.extend([finish(), finish()])
+    test_client.serve(monkeypatch, [test_client.anthropic_reply('done', test_client.FINISHED) for _ in pool])
     llm_model = make_model(model_id='anthropic:test-model')
     for session_id in ('a', 'b'):
         llm_model(observation(), session_id=session_id)
     for session_id, key in zip(('a', 'b'), (pool[1], pool[0]), strict=True):
         record = session_record(tmp_path, session_id)
-        assert record[policy_keys.API_KEY_FINGERPRINT] == hashlib.sha256(key.encode()).hexdigest()[:8]
+        assert record[policy_keys.API_KEY_FINGERPRINTS] == [test_client.fingerprint(key)]
         assert 'test-secret' not in json.dumps(record)
+
+
+@pytest.mark.extra('llm-anthropic')
+def test_a_session_that_fails_on_each_pool_key_records_each_key_it_used(
+    anthropic_pool, make_model, monkeypatch, tmp_path
+):
+    test_client.serve(monkeypatch, [test_client.no_credit(), test_client.no_credit()])
+    llm_model = make_model(model_id='anthropic:test-model')
+    with pytest.raises(ModelHTTPError, match='credit balance'):
+        llm_model(observation(), session_id='a')
+    record = session_record(tmp_path, 'a')
+    assert record[policy_keys.API_KEY_FINGERPRINTS] == list(map(test_client.fingerprint, anthropic_pool))
+    assert 'test-secret' not in json.dumps(record)
 
 
 @pytest.mark.parametrize('error', [TimeoutError(), RuntimeError('API unavailable')])
@@ -410,10 +441,10 @@ def comparable(messages) -> list:
 def test_a_served_session_sends_the_model_what_a_local_run_sends(model, make_model, monkeypatch):
     requests, replies = model
     replies.extend([move(0.01), finish()])
-    with execution(LLMPolicy(Endpoint('test'), Motion())) as (run, runtime, clock):
-        complete(run, runtime, clock, observation())
-        clock.advance_to_ns(1_000_000_000)
-        assert complete(run, runtime, clock, observation(x=0.01)) is PolicyEnd.COMPLETE
+    with execution(LLMPolicy(Endpoint('test'), Motion())) as episode:
+        episode.complete(observation())
+        episode.clock.advance_to_ns(1_000_000_000)
+        assert episode.complete(observation(x=0.01)) is PolicyEnd.COMPLETE
     local = [comparable(messages) for messages in requests]
     requests.clear()
     replies.extend([move(0.01), finish()])
