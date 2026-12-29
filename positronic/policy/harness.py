@@ -1201,8 +1201,7 @@ class Harness(pimm.ControlSystem):
             policy_run = None
             try:
                 with cancel_opening_if(rollout.cancelled), telemetry.records_to(log):
-                    policy_run = rollout.policy.run(runtime)
-                    next(policy_run)
+                    policy_run = PolicyRun(rollout.policy.run(runtime))
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
                 needs = policy_needs(rollout.policy, runtime)

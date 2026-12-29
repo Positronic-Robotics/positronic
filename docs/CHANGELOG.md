@@ -10,6 +10,7 @@
 - In phone pose mode, keep the question in view on the station to answer an approval request.
 
 ### Inference
+- Annotate generator implementations of `run` with `PolicyGenerator` or `ProcessorGenerator`. `PolicyRun` and `ProcessorRun` now describe prepared runs. Use `with prepare(policy.run(runtime)) as run:` and read `run.signature` instead of unpacking a pair. Delegate an unprimed generator with `return (yield from policy.run(runtime))` or a prepared run with `result, obs = yield from run.delegate(obs)`.
 - Replaced `Needs.pause_while_not_driving=True` with `Dagger(base, manager, shadow_base=False)` or `Source(..., shadow=False)` on the parent. Clients accept the default `False` in legacy metadata but reject an explicit pause requirement. See [the pause](../positronic/policy/docs/needs.md#the-pause).
 - Removed `Needs.helpers` and the `helpers` argument to `check` and `unmet`. Selector roles and help requests are unchanged. Clients accept an empty `helpers` list from older servers but reject named helper requirements.
 - `TransformImages` takes `crop`, a `CropBox` that cuts each frame before the resize. `crop` publishes version 3 of `transform_images`, so a client that predates it refuses the stack with the versions it supports. Without `crop` the codec publishes version 1 or 2, as before. `CropBox` moves from the ABC-DiT codecs to `positronic.dataset.transforms.image`.
@@ -21,7 +22,7 @@
 - `Runtime.record` was removed. Use `telemetry.append(name, value)` for timestamped samples under `policy.log.<name>` and `telemetry.set_static(name, value)` for the latest value under `inference.policy.<name>`. Recording works without profiling.
 - Selector outcomes, schedule statistics, remote session details and LLM usage and transcripts are reported through static telemetry. Publish a new value when it changes rather than mutating one already published.
 - Use [`telemetry.scope(name)`](telemetry.md#scopes-and-recording) to prefix series and static names and label profiling spans. Submitted work inherits the scope and recorder. `telemetry.records_to(recorder)` binds a recorder outside the harness.
-- `Runtime.start` was removed. Start a policy with `run = policy.run(runtime)` and `next(run)`, and close it when done. Decorate `run` with `@telemetry.instrument(profile=telemetry.Level.STEP)` to time each generator resumption without counting time suspended at `yield`.
+- `Runtime.start` was removed. Decorate `run` with `@telemetry.instrument(profile=telemetry.Level.STEP)` to time each generator resumption without counting time suspended at `yield`.
 - Use `telemetry.append(name, value, lossless=True)` for [series](../positronic/policy/DESIGN.md#recording-and-logging) that must be recorded in full. Lossless writes can delay the next step. Custom recorders must accept the `lossless` keyword to handle these series. Other series remain best effort.
 
 ### Teleop

@@ -6,7 +6,7 @@ import re
 import threading
 import time
 import traceback
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import copy_context
 from dataclasses import asdict, replace
 from enum import Enum
@@ -66,12 +66,11 @@ from positronic.policy.base import (
     Obs,
     Policy,
     PolicyEnd,
-    PolicyRun,
+    PolicyGenerator,
     Processor,
     Runtime,
     Sample,
     Signature,
-    SignatureRun,
     Step,
     prepare,
 )
@@ -109,7 +108,7 @@ class StubPolicy(Policy):
         self.target_grip = target_grip
         self.observations = []
 
-    def run(self, runtime) -> PolicyRun:
+    def run(self, runtime) -> PolicyGenerator:
         unpack = UnpackSamples()
         obs = yield
         while True:
@@ -218,16 +217,11 @@ def observed_harness():
             receiver._bind(physical_receiver)
         harness.deadline_ns._bind(Trace(world.clock), clock=world.clock)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-        policy_run = Observe().run(runtime)
-        next(policy_run)
-        step = partial(
-            harness._step, frozenset(), frozenset(), Needs(), runtime, policy_run, None, _GcSteps(harness._gc)
-        )
-        try:
+        with prepare(Observe().run(runtime)) as policy_run, closing(runtime):
+            step = partial(
+                harness._step, frozenset(), frozenset(), Needs(), runtime, policy_run, None, _GcSteps(harness._gc)
+            )
             yield world, harness, emitters, serializers, calls, step
-        finally:
-            runtime.close()
-            policy_run.close()
 
 
 def test_observations_refresh_on_signal_updates_independently_of_time(observed_harness):
@@ -634,21 +628,22 @@ def test_a_parent_can_rename_an_observation_requested_by_a_child(episode_harness
     h = episode_harness
     seen = []
 
-    def child() -> SignatureRun:
+    def child() -> PolicyGenerator:
         obs = yield Signature(required=(keys.JOINTS,), optional=(keys.GRIP,))
         seen.append(obs)
         yield Step({MOTOR: obs[keys.JOINTS].value}, 10)
         return PolicyEnd.COMPLETE
 
     class Parent(Policy):
-        def run(self, runtime: Runtime) -> PolicyRun:
+        def run(self, runtime: Runtime) -> PolicyGenerator:
             sources = {keys.JOINTS: POSITION}
-            with prepare(child()) as (signature, run):
-                inputs = sources.keys() if signature is None else signature.resolve(sources)
+            with prepare(child()) as run:
+                inputs = sources.keys() if run.signature is None else run.signature.resolve(sources)
                 obs = yield
                 while True:
+                    child_obs = {name: obs[sources[name]] for name in inputs}
                     try:
-                        step = run.send({name: obs[sources[name]] for name in inputs})
+                        step = run.send(child_obs)
                     except StopIteration as end:
                         return end.value
                     obs = yield step
@@ -1547,7 +1542,7 @@ def test_run_metadata_overrides_definition_and_is_snapshotted_before_cleanup(epi
 @pytest.mark.parametrize('record', [False, True])
 def test_timeout_keeps_the_last_schedule_summary_before_cleanup(episode_harness: Any, tmp_path: Path, record: bool):
     class Report(Policy):
-        def run(self, runtime: Runtime) -> PolicyRun:
+        def run(self, runtime: Runtime) -> PolicyGenerator:
             telemetry.set_static(eval_keys.SCHEDULE, {eval_keys.EMITTED: 0})
             try:
                 obs = yield
@@ -2496,7 +2491,7 @@ def test_a_harness_refuses_an_image_observation_that_is_no_camera_and_no_output_
 
 def test_two_observations_that_give_one_key_fail_the_first_step():
     class Move(Policy):
-        def run(self, runtime: Runtime) -> PolicyRun:
+        def run(self, runtime: Runtime) -> PolicyGenerator:
             obs = yield
             while True:
                 obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 100_000_000)
@@ -2580,7 +2575,7 @@ def test_each_step_gets_each_output_of_one_grab_of_a_camera_and_the_record_stamp
         def __init__(self) -> None:
             self.observations: list[Obs] = []
 
-        def run(self, runtime: Runtime) -> PolicyRun:
+        def run(self, runtime: Runtime) -> PolicyGenerator:
             obs = yield
             while True:
                 self.observations.append(obs)
@@ -2621,7 +2616,7 @@ class KeepsItsArrays(Policy):
         self.overwrite = overwrite
         self.kept: list[tuple[np.ndarray, np.ndarray]] = []
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         number = np.zeros(1, np.int64)
         obs = yield
         while True:
@@ -3586,7 +3581,7 @@ def test_an_invalid_lossless_value_from_a_worker_fails_the_recording(episode_har
         telemetry.append('labels', {'bad': object()}, lossless=True)
 
     class Record(Policy):
-        def run(self, runtime: Runtime) -> PolicyRun:
+        def run(self, runtime: Runtime) -> PolicyGenerator:
             obs = yield
             runtime.submit(record)
             obs = yield Step({}, obs[OBS.TIME_NS] + 1_000_000)
@@ -3602,7 +3597,7 @@ def test_an_invalid_lossless_value_from_a_worker_fails_the_recording(episode_har
 
 def test_a_writer_refusal_aborts_the_episode_for_a_lossless_series(episode_harness: Any, tmp_path: Path):
     class Record(Policy):
-        def run(self, runtime: Runtime) -> PolicyRun:
+        def run(self, runtime: Runtime) -> PolicyGenerator:
             obs = yield
             telemetry.append('chunk', np.zeros(3), lossless=True)
             telemetry.append('chunk', np.zeros(4), lossless=True)
@@ -4189,7 +4184,7 @@ def test_a_policy_whose_needs_the_run_gives_gets_each_observation():
 
 def test_dagger_checks_the_observations_its_base_needs_before_the_first_command():
     class Idle(Policy):
-        def run(self, runtime: Runtime) -> PolicyRun:
+        def run(self, runtime: Runtime) -> PolicyGenerator:
             obs = yield
             while True:
                 obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
@@ -4214,7 +4209,7 @@ class RecordingNeedsPolicy(StubPolicy):
         super().__init__(command)
         self.needs = needs
 
-    def run(self, runtime) -> PolicyRun:
+    def run(self, runtime) -> PolicyGenerator:
         runtime.set_metadata(policy_keys.NEEDS, needs_entry(self.needs)[policy_keys.NEEDS])
         return (yield from super().run(runtime))
 
@@ -4258,7 +4253,7 @@ class ArmPolicy(FramedPolicy):
         super().__init__(frames)
         self.channel = channel
 
-    def run(self, runtime) -> PolicyRun:
+    def run(self, runtime) -> PolicyGenerator:
         obs = yield
         while True:
             self.observations.append(obs)
@@ -4352,7 +4347,7 @@ class ExtraChannelPolicy(StubPolicy):
         super().__init__(command=JointPosition(positions=np.zeros(7)))
         self.channel = channel
 
-    def run(self, runtime) -> PolicyRun:
+    def run(self, runtime) -> PolicyGenerator:
         obs = yield
         while True:
             obs = yield Step({keys.ROBOT_COMMAND: self.command, self.channel: 0.0}, obs[OBS.TIME_NS] + 100_000_000)
@@ -4386,7 +4381,7 @@ class RecordingFramesPolicy(StubPolicy):
         super().__init__()
         self.frames = frames
 
-    def run(self, runtime) -> PolicyRun:
+    def run(self, runtime) -> PolicyGenerator:
         runtime.set_metadata(roboarm_keys.EE_FRAMES, ee_frames_entry(self.frames)[roboarm_keys.EE_FRAMES])
         return (yield from super().run(runtime))
 
@@ -4472,16 +4467,11 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
             return PolicyEnd.COMPLETE
 
     runtime = Executor(lambda: now[0], simulated=False, charge=InferenceCharge.NONE)
-    run = Slow().run(runtime)
-    next(run)
-    try:
+    with prepare(Slow().run(runtime)) as run, closing(runtime):
         assert (
             h.harness._step(frozenset(), frozenset(), Needs(), runtime, run, None, _GcSteps(h.harness._gc))
             == expected_ns
         )
-    finally:
-        runtime.close()
-        run.close()
 
 
 def test_robot_observation_serialization_and_typed_command_emission():
@@ -4509,13 +4499,8 @@ def test_robot_observation_serialization_and_typed_command_emission():
         emitter.emit(state)
         policy = FramedPolicy(RIG_FRAMES)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-        run = policy.run(runtime)
-        next(run)
-        try:
+        with prepare(policy.run(runtime)) as run, closing(runtime):
             harness._step(frozenset(), frozenset(RIG_FRAMES), Needs(), runtime, run, None, _GcSteps(harness._gc))
-        finally:
-            runtime.close()
-            run.close()
         obs = policy.observations[0]
         np.testing.assert_allclose(obs[keys.EE_POSE][:3], state.ee_pose.translation)
         np.testing.assert_allclose(obs[keys.JOINTS], state.q)

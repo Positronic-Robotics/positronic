@@ -16,7 +16,7 @@ from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.drivers.roboarm import RobotStatus
 from positronic.policy import keys as policy_keys
 from positronic.policy import training
-from positronic.policy.base import Obs, Policy, PolicyRun, Processor, Runtime, Step
+from positronic.policy.base import Obs, Policy, PolicyGenerator, PolicyRun, Processor, Runtime, Step
 from positronic.policy.codecs import (
     ACTION,
     TASK_FIELD,
@@ -124,7 +124,7 @@ class PauseOnUnavailable(Policy):
         )
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
+    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyGenerator:
         obs = yield
         while True:
             if self._arms_available(obs):
@@ -299,7 +299,7 @@ class RTCScheduleV1(Policy):
         )
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, infer: Callable[[Obs], Any]) -> PolicyRun:
+    def run(self, runtime: Runtime, infer: Callable[[Obs], Any]) -> PolicyGenerator:
         duration = self._latency_estimate.run()
         measured: float | None = None
         estimated = 0.0
