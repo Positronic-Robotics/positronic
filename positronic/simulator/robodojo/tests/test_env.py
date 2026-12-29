@@ -123,17 +123,6 @@ class _LayoutManager:
         return position, np.array([1.0, 0.0, 0.0, 0.0])
 
 
-class _SeedManager:
-    """Stands in for RoboDojo's ``SeedManager``: one layout file per number, from 0."""
-
-    _LAYOUT_COUNT = 50
-
-    def get_seed_scene_info(self, seed: int) -> dict[str, Any]:
-        if seed not in range(self._LAYOUT_COUNT):
-            raise ValueError(f'Seed {seed} not found in seed list.')
-        return {'layout': int(seed)}
-
-
 class _RewardManager:
     """Stands in for RoboDojo's ``RewardManager`` after its reset: no check, no query and a process score of 0."""
 
@@ -144,6 +133,17 @@ class _RewardManager:
 
     def get_score(self) -> list[float]:
         return self.scores
+
+
+class _SeedManager:
+    """Stands in for RoboDojo's ``SeedManager``: one layout file per number, from 0."""
+
+    _LAYOUT_COUNT = 50
+
+    def get_seed_scene_info(self, seed: int) -> dict[str, Any]:
+        if seed not in range(self._LAYOUT_COUNT):
+            raise ValueError(f'Seed {seed} not found in seed list.')
+        return {'layout': int(seed)}
 
 
 class _EvalEnv:
@@ -795,10 +795,6 @@ def _batch_draws(*layouts: int) -> dict[int, Any]:
     return {slot: _draws(layout, 1000 + layout)[0] for slot, layout in enumerate(layouts)}
 
 
-def _hold_still(*slots: int) -> dict[int, Any]:
-    return {slot: _joint_action(np.zeros(_JOINTS), 0.0) for slot in slots}
-
-
 def test_each_slot_of_a_batch_runs_its_own_layout_with_its_own_seed(make_env: _MakeEnv):
     env, built = make_env(max_envs=3)
 
@@ -852,6 +848,10 @@ def test_a_pose_delta_moves_the_arm_of_its_slot_from_the_pose_of_that_slot(make_
     env.step({0: move, 1: move})
 
     assert [action[_pose_key('left')][2] for action in built[0].actions] == pytest.approx([0.35, 0.45])
+
+
+def _hold_still(*slots: int) -> dict[int, Any]:
+    return {slot: _joint_action(np.zeros(_JOINTS), 0.0) for slot in slots}
 
 
 def test_a_slot_that_ends_repeats_its_last_frame_while_the_others_go_on(make_env: _MakeEnv):
