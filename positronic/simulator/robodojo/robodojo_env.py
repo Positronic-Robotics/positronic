@@ -52,9 +52,15 @@ class RobodojoEnv(EnvProtocol):
         self._key: tuple[str, int] | None = None
         self._native: Any = None
         self._fault: str | None = None
+        self._grips = self._open_grips()
 
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
         return task_catalog.tasks(self._root, spec)
+
+    @staticmethod
+    def _open_grips() -> dict[str, float]:
+        """The grip of each arm at the start of an episode."""
+        return dict.fromkeys(keys.ARMS, 0.0)
 
     @staticmethod
     def _numpy(tensor: Any) -> np.ndarray:
@@ -139,6 +145,7 @@ class RobodojoEnv(EnvProtocol):
         if native.sim is not None:
             native.close()
         self._fault = None
+        self._grips = self._open_grips()
         try:
             native.reset(seed=[int(draws[self._ENV][keys.DRAW_LAYOUT])])
         except self._unstable_layout:
@@ -178,7 +185,8 @@ class RobodojoEnv(EnvProtocol):
                 kind = command[protocol.COMMAND_TYPE]
                 logger.warning(f'{kind} command not applied, the {arm} arm holds: {targets.refusal}')
             native[manager.process_name(robot.arm_name)] = targets.q.astype(np.float64)
-            grip = float(action[protocol.arm_channel(protocol.TARGET_GRIP, arm)])
+            grip = arm_action.applied_grip(action[protocol.arm_channel(protocol.TARGET_GRIP, arm)], self._grips[arm])
+            self._grips[arm] = grip
             native[manager.process_name(robot.gripper_name)] = np.array([np.clip(1.0 - grip, 0.0, 1.0)])
         return native
 
