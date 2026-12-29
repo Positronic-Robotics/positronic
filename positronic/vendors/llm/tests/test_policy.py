@@ -1,7 +1,7 @@
 import io
 import json
 import threading
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from itertools import pairwise
@@ -30,7 +30,7 @@ from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
 from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import InferenceCharge
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, PolicyEnd, Sample, Step
+from positronic.policy.base import Obs, PolicyEnd, PolicyRun, Sample, Step
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.tests.fakes import start_policy
@@ -83,7 +83,7 @@ def model(monkeypatch):
 
 @dataclass
 class _Episode:
-    run: Generator[Step, Obs, PolicyEnd]
+    run: PolicyRun
     runtime: Executor
     clock: VirtualClock
     statics: dict[str, Any]
@@ -306,6 +306,16 @@ def test_rig_notes_are_added_to_the_prompt_and_change_nothing_else_in_it(model):
     assert notes not in bare
     assert noted.replace(f'{notes} ', '') == bare
     assert policy.meta()['rig_notes'] == notes
+
+
+def test_the_call_limit_does_not_change_the_prompt(model):
+    requests, replies = model
+    replies.extend([finish(), finish()])
+    for max_calls in (1, 40):
+        with execution(llm(model='test', max_calls=max_calls)) as episode:
+            episode.complete(observation())
+    first, second = requests
+    assert prompt([first]) == prompt([second])
 
 
 def without_cache_points(messages):

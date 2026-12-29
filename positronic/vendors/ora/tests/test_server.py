@@ -390,6 +390,38 @@ def test_the_abc_sim_rig_never_stops_a_fast_base_turn(start_server, checkout):
     assert set(_ends(replies)) == {None}
 
 
+SWING_REVERSALS = server.ora_model.kwargs['swing_reversals']
+# The chunks of the stand-in that make one swing, and the limit that its short steps pass.
+SWING_CHUNKS = SWING_REVERSALS + 1
+SHORT_SWINGS = {'swing_step_rad': 0.02}
+
+
+def test_a_swing_holds_the_last_targets_for_one_chunk_and_the_run_goes_on_from_them(start_server, checkout):
+    with _model(OraStandIn(swings=True), checkout, **SHORT_SWINGS) as model:
+        _, replies = _session(start_server, model, [_obs(640, 480)] * (SWING_CHUNKS + 1), query='rig=yam')
+    *_, before, held, after = replies
+    last, _ = _arm(before[-1], keys.LEFT_ARM)
+    assert len(held) == len(ora_stand_in.CHUNK)
+    for row in held:
+        np.testing.assert_allclose(_arm(row, keys.LEFT_ARM)[0], last)
+    assert not np.allclose(_arm(after[-1], keys.LEFT_ARM)[0], last)
+    np.testing.assert_allclose(_plans(checkout)[-1][Logged.SEED][:6], last)
+    np.testing.assert_allclose(_plans(checkout)[-1][Logged.PREVIOUS][:6], last)
+
+
+def test_a_swing_after_the_held_ones_gives_up_the_run(start_server, checkout):
+    swings = server.ora_model.kwargs['swings_held'] + 1
+    with _model(OraStandIn(swings=True), checkout, **SHORT_SWINGS) as model:
+        _, replies = _session(start_server, model, [_obs(640, 480)] * (swings * SWING_CHUNKS + 1), query='rig=yam')
+    assert _ends(replies) == [None] * (swings * SWING_CHUNKS - 1) + ['give_up'] * 2
+
+
+def test_the_abc_sim_rig_never_holds_a_swing(start_server, checkout):
+    with _model(OraStandIn(swings=True), checkout, **SHORT_SWINGS) as model:
+        _, replies = _session(start_server, model, [_obs()] * (SWING_CHUNKS + 1))
+    assert all(len({tuple(_arm(row, keys.LEFT_ARM)[0]) for row in rows}) == len(rows) for rows in replies)
+
+
 def test_a_gripper_that_an_object_holds_open_does_not_stop_the_run(start_server, checkout):
     # The stand-in closes the left gripper, and the measured gripper stays open.
     with _model(OraStandIn(), checkout) as model:

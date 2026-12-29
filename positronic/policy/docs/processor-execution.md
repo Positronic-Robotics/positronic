@@ -20,9 +20,14 @@ nothing when called inline. The choice to keep acting belongs to the policy. Acc
 
 ### One run owns one history
 
-A processor defines a computation. Its generator holds the state of one run. A policy is a processor with a
-particular contract: it receives observations, yields a step or a wait condition and returns a `PolicyEnd`.
-A server can serve a processor without knowing what a robot command or a policy step is.
+A `Processor` defines a reusable computation. Each `ProcessorRun` has its own signature and history. A policy
+is a processor with a particular contract: it receives observations, yields a step or a wait condition and
+returns a `PolicyEnd`. A server can serve a processor without knowing what a robot command or a policy step is.
+
+`Processor.run()` returns a native generator. A parent can delegate the whole computation, including its
+signature, exceptions, cleanup and final result, with `return (yield from child.run(...))`. A parent that
+controls its child's inputs or timing [prepares](../base.py) the generator instead. Python starts `yield from`
+with `next()`, which would send `None` to a primed generator. `run.delegate(obs)` supplies the actual input.
 
 > The only way to observe or change a run's private state is to resume it. Two resumptions of the same run
 > must never overlap.
@@ -44,6 +49,53 @@ Keep three choices separate:
 For example, `Async(Remote(model))` and `Async(model)` should look alike to a scheduler. The server owns the
 loaded weights across runs. Opening a session starts a run; sending another request advances that same run.
 Discarding an answer does not roll back a resumption. Drain work before closing resources it uses.
+
+### Preparation composes like execution
+
+> The embodiment describes what it offers. The policy adapts to that description, not the other way around.
+
+Before its first yield, a parent decides what it can offer each child. Each child can select inputs
+from that description or leave the choice to the parent. The parent decides how to supply them and which
+inputs it needs in turn. It can rename a signal, derive it from others or decline a composition it cannot
+support. For example, `SwitchHold` supplies
+grip feedback from the last command, or from the measured grip before the first command. Only the measured
+grip needs to come from the rig.
+
+The harness prepares one policy. It does not walk the policy tree to collect requirements.
+Avoid reading signals no consumer needs. Recording and device safety can require signals independently of
+what the policy selects.
+
+The first yield declares the signature and receives the first observation in the same lexical scope. A
+parent can inspect a signature and exit without sending an observation. Preparation can itself require
+opening a remote session. Initialization after the first yield can delay the first decision but does not
+change the observation snapshot.
+
+This parent offers all its mapped inputs to a child with no signature. It catches `StopIteration` only at
+the child resumption: if it escaped the parent generator, Python would turn it into a `RuntimeError`.
+
+```python
+sources = {keys.JOINTS: position_signal}
+with prepare(child.run(runtime)) as run:
+    inputs = sources.keys() if run.signature is None else run.signature.resolve(sources)
+    obs = yield
+    while True:
+        child_obs = {name: obs[sources[name]] for name in inputs}
+        try:
+            step = run.send(child_obs)
+        except StopIteration as end:
+            return end.value
+        obs = yield step
+```
+
+### A stable interface can carry changing values
+
+A run relies on the observation and command descriptions it prepared against. An episode boundary need not
+coincide with a change in calibration. A processor can consume a calibration estimate as a signal, whether
+it arrives once at startup or a calibration procedure refines it while the run continues.
+
+The harness samples and delivers signals without interpreting their contents. A processor that transforms a
+signal also describes the result to its child. For example, a crop changes the pixel coordinates in which
+camera intrinsics are expressed. The dataset and wire encodings do not determine the local value type.
 
 ### The parent decides when to advance a child
 
@@ -252,8 +304,19 @@ def wait_for(answer, obs):
 
 `result, obs = yield from wait_for(model.send(obs), obs)` with an asynchronous model suspends the caller,
 not the whole stack. A parent can still play a trajectory.
-Delegating to a child that emits commands until it returns has the same shape: forward its steps and return
-its result with the observation it ended on. The next computation can use that observation immediately.
+Delegation has the same shape. A parent can prepare both children and check their requirements before
+either acts, then decide when to switch using ordinary Python control flow:
+
+```python
+result, obs = yield from approach.delegate(obs)
+if result is not PolicyEnd.COMPLETE:
+    return result
+result, obs = yield from grasp.delegate(obs)
+return result
+```
+
+The observation on which `approach` finishes is the first input to `grasp`, even if `approach` finished
+without emitting a step. Each child receives its own first input, not a second priming request.
 
 > A child says when it can make progress. Its parent decides what to do until then.
 
@@ -280,7 +343,7 @@ This case is different from asking for a **new observation**, a deadline on the 
 or an unsolicited command after a reply. A local wake supplies none of those.
 
 **Open experiment:** does a wake resume a continuation with no input, or deliver a new observation? A server
-can keep the request in its generator locals and resume with `next(run)` after the answer becomes visible.
+can keep the request in its generator locals and resume with `next(generator)` after the answer becomes visible.
 For a policy, compare that with the fresh observation in `wait_for` above. A player may need to know which
 waypoint is due now even when a child only needs its answer. Do not make the cause of a wake implicitly
 select the input type: a deadline and an answer can coincide.
@@ -302,7 +365,7 @@ Separate startup requirements, episode facts and telemetry:
 > changing its computation.
 
 Separate the responsibilities of `meta()` before replacing it. A remote run can learn its inputs only when
-its session opens. Whether that calls for a startup handshake is open. Use a [lossless series](../DESIGN.md#recording-and-logging)
+its session opens. A parent must see those inputs before it selects its own. Use a [lossless series](../DESIGN.md#recording-and-logging)
 for per-step facts that determine whether data qualifies for training, and static values for episode-wide facts.
 Neither channel supplies control inputs.
 
@@ -329,10 +392,15 @@ required episode records remain open.
    state change is not necessarily safe.
 5. **Who may see which signals?** Distinguish what the harness exposes to each policy from what a server
    requests and what the recorder retains. Filtering at transmission cannot undo earlier disclosure.
-6. **Which inputs need declarations?** Test a field renamed before a remote call and a selector whose
-   children need different inputs. What must be checked before either child runs? How should pose frames
-   be checked without `meta()`? Does any policy need rig information before its first observation?
-7. **What does a child observe on handback?** Test an interrupted trajectory and commands withheld by a parent.
+6. **How do we describe an embodiment as data?** Try separate and integrated grippers, several limbs,
+   RGB, depth and touch without changing the harness. Which facts belong to a signal description, a sample
+   or the robot model? See [domain types at the wire boundary](https://github.com/Positronic-Robotics/positronic/issues/638).
+   Retain a frame across recalibration. Which estimate applies if the camera moved? What if only the estimate
+   improved?
+7. **How does a run select inputs?** Test a field renamed before a remote call and a selector whose children
+   need different inputs. What must be checked before either child runs? How should pose frames be checked
+   without `meta()`? Verify that the harness never reads an unused sensor just to assemble policy inputs.
+8. **What does a child observe on handback?** Test an interrupted trajectory and commands withheld by a parent.
 
 ## Migration plan
 
@@ -356,14 +424,16 @@ removing the `Runtime` argument. Keep the public signature change separate from 
    termination and server reporting.
    Try targeting `harness.step` by name instead of threading `step_ms` and the GC span through helpers.
    Compare the cost with batched writes and preserve episode counts for samples taken between steps.
-5. **Policy identification and requirements.** Immediately after removing `Runtime.set_metadata()`, split
-   `meta()` into policy and server identification, startup requirements and static telemetry. Remove
+5. **Policy identification and requirements.** Move observation requirements from metadata to `Signature`.
+   Let parents resolve their children's inputs. Keep the published `needs` wire format at the remote boundary
+   and remove `positronic/policy/needs.py` once its callers have migrated. Test published stacks and replay.
+   After removing `Runtime.set_metadata()`, separate policy and server identification from static telemetry. Remove
    `_EpisodeTelemetry.describe_policy()` once scalar statics reach the episode span directly. Preserve policy
    identity when reset fails and server identity when cleanup fails. Do this before changing answer visibility.
 6. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
    charge the whole outer call. Test overlap, missed deadlines and environment termination with controlled clocks.
 7. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Replace global
-   `has_ready_answers()` checks with each child's declared interests. Add waiting and delegation helpers.
+   `has_ready_answers()` checks with each child's declared interests. Add waiting helpers and test waits through delegated runs.
 8. **Execution.** Bind workers to `Async`, move submission out of ordinary processors and test ordering,
    admission, cancellation and draining. Remove the remaining `Runtime` arguments separately.
    Simplify telemetry: let `Async` own worker execution and `Remote` own the round trip. Rename

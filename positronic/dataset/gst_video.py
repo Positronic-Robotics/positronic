@@ -10,12 +10,13 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from .signal import MAX_WAITING_BYTES
 from .video import VideoEncoderSession
 
 GST_LAUNCH = 'gst-launch-1.0'
 GST_INSPECT = 'gst-inspect-1.0'
 # The elements around ``GstH264Encoder.encode``: raw frames in from stdin, MP4 out to the file
-_FRAME_ELEMENTS = ('fdsrc', 'rawvideoparse', 'h264parse', 'mp4mux', 'filesink')
+_FRAME_ELEMENTS = ('fdsrc', 'rawvideoparse', 'h264parse', 'queue', 'mp4mux', 'filesink')
 
 
 class RawFormat(enum.Enum):
@@ -65,6 +66,8 @@ class GstH264Encoder:
             *(f'framerate={fps}/1', '!'),
             *(token.format(**values) for token in self.encode),
             *('!', 'h264parse', '!', 'video/x-h264,stream-format=avc,alignment=au'),
+            # The encoder runs on while the file stands still, until the queue is full.
+            *('!', 'queue', 'max-size-buffers=0', 'max-size-time=0', f'max-size-bytes={MAX_WAITING_BYTES}'),
             *('!', 'mp4mux', '!', 'filesink', f'location={path}'),
         ]
 
