@@ -97,6 +97,10 @@ def _assets_without_grasps(tmp_path: Path, uids: list[str]) -> Path:
     return copy
 
 
+def _episode_draw(episode_index: int, seed: int | None = None) -> dict:
+    return {mapping.DRAW_EPISODE_INDEX: episode_index, mapping.DRAW_SEED: seed}
+
+
 # Episode 246 opens a drawer, on a slide joint, that is part of an iThor scene and is in no object package.
 # Episode 236 opens the door of a fridge from the thor object library, on a hinge.
 # The values are the asset ids of their objects.
@@ -113,11 +117,8 @@ def test_an_open_episode_resets_an_articulated_object_that_has_no_joint_grasp_fi
     with launcher.serve_molmo_spaces() as (host, port):
         conn = EnvConnection(host, port)
         try:
-            frame = conn.reset({
-                **_OPEN_BENCHMARK._asdict(),
-                mapping.TOKEN_EPISODE_INDEX: episode_index,
-                mapping.WITH_RIGHT_SHOULDER: True,
-            })
+            token = {**_OPEN_BENCHMARK._asdict(), mapping.WITH_RIGHT_SHOULDER: True}
+            frame = conn.reset(token, _episode_draw(episode_index))
         finally:
             conn.close()
     assert frame[protocol.FRAME_META][mapping.META_HOUSE_INDEX] == 21
@@ -132,11 +133,11 @@ _HARD_BENCHMARK = mapping.BenchmarkPath(
 @pytest.mark.parametrize('bench', [_OPEN_BENCHMARK, _HARD_BENCHMARK], ids=['fixed_left', 'randomized_left'])
 def test_an_episode_serves_both_shoulder_cameras_and_one_right_view_for_any_trial_seed(bench):
     _skip_unless_present(bench)
-    token = {**bench._asdict(), mapping.TOKEN_EPISODE_INDEX: 1, mapping.WITH_RIGHT_SHOULDER: True}
+    token = {**bench._asdict(), mapping.WITH_RIGHT_SHOULDER: True}
     with launcher.serve_molmo_spaces() as (host, port):
         conn = EnvConnection(host, port)
         try:
-            frames = [conn.reset({**token, mapping.TOKEN_SEED: seed})[protocol.FRAME_OBS] for seed in (None, 123)]
+            frames = [conn.reset(token, _episode_draw(1, seed))[protocol.FRAME_OBS] for seed in (None, 123)]
         finally:
             conn.close()
     for obs in frames:
@@ -146,11 +147,11 @@ def test_an_episode_serves_both_shoulder_cameras_and_one_right_view_for_any_tria
 
 def test_an_episode_without_the_right_shoulder_serves_the_left_shoulder_alone():
     _skip_unless_present(_HARD_BENCHMARK)
-    token = {**_HARD_BENCHMARK._asdict(), mapping.TOKEN_EPISODE_INDEX: 1, mapping.WITH_RIGHT_SHOULDER: False}
+    token = {**_HARD_BENCHMARK._asdict(), mapping.WITH_RIGHT_SHOULDER: False}
     with launcher.serve_molmo_spaces() as (host, port):
         conn = EnvConnection(host, port)
         try:
-            obs = conn.reset(token)[protocol.FRAME_OBS]
+            obs = conn.reset(token, _episode_draw(1))[protocol.FRAME_OBS]
         finally:
             conn.close()
     assert any(name in obs for name in mapping.LEFT_SHOULDER_CAMERAS) and mapping.RIGHT_SHOULDER_CAMERA not in obs
@@ -180,14 +181,14 @@ def test_each_reset_runs_the_hook_of_its_token_and_a_reset_without_one_builds_th
         'HOOK = NoStand()\n',
     )
     spec = {**_HARD_BENCHMARK._asdict(), mapping.SELECT_EPISODES: [1], mapping.WITH_RIGHT_SHOULDER: False}
-    token = {**_HARD_BENCHMARK._asdict(), mapping.TOKEN_EPISODE_INDEX: 1, mapping.WITH_RIGHT_SHOULDER: False}
+    token = {**_HARD_BENCHMARK._asdict(), mapping.WITH_RIGHT_SHOULDER: False}
     with launcher.serve_molmo_spaces(hook_root=tmp_path) as (host, port):
         conn = EnvConnection(host, port)
         try:
             [listed] = conn.tasks({**spec, **hook_file.request()})
-            stock = conn.reset(token)
-            hooked = conn.reset({**token, **hook_file.request()})
-            again = conn.reset(token)
+            stock = conn.reset(token, _episode_draw(1))
+            hooked = conn.reset({**token, **hook_file.request()}, _episode_draw(1))
+            again = conn.reset(token, _episode_draw(1))
         finally:
             conn.close()
     assert listed[mapping.TASK_ENV_HOOK] == hook_file.record
@@ -229,13 +230,13 @@ def test_a_hook_sees_the_right_shoulder_camera_when_the_server_lists_and_when_it
         'HOOK = Cameras()\n',
     )
     spec = {**_HARD_BENCHMARK._asdict(), mapping.SELECT_EPISODES: [1], mapping.WITH_RIGHT_SHOULDER: True}
-    token = {**_HARD_BENCHMARK._asdict(), mapping.TOKEN_EPISODE_INDEX: 1, mapping.WITH_RIGHT_SHOULDER: True}
+    token = {**_HARD_BENCHMARK._asdict(), mapping.WITH_RIGHT_SHOULDER: True}
     spec, token = ({**request, **hook_file.request()} for request in (spec, token))
     with launcher.serve_molmo_spaces(hook_root=tmp_path) as (host, port):
         conn = EnvConnection(host, port)
         try:
             conn.tasks(spec)
-            conn.reset(token)
+            conn.reset(token, _episode_draw(1))
         finally:
             conn.close()
     listed, built = seen.read_text().splitlines()
@@ -254,7 +255,7 @@ def test_a_selection_without_the_right_shoulder_keeps_the_episodes_it_hides():
             open_records = conn.tasks({**_HARD_BENCHMARK._asdict(), mapping.WITH_RIGHT_SHOULDER: False})
         finally:
             conn.close()
-    assert [r[mapping.TOKEN_EPISODE_INDEX] for r in records] == blocked
+    assert [r[mapping.DRAW_EPISODE_INDEX] for r in records] == blocked
     assert len(open_records) == 200
 
 
@@ -281,7 +282,7 @@ def _recorded_model_fk(q: np.ndarray) -> geom.Transform3D:
 
 
 def _adapter() -> MolmoAdapter:
-    """An adapter after the reset token of a trial of ``_episode_token``, with the left shoulder camera alone."""
+    """An adapter after the reset token of a trial of ``_scene_token``, with the left shoulder camera alone."""
     adapter = MolmoAdapter()
     adapter.reset_token({
         **benchmark_params(_OPEN_BENCHMARK),
@@ -309,8 +310,8 @@ def _cartesian_action(pose: geom.Transform3D) -> dict:
     return protocol.single_arm_action(wire, 0.0)
 
 
-def _episode_token(bench: mapping.BenchmarkPath) -> dict:
-    return {**bench._asdict(), mapping.TOKEN_EPISODE_INDEX: 1, mapping.WITH_RIGHT_SHOULDER: False}
+def _scene_token(bench: mapping.BenchmarkPath) -> dict:
+    return {**bench._asdict(), mapping.WITH_RIGHT_SHOULDER: False}
 
 
 def test_the_reported_ee_pose_is_forward_kinematics_of_the_joints_on_the_recorded_model():
@@ -318,7 +319,7 @@ def test_the_reported_ee_pose_is_forward_kinematics_of_the_joints_on_the_recorde
     with launcher.serve_molmo_spaces() as (host, port):
         conn = EnvConnection(host, port)
         try:
-            observations = [conn.reset(_episode_token(_OPEN_BENCHMARK))[protocol.FRAME_OBS]]
+            observations = [conn.reset(_scene_token(_OPEN_BENCHMARK), _episode_draw(1))[protocol.FRAME_OBS]]
             start = np.asarray(observations[0][protocol.OBS_JOINT_POS], dtype=np.float64)
             for sign in (1.0, -1.0):
                 observations.append(conn.step(_joint_pos_action(start + sign * _JOINT_STEP))[protocol.FRAME_OBS])
@@ -336,7 +337,8 @@ def test_a_cartesian_target_on_the_recorded_model_drives_the_joints_to_it():
     with launcher.serve_molmo_spaces() as (host, port):
         conn = EnvConnection(host, port)
         try:
-            start = conn.reset(_episode_token(_OPEN_BENCHMARK))[protocol.FRAME_OBS][protocol.OBS_JOINT_POS]
+            frame = conn.reset(_scene_token(_OPEN_BENCHMARK), _episode_draw(1))
+            start = frame[protocol.FRAME_OBS][protocol.OBS_JOINT_POS]
             target = _recorded_model_fk(np.asarray(start, dtype=np.float64) + _JOINT_STEP)
             steps = [conn.step(_cartesian_action(target))[protocol.FRAME_OBS] for _ in range(_REACH_STEPS)]
         finally:

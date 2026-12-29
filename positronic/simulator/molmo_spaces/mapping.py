@@ -112,9 +112,11 @@ def select_benchmarks(found: list[BenchmarkPath], spec: dict[str, Any]) -> list[
     return selected
 
 
-TOKEN_EPISODE_INDEX = 'episode_index'
-TOKEN_SEED = 'seed'
-# The horizon in seconds that replaces the horizon of the benchmark, or None.
+# In an episode record and a reset draw: the index of the episode in its benchmark.
+DRAW_EPISODE_INDEX = 'episode_index'
+# In a reset draw: the seed of the trial, or None for the seed of the episode.
+DRAW_SEED = 'seed'
+# In a reset token: the horizon in seconds that replaces the horizon of the benchmark. Absent when none replaces it.
 TOKEN_HORIZON_SEC = 'horizon_sec'
 
 SELECT_EPISODES = 'episodes'

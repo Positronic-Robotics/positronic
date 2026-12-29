@@ -10,8 +10,8 @@ clones, one per slot.
 The wire contract:
 
 - The robot module states the action that the env steps from the wire commands, and the arm fields of an observation.
-- The reset token names the RoboLab env, the instruction variant and the camera set, and carries no seed: RoboLab's
-  eval path has no seed hook. A reset rebuilds the scene only when its ``scene_key`` changes.
+- The reset token names the RoboLab env, the instruction variant and the camera set. A reset reads no draw, because
+  RoboLab's eval path has no seed hook. A reset rebuilds the scene only when its ``scene_key`` changes.
 - A success ends its episode ``success_tail.TAIL_SEC`` later, or earlier at the time limit or at a fault of its arm
   state, so that the video shows the result. The clone runs on under its client's commands until then, and the
   success stays.
@@ -356,7 +356,7 @@ class RobolabEnv(EnvProtocol):
         return tailed
 
     @telemetry.traced(telemetry.SPAN_ENV_RESET)
-    def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
+    def reset(self, token: dict[str, Any], draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         num_envs = self._max_envs if slots is None else slots
         if not 1 <= num_envs <= self._max_envs:
             raise ValueError(f'{num_envs} scene clones asked for, but this server steps 1 to {self._max_envs}')
@@ -401,7 +401,7 @@ class RobolabEnv(EnvProtocol):
         }
 
     @telemetry.traced(telemetry.SPAN_ENV_RESET)
-    def reset_slot(self, token: dict[str, Any], slot: int) -> dict[str, Any]:
+    def reset_slot(self, token: dict[str, Any], draw: Any, slot: int) -> dict[str, Any]:
         """Reset clone ``slot`` alone, with the task of the batch, while the other clones keep their state.
 
         The reset writes the default state of the clone into the scene and does not step the physics. It runs twice, as

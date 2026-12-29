@@ -66,7 +66,7 @@ from positronic.eval import Embodiment, InferenceCharge, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, LIVE_FRAME_TIMEOUT_S, InferenceClient
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.base import Policy, PolicyEnd, PolicyGenerator, PolicyRun, Runtime, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.image import opencv_jpeg
 from positronic.policy.codecs.metadata import ACTION
@@ -5127,7 +5127,7 @@ class _Watching(Policy):
     def __init__(self):
         self.observations = 0
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         obs = yield
         while True:
             self.observations += 1

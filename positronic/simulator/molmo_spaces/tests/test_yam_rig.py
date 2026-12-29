@@ -132,11 +132,8 @@ def test_the_server_answers_a_reset_and_a_step_with_the_rig_yam():
                 mapping.WITH_RIGHT_SHOULDER: False,
                 mapping.SELECT_EPISODES: 0,
             })
-            frame = conn.reset({
-                **{d: record[d] for d in mapping.BenchmarkPath._fields},
-                mapping.TOKEN_EPISODE_INDEX: 0,
-                mapping.WITH_RIGHT_SHOULDER: False,
-            })
+            token = {**{d: record[d] for d in mapping.BenchmarkPath._fields}, mapping.WITH_RIGHT_SHOULDER: False}
+            frame = conn.reset(token, {mapping.DRAW_EPISODE_INDEX: 0, mapping.DRAW_SEED: None})
             obs = frame[protocol.FRAME_OBS]
             for name in yam_spec.CAMERAS:
                 assert obs[name].shape == (yam_spec.CAMERA_HEIGHT, yam_spec.CAMERA_WIDTH, 3)

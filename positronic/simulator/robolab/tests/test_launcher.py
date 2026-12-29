@@ -268,7 +268,7 @@ class _OneTaskEnv(EnvProtocol):
             }
         ]
 
-    def reset(self, token: Any, slots: int | None = None) -> dict[str, Any]:
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         raise AssertionError('the listing needs no reset')
 
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:

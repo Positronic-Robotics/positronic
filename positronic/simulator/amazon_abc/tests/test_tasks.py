@@ -46,22 +46,33 @@ def test_the_adapter_names_a_task_the_way_the_reset_token_does():
     params = adapter.task_params([{mapping.TASK_NAME: 'put_plastic_bottles_in_bin'}])
 
     assert params == [{eval_keys.TASK: 'put_plastic_bottles_in_bin'}]
-    token = adapter.reset_token({
+    trial = {
         **params[0],
         abc_keys.CAMERA_HEIGHT: 168,
         abc_keys.CAMERA_WIDTH: 224,
         abc_keys.CAMERA_VIEW: mapping.CameraView.D405.value,
         abc_keys.EPISODE_STEPS: 50,
         eval_keys.SEED: 7,
-    })
-    assert token == {
+    }
+    assert adapter.reset_token(trial) == {
         mapping.TOKEN_TASK: 'put_plastic_bottles_in_bin',
-        mapping.TOKEN_SEED: 7,
         mapping.TOKEN_CAMERA_HEIGHT: 168,
         mapping.TOKEN_CAMERA_WIDTH: 224,
         mapping.TOKEN_CAMERA_VIEW: mapping.CameraView.D405.value,
         mapping.TOKEN_EPISODE_STEPS: 50,
     }
+    assert adapter.reset_draw(trial) == {mapping.DRAW_SEED: 7}
+
+
+def test_the_trials_of_one_task_share_a_token_and_draw_their_own_seeds(asked: list[Any]):
+    trials = abc_cfg.put_bottles.override(trial_count=2, seed=3).instantiate().tasks()
+    adapter = AbcAdapter(CAMERAS)
+    scenes = [trial.prepare_args[eval_keys.SCENE] for trial in trials]
+
+    first, second, other, _ = [adapter.reset_token(scene) for scene in scenes]
+    assert first == second != other
+    assert adapter.reset_token({k: v for k, v in scenes[0].items() if k != eval_keys.SEED}) == first
+    assert [adapter.reset_draw(scene) for scene in scenes[:2]] == [{mapping.DRAW_SEED: 3}, {mapping.DRAW_SEED: 4}]
 
 
 def test_the_env_answers_which_tasks_the_sweep_runs(asked):

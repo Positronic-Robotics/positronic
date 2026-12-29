@@ -9,6 +9,11 @@ OSC_SCALE = (0.05, 0.05, 0.05, 0.5, 0.5, 0.5)
 # The environment variable LIBERO reads its config dir from.
 CONFIG_PATH_ENV = 'LIBERO_CONFIG_PATH'
 
+# The fields of a reset draw. The seed selects a saved init-state and re-randomizes the scene, and None draws one at
+# random. The state is a recorded full physics state that the reset restores, with no seed beside it.
+DRAW_SEED = 'seed'
+DRAW_STATE = 'state'
+
 # The scene a trial runs: the task, as ``task_params`` names it from the env's task records, plus the render
 # and control settings the eval config owns; ``_reset_token`` reads them back. The server caches an env by
 # ``(suite, task_id, camera_resolution, control_mode)``.

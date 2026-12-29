@@ -36,7 +36,7 @@ from positronic.offboard.client import (
 from positronic.policy import keys as policy_keys
 from positronic.utils.lazy import OverlayMapping
 
-from .base import Obs, Policy, PolicyRun, Processor, Runtime, Step
+from .base import Obs, Policy, PolicyGenerator, PolicyRun, Processor, Runtime, Step
 from .codecs import PolicyCommandError
 from .codecs.action import JointPositionAction
 from .compatibility import value_only_stack, without_legacy_defaults
@@ -344,7 +344,7 @@ class RemotePolicy(Policy):
         return OverlayMapping(obs, remove=unasked) if unasked else obs
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyRun:
+    def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyGenerator:
         session = self._client.new_session(args=args, kwargs=kwargs)
         del args, kwargs
         execution = None
@@ -388,8 +388,8 @@ class RemotePolicy(Policy):
 
             recorded_usage = None
             infer = _RecordedInference(runtime, session, compress_images, self._jpeg_quality)
-            run = value_only_stack(stack).run(execution, infer)
-            obs = yield next(run)
+            run = PolicyRun(value_only_stack(stack).run(execution, infer))
+            obs = yield run.signature
             while True:
                 try:
                     step = run.send(self._without_unasked(obs, asked))
