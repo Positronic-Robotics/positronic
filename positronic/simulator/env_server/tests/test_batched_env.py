@@ -59,8 +59,10 @@ class _ClonedScene(EnvProtocol):
         self._steps = [0] * len(ends_at)
         self._grips = [0.0] * len(ends_at)
         self.resets: list[Any] = []
+        self.draws: list[dict[int, Any]] = []  # the draws of each reset, by env slot
         self.built: list[int] = []  # the clone count of each reset
-        self.slot_resets: list[tuple[Any, int]] = []  # the token and the env slot of each reset of one slot
+        # the token, the draw and the env slot of each reset of one slot
+        self.slot_resets: list[tuple[Any, Any, int]] = []
         self.stepped: list[set[int]] = []  # the slots each env step received an action for
 
     @property
@@ -73,8 +75,9 @@ class _ClonedScene(EnvProtocol):
     def _observed(self, slot: int) -> dict[str, Any]:
         return {_STEPS: np.full(2, self._steps[slot], dtype=np.float64), _GRIP: self._grips[slot]}
 
-    def reset(self, token: Any, slots: int | None = None) -> dict[str, Any]:
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         self.resets.append(token)
+        self.draws.append(draws)
         if token == _FAILING_TOKEN:
             raise ValueError(f'no scene for {token!r}')
         self._ends_at = self._max_ends_at[: self.num_slots if slots is None else slots]
@@ -88,8 +91,8 @@ class _ClonedScene(EnvProtocol):
             protocol.FRAME_CONTROL_DT: 0.1,
         }
 
-    def reset_slot(self, token: Any, slot: int) -> dict[str, Any]:
-        self.slot_resets.append((token, slot))
+    def reset_slot(self, token: Any, draw: Any, slot: int) -> dict[str, Any]:
+        self.slot_resets.append((token, draw, slot))
         self._steps[slot], self._grips[slot] = 0, 0.0
         return {
             protocol.SLOTS: {slot: {protocol.FRAME_OBS: self._observed(slot)}},
@@ -264,12 +267,12 @@ def test_a_refill_resets_an_ended_slot_while_its_neighbour_runs():
     with _clients(env) as (first, second):
         _together(lambda: first.reset('scene'), lambda: second.reset('scene'))
         _together(lambda: first.step(_action(0.0)), lambda: second.step(_action(0.0)))
-        refilled = first.reset('scene', 2, refill=True)
+        refilled = first.reset('scene', 'new draw', batch_size=2, refill=True)
         stepped, neighbour = _together(lambda: first.step(_action(0.5)), lambda: second.step(_action(0.0)))
 
     assert _steps(refilled) == 0.0 and _steps(stepped) == 1.0 and _steps(neighbour) == 2.0
     assert stepped[protocol.FRAME_OBS][_GRIP] == pytest.approx(0.5)
-    assert env.resets == ['scene'] and env.slot_resets == [('scene', 0)]
+    assert env.resets == ['scene'] and env.slot_resets == [('scene', 'new draw', 0)]
     assert env.stepped == [{0, 1}, {0, 1}]
 
 
@@ -278,7 +281,7 @@ def test_a_refill_of_a_slot_whose_episode_still_runs_is_refused():
     with _clients(env) as (first, second):
         _together(lambda: first.reset('scene'), lambda: second.reset('scene'))
         with pytest.raises(RuntimeError, match='still runs'):
-            first.reset('scene', 2, refill=True)
+            first.reset('scene', batch_size=2, refill=True)
 
     assert env.slot_resets == []
 
@@ -298,14 +301,14 @@ def test_a_new_client_refills_the_env_slot_that_a_client_left():
         second.close()
 
     assert stepped[protocol.FRAME_OBS][_GRIP] == pytest.approx(0.7)
-    assert env.slot_resets == [('scene', 0)]
+    assert env.slot_resets == [('scene', None, 0)]
 
 
 @pytest.mark.timeout(60.0)
 def test_a_refill_finds_no_env_slot_while_every_slot_of_the_batch_is_held():
     env = _ClonedScene(ends_at=[5, 5, 5])
     with _clients(env) as (first, second, third):
-        _together(lambda: first.reset('scene', 2), lambda: second.reset('scene', 2))
+        _together(lambda: first.reset('scene', batch_size=2), lambda: second.reset('scene', batch_size=2))
         with pytest.raises(RuntimeError, match='every env slot of the batch of 2 is held'):
             third.reset('scene', refill=True)
     assert env.slot_resets == []
@@ -322,7 +325,7 @@ def test_a_refill_into_another_batch_is_refused(token, batch_size, error):
         _together(lambda: first.reset('scene'), lambda: second.reset('scene'))
         _together(lambda: first.step(_action(0.0)), lambda: second.step(_action(0.0)))
         with pytest.raises(RuntimeError, match=error):
-            first.reset(token, batch_size, refill=True)
+            first.reset(token, batch_size=batch_size, refill=True)
     assert env.slot_resets == []
 
 
@@ -331,12 +334,12 @@ def test_a_refill_is_refused_while_a_slot_waits_to_join_the_next_batch():
     env = _ClonedScene(ends_at=[1, 5, 5])
     with serve_env(env) as (host, port), ThreadPoolExecutor(1) as pool:
         first, second, third = (_connect(host, port) for _ in range(3))
-        _together(lambda: first.reset('scene', 2), lambda: second.reset('scene', 2))
+        _together(lambda: first.reset('scene', batch_size=2), lambda: second.reset('scene', batch_size=2))
         _together(lambda: first.step(_action(0.0)), lambda: second.step(_action(0.0)))
-        joining = pool.submit(third.reset, 'scene', 1)
+        joining = pool.submit(third.reset, 'scene', batch_size=1)
         assert _held_back(joining)
         with pytest.raises(RuntimeError, match='waits to join the next batch'):
-            first.reset('scene', 2, refill=True)
+            first.reset('scene', batch_size=2, refill=True)
         first.close()
         second.close()
         joining.result(timeout=10.0)
@@ -635,10 +638,49 @@ def test_the_server_keeps_serving_after_every_slot_leaves():
 
 @pytest.mark.timeout(60.0)
 def test_slots_that_ask_for_different_resets_are_refused():
-    """The clones share one scene, so one batch reset cannot serve two tokens."""
+    """The clones share one scene, so one batch reset cannot serve two tokens, also with one draw."""
     with _clients(_ClonedScene(ends_at=[9, 9])) as (first, second):
         with pytest.raises(RuntimeError, match='all slots of one env server share one scene and one task'):
-            _together(lambda: first.reset('one scene'), lambda: second.reset('another scene'))
+            _together(lambda: first.reset('one scene', 1), lambda: second.reset('another scene', 1))
+
+
+@pytest.mark.timeout(60.0)
+def test_slots_of_one_token_reset_together_each_with_its_own_draw():
+    """The client on slot 0 never resets, so the clients on slots 1 and 2 drive clones 0 and 1."""
+    env = _ClonedScene(ends_at=[9, 9, 9])
+    with _clients(env) as (_idle, first, second):
+        _together(
+            lambda: first.reset('scene', {'seed': 3}, batch_size=2),
+            lambda: second.reset('scene', {'seed': 4}, batch_size=2),
+        )
+    assert env.resets == ['scene'] and env.draws == [{0: {'seed': 3}, 1: {'seed': 4}}]
+
+
+@pytest.mark.timeout(60.0)
+def test_a_later_reset_of_a_batch_takes_the_new_draws_of_the_slots_that_stay():
+    env = _ClonedScene(ends_at=[9, 9])
+    with _clients(env) as (first, second):
+        _together(lambda: first.reset('scene', 1), lambda: second.reset('scene', 2))
+        first.close()
+        second.reset('scene', 4)
+    assert env.draws == [{0: 1, 1: 2}, {1: 4}]
+
+
+@pytest.mark.timeout(60.0)
+def test_a_client_with_no_draw_sends_no_draw_field(monkeypatch: pytest.MonkeyPatch):
+    sent: list[dict[str, Any]] = []
+    request = EnvConnection._request
+
+    def recording_request(conn: EnvConnection, msg: dict[str, Any]) -> dict[str, Any]:
+        sent.append(msg)
+        return request(conn, msg)
+
+    env = _ClonedScene(ends_at=[9])
+    with _clients(env) as (conn,):
+        monkeypatch.setattr(EnvConnection, '_request', recording_request)
+        conn.reset('scene')
+    assert sent == [{protocol.CMD: protocol.Command.RESET.value, protocol.TOKEN: 'scene'}]
+    assert env.draws == [{0: None}]
 
 
 @pytest.mark.timeout(60.0)
@@ -738,10 +780,10 @@ def test_a_refill_proxy_resets_its_clone_alone_into_the_batch():
     env = _ClonedScene(ends_at=[99, 99])
     with serve_env(env, join_deadline=0.2) as (host, port):
         first = _connect(host, port)
-        first.reset(None, 2)  # the deadline starts the batch with one of its two clones
+        first.reset(None, batch_size=2)  # the deadline starts the batch with one of its two clones
         first.close()
         grip = _drive_one_proxy(host, port, 0.5, threading.Barrier(1), batch_size=2, refill=True)
-    assert grip == 0.5 and env.resets == [None] and env.slot_resets == [(None, 0)]
+    assert grip == 0.5 and env.resets == [None] and env.slot_resets == [(None, None, 0)]
 
 
 def test_an_env_serves_one_slot_unless_it_says_otherwise():
@@ -768,9 +810,9 @@ class _SlowScene(_ClonedScene):
         super().__init__([1])
         self._load_s = load_s
 
-    def reset(self, token: Any, slots: int | None = None) -> dict[str, Any]:
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         time.sleep(self._load_s)
-        return super().reset(token, slots)
+        return super().reset(token, draws, slots)
 
 
 @pytest.mark.timeout(10.0)

@@ -326,7 +326,7 @@ class _MolmoObservationEnv(EnvProtocol):
             }
         ]
 
-    def reset(self, token, slots=None):
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         self.tokens.append(token)
         self.actions.clear()
         return {

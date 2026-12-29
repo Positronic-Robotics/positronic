@@ -6,6 +6,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
+from typing import Any
 
 import numpy as np
 import pos3
@@ -213,7 +214,7 @@ def test_transport_is_transparent(env_server):
     seed = 7
 
     direct = make_mujoco_env(list(CAMERAS.values()))
-    direct_reset = protocol.slot_frame(direct.reset(seed), 0)
+    direct_reset = protocol.slot_frame(direct.reset(seed, {}), 0)
     base = np.asarray(direct_reset[protocol.FRAME_OBS]['q'])
     actions = [
         protocol.single_arm_action(
@@ -749,7 +750,7 @@ def test_cartesian_delta_matches_absolute_target():
     lift = np.array([0.0, 0.0, 0.04])
 
     abs_env = make_mujoco_env(list(CAMERAS.values()))
-    reset = protocol.slot_frame(abs_env.reset(seed), 0)
+    reset = protocol.slot_frame(abs_env.reset(seed, {}), 0)
     ee0 = np.asarray(reset[protocol.FRAME_OBS]['ee_pos'])
     target = geom.Transform3D(ee0 + lift, geom.Rotation.from_quat(reset[protocol.FRAME_OBS]['ee_quat']))
     absolute = protocol.single_arm_action(
@@ -759,7 +760,7 @@ def test_cartesian_delta_matches_absolute_target():
     abs_env.close()
 
     delta_env = make_mujoco_env(list(CAMERAS.values()))
-    delta_env.reset(seed)
+    delta_env.reset(seed, {})
     delta = geom.Transform3D(lift, geom.Rotation.identity)
     delta_action = protocol.single_arm_action(
         {protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA, protocol.COMMAND_DELTA: delta.as_vector(rotmat)}, 0.0
@@ -791,7 +792,7 @@ class _CountdownEnv(EnvProtocol):
             raise ValueError(f'_CountdownEnv serves {_COUNTDOWN!r}, not {names}')
         return [{'name': name, protocol.TASK_INSTRUCTION: f'count down from {name}'} for name in names]
 
-    def reset(self, token, slots=None):
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         self._steps = 0
         meta = {'task': _COUNTDOWN}
         return {
@@ -967,8 +968,8 @@ class _GoalPerStepEnv(_CountdownEnv):
         super().__init__()
         self.goals: list[str] = []
 
-    def reset(self, token, slots=None):
-        frame = super().reset(token)
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
+        frame = super().reset(token, draws)
         self.goals = ['reset']
         frame[protocol.SLOTS][0][protocol.FRAME_GOAL] = self.goals[-1]
         return frame

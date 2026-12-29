@@ -149,7 +149,7 @@ def main() -> None:
         mapping.TOKEN_SEED: args.seed,
         mapping.WITH_RIGHT_SHOULDER: True,
     }
-    sim_env.reset(token)
+    sim_env.reset(token, {})
     print(f'molmo_spaces episode {args.episode_index} (seed {args.seed})')
     try:
         _check_fk_identity(sim_env)

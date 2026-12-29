@@ -99,7 +99,7 @@ def _goal_qpos(c) -> np.ndarray:
 
 def _reset(env: LiberoEnv, token: dict) -> dict:
     """Reset the env under validation and report its one slot's frame."""
-    return protocol.slot_frame(env.reset(token), 0)
+    return protocol.slot_frame(env.reset(token, {}), 0)
 
 
 def _step(env: LiberoEnv, action: dict) -> dict:

@@ -28,7 +28,7 @@ PID = os.getpid()
 class Pid(EnvProtocol):
     def tasks(self, spec):
         return [{'pid': PID, protocol.TASK_INSTRUCTION: 'wait'}]
-    def reset(self, token, slots=None):
+    def reset(self, token, draws, slots=None):
         frame = {protocol.SLOTS: [{protocol.FRAME_OBS: PID}], protocol.FRAME_META: {'pid': PID}}
         return {**frame, protocol.FRAME_ROBOT_META: {}, protocol.FRAME_CONTROL_DT: 0.1}
     def step(self, actions):
