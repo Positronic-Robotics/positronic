@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 from websockets.frames import OP_PING
 from websockets.sync.client import connect
+from websockets.sync.server import ServerConnection
 from websockets.sync.server import serve as websocket_serve
 
 import pimm
@@ -29,6 +30,7 @@ from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server import server as server_module
 from positronic.simulator.env_server.adapter import EnvAdapter
 from positronic.simulator.env_server.client import EnvConnection
+from positronic.simulator.env_server.launcher import free_port
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem
 from positronic.simulator.env_server.server import DEFAULT_JOIN_DEADLINE, EnvProtocol
 from positronic.simulator.env_server.tests.conftest import serve_env
@@ -667,19 +669,29 @@ def test_a_later_reset_of_a_batch_takes_the_new_draws_of_the_slots_that_stay():
 
 
 @pytest.mark.timeout(60.0)
-def test_a_client_with_no_draw_sends_no_draw_field(monkeypatch: pytest.MonkeyPatch):
-    sent: list[dict[str, Any]] = []
-    request = EnvConnection._request
+def test_a_client_with_no_draw_sends_no_draw_field():
+    received: list[dict[str, Any]] = []
 
-    def recording_request(conn: EnvConnection, msg: dict[str, Any]) -> dict[str, Any]:
-        sent.append(msg)
-        return request(conn, msg)
+    def handler(connection: ServerConnection) -> None:
+        for raw in connection:
+            received.append(protocol.decode(raw))
+            connection.send(protocol.encode({protocol.OK: True}))
 
+    host, port = 'localhost', free_port()
+    with websocket_serve(handler, host, port) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        conn = EnvConnection(host, port)
+        conn.reset('scene')
+        conn.close()
+        server.shutdown()
+    assert received[0] == {protocol.CMD: protocol.Command.RESET.value, protocol.TOKEN: 'scene'}
+
+
+@pytest.mark.timeout(60.0)
+def test_an_env_gets_none_for_a_slot_whose_client_sends_no_draw():
     env = _ClonedScene(ends_at=[9])
     with _clients(env) as (conn,):
-        monkeypatch.setattr(EnvConnection, '_request', recording_request)
         conn.reset('scene')
-    assert sent == [{protocol.CMD: protocol.Command.RESET.value, protocol.TOKEN: 'scene'}]
     assert env.draws == [{0: None}]
 
 

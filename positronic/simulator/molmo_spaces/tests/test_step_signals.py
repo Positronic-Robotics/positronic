@@ -66,7 +66,10 @@ def molmo_env_module(monkeypatch: pytest.MonkeyPatch) -> Any:
         load_all_episodes=lambda *args, **kwargs: [],
     )
     _stub('molmo_spaces.evaluation.configs')
-    _stub('molmo_spaces.evaluation.configs.evaluation_configs', JsonBenchmarkEvalConfig=object)
+    _stub(
+        'molmo_spaces.evaluation.configs.evaluation_configs',
+        JsonBenchmarkEvalConfig=type('JsonBenchmarkEvalConfig', (), {'policy_dt_ms': 100.0}),
+    )
     _stub('molmo_spaces.evaluation.eval_main', determine_task_horizon=lambda *args, **kwargs: 10.0)
     _stub('molmo_spaces.tasks')
     _stub('molmo_spaces.tasks.json_eval_task_sampler', JsonEvalTaskSampler=object)
@@ -149,21 +152,25 @@ class _TaskSampled(Exception):
 
 @pytest.mark.parametrize(('seed', 'built_seed'), [(7, 7), (None, 2)], ids=['trial_seed', 'episode_seed'])
 def test_molmo_reset_builds_the_episode_and_the_seed_of_its_draw(
-    molmo_env_module: Any, seed: int | None, built_seed: int
+    molmo_env_module: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, seed: int | None, built_seed: int
 ) -> None:
     built = []
 
-    def sample(cfg: Any, episode: Any) -> None:
-        built.append((episode.house_index, cfg.seed))
-        raise _TaskSampled
+    class _Sampler:
+        def __init__(self, cfg: Any, episode: Any) -> None:
+            self._seed = cfg.seed
 
-    env = object.__new__(molmo_env_module.MolmoSpacesEnv)
-    env._hooks = sys.modules['env_hook'].Hooks(None)
-    env._sampler = None
-    env._episodes_of = lambda bench: [types.SimpleNamespace(house_index=house) for house in (10, 11, 12)]
-    env._eval_config = lambda bench, episode, hook: types.SimpleNamespace(policy_dt_ms=100.0)
-    env._new_sampler = sample
+        def sample_task(self, house_index: int) -> None:
+            built.append((house_index, self._seed))
+            raise _TaskSampled
+
+    episodes = [types.SimpleNamespace(house_index=house, scene_dataset='scenes') for house in (10, 11, 12)]
+    monkeypatch.setattr(molmo_env_module, 'load_all_episodes', lambda path: episodes)
+    monkeypatch.setattr(molmo_env_module, 'JsonEvalTaskSampler', _Sampler)
     bench = mapping.BenchmarkPath('suite', 'scenes', 'config', 'benchmark')
+    bench.under(tmp_path).mkdir(parents=True)
+    (bench.under(tmp_path) / mapping.MOLMO_BENCHMARK_MANIFEST).touch()
+    env = molmo_env_module.MolmoSpacesEnv(tmp_path, {})
 
     with pytest.raises(_TaskSampled):
         env.reset(

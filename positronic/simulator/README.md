@@ -78,13 +78,6 @@ RoboLab, has the draw `None`, and its client sends none.
 
 For each adapter, write a test that two trials of one scene give the same token.
 
-| Integration | Draw |
-| --- | --- |
-| RoboLab | none |
-| ABC | the seed |
-| LIBERO | the seed, or the recorded state of a demo replay |
-| MolmoSpaces | the episode index and the seed |
-
 ### The instruction of a task
 
 Each task record that an env lists carries `instruction`. By default, the driver publishes that text at episode
