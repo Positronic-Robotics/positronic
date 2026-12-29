@@ -147,12 +147,22 @@ def test_the_finger_colliders_follow_the_outline_of_the_i2rt_tip(model: mujoco.M
         if model.geom_bodyid[geom] == model.body(f'{side}_{finger}').id and model.geom_contype[geom] == 0
     ]
     tip = _geom_in_wrist(model, data, side, visual)
-    pad = _geom_in_wrist(model, data, side, model.geom(f'{side}_{finger}_pad').id)
+    pad, carriage = (
+        _geom_in_wrist(model, data, side, model.geom(f'{side}_{finger}_{part}').id)
+        for part in (spec.PAD_BOX, spec.CARRIAGE_BOX)
+    )
     assert pad[:, 2].min() == pytest.approx(tip[:, 2].min(), abs=1e-4)
-    for z in (pad[:, 2].min(), pad[:, 2].max()):
-        ring, slab = pad[np.isclose(pad[:, 2], z, atol=1e-6)], tip[np.abs(tip[:, 2] - z) < 2e-3]
+    assert carriage[:, 2].min() == pytest.approx(pad[:, 2].max(), abs=1e-6)
+    box = spec.FINGER_BOXES[spec.CARRIAGE_BOX]
+    assert carriage[:, 2].max() == pytest.approx(box['center'][2] + box['size'][2] / 2, abs=1e-6)
+    # The levels where the i2rt tip has vertices all around: the ends of the pad and the widest part of the carriage.
+    for part, z in ((pad, pad[:, 2].min()), (pad, pad[:, 2].max()), (carriage, -0.0757)):
+        ring, slab = part[np.isclose(part[:, 2], z, atol=1e-6)], tip[np.abs(tip[:, 2] - z) < 2e-3]
         assert np.ptp(ring[:, 0]) == pytest.approx(np.ptp(slab[:, 0]), abs=2.5e-3)
         assert np.abs(ring[:, 1]).max() == pytest.approx(np.abs(slab[:, 1]).max(), abs=1e-3)
+    # The inner face of the carriage recedes from the pad plane, as the tip does.
+    recess = [np.abs(carriage[np.isclose(carriage[:, 2], z, atol=1e-6)][:, 1]).min() for z in (-0.1162, -0.0757)]
+    assert recess == pytest.approx([0.2e-3, 2.62e-3], abs=1e-6)
 
 
 def test_the_robolab_labels_name_links_and_joints_of_the_urdf(urdf):

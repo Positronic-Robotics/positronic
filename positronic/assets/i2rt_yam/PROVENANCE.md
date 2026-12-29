@@ -25,7 +25,8 @@ Changes from the source:
 
 `tip_left_pad.stl`, `tip_left_carriage.stl`, `tip_right_pad.stl` and `tip_right_carriage.stl` are not from i2rt. Each
 is one convex piece of the outline of `tip_left.stl` or `tip_right.stl`, in the frame of `link6` with the fingers
-closed. The pad narrows from 36 x 8 mm to 13 x 3 mm at its end. The RoboLab YAM uses them as its finger colliders.
+closed. The pad narrows from 36 x 8 mm to 13 x 3 mm at its end. The carriage goes on to the gripper housing, and its
+inner face recedes from the pad plane by 0.2 mm to 3.2 mm. The RoboLab YAM uses them as its finger colliders.
 
 ## The `gripper` site
 
