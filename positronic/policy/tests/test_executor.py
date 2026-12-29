@@ -10,11 +10,14 @@ from typing import cast
 
 import pytest
 
+from pimm.time import Time
 from positronic import telemetry, telemetry_keys
 from positronic.eval import InferenceCharge
 from positronic.policy import executor as module
 from positronic.policy.base import NotAnswered, Policy, PolicyEnd, QueueFull, Step
+from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import ExecutionRuntime, Executor, WaitResult, WaitStatus, _UnchargedAnswer
+from positronic.policy.keys import OBS
 
 
 @pytest.fixture
@@ -91,6 +94,7 @@ def test_worker_span_keeps_parent_after_processor_yields(executors, tmp_path):
             return 42
 
     class Submit(Policy):
+        @telemetry.instrument(profile=telemetry.Level.STEP)
         def run(self, runtime):
             yield
             answer = runtime.submit(work)
@@ -100,7 +104,8 @@ def test_worker_span_keeps_parent_after_processor_yields(executors, tmp_path):
             return PolicyEnd.COMPLETE
 
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'async-stack'):
-        run = runtime.start(Submit())
+        run = Submit().run(runtime)
+        next(run)
         try:
             assert run.send({}) == Step({}, 1)
             release.set()
@@ -116,25 +121,10 @@ def test_worker_span_keeps_parent_after_processor_yields(executors, tmp_path):
     [child] = [s for s in spans if s.name == 'worker_child']
     assert len(calls) == 2
     assert all(s.parent_id is None for s in calls)
+    assert telemetry_keys.ATTR_SAMPLE_AGE_MS not in worker.attrs
     assert worker.parent_id == calls[0].span_id
     assert child.parent_id == worker.span_id
     assert calls[0].end_ns <= child.start_ns <= child.end_ns <= worker.end_ns <= calls[1].start_ns
-
-
-def test_worker_span_holds_the_observation_age_when_the_call_starts(executors, tmp_path):
-    runtime, now = executors()
-    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'obs-age'):
-        now[0] = 50_000_000
-        cast(_UnchargedAnswer[None], runtime.submit(lambda: None)).call.result(timeout=5)
-        runtime.start_tick(20_000_000)
-        cast(_UnchargedAnswer[None], runtime.submit(lambda: None)).call.result(timeout=5)
-        runtime.close()
-    spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
-    unknown, observed = sorted(
-        (s for s in spans if s.name == telemetry_keys.SPAN_POLICY_SUBMIT), key=lambda s: s.start_ns
-    )
-    assert telemetry_keys.ATTR_OBS_AGE_MS not in unknown.attrs
-    assert observed.attrs[telemetry_keys.ATTR_OBS_AGE_MS] == pytest.approx(30.0)
 
 
 @pytest.mark.parametrize('read_first', [False, True])
@@ -743,9 +733,7 @@ def test_execution_limits_are_independent_and_share_completions(executors):
                     with pytest.raises(QueueFull):
                         execution.submit(lambda: None)
                 now[0] = 123
-                runtime.start_tick(None)
-                assert first.time_ns == second.time_ns == runtime.time_ns == 123
-                assert first.tick == second.tick == runtime.tick
+                assert runtime.start_tick() == {OBS.TIME_NS: 123, OBS.TICK: 0}
                 second.set_metadata('value', 42)
                 assert runtime.metadata_snapshot()['value'] == 42
             finally:
@@ -823,3 +811,27 @@ def test_closing_an_execution_leaves_other_executions_usable(executors):
         answer = second.submit(lambda: 42)
         assert runtime.wait(timeout_sec=1).status is WaitStatus.ANSWERS_READY
         assert answer.result() == 42
+
+
+def test_a_submitted_function_inherits_the_recording_scope():
+    stamps = iter(range(1, 100))
+    log = EpisodeLog(lambda: Time(world=next(stamps)))
+
+    def report() -> None:
+        telemetry.append('call', {'id': 2})
+        telemetry.set_static('calls', 1)
+
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        execution = ExecutionRuntime(runtime)
+        try:
+            with telemetry.records_to(log), telemetry.scope('base'):
+                telemetry.append('plan', 1)
+                answer = execution.submit(report)
+            assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+            answer.result()
+        finally:
+            execution.close()
+    written = []
+    log.drain(lambda series, value, time: written.append((series, value, time['world'])))
+    assert written == [('base.plan', 1, 1), ('base.call.id', 2, 2)]
+    assert log.statics == {'base.calls': 1}

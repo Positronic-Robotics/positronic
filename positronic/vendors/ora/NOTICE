@@ -1,0 +1,14 @@
+This adapter serves Ora of Amazon FAR (https://github.com/amazon-far/Ora). This repository holds no Ora code and no
+Ora weights.
+
+The Ora code and the released Ora checkpoints are under the Apache License 2.0, Copyright Amazon.com, Inc. or its
+affiliates. Ora's model server and Ora's YAM kinematics run in Ora's own environment, from an Ora checkout that the
+user supplies. backend.py runs there and calls Ora's kinematics. An image that docker/Dockerfile.serve-ora builds holds
+Ora's code, with Ora's own patch of SGLang applied, and two Ora checkpoints. Ora's licence files are in
+/opt/ora-licences of that image.
+
+The rig values in codecs.py (camera frames, arm-base heights, continuity costs and decode settings) and the prompts
+in ORA_PROMPTS are facts that Ora's code states, at commit a5a61e684e6cfc5e9ae503f6fc1ee1f8a7e2f3da. Ora's
+THIRD_PARTY_LICENSES lists the licences of the YAM station models that its kinematics load.
+
+Positronic wrote this adapter. It is not an official product of Amazon FAR.

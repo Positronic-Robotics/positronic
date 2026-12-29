@@ -7,6 +7,7 @@ from positronic_model_server.spec import ARGS, NAME, VERSION
 from positronic import keys as obs_keys
 from positronic.dataset.transforms import Elementwise
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Group, Identity
+from positronic.policy.base import Obs
 
 from .base import Codec, CommandsPathCodec
 
@@ -57,18 +58,23 @@ class BinarizeGripTraining(Codec):
 
 
 class BinarizeGripInference(Codec):
-    """Threshold grip in decoded actions at inference time.
+    """Threshold grip in decoded actions at inference time: a grip above ``threshold`` becomes 1.0, and one at or
+    below it becomes 0.0. With ``close_only``, a grip at or below ``threshold`` stays as it is.
 
-    Compose to the left of action codecs so it runs after action decoding::
+    ``close_only`` publishes version 2; without it the codec publishes version 1. Compose to the left of action
+    codecs so it runs after action decoding::
 
         BinarizeGripInference() | obs & action
     """
 
     WIRE_NAME = 'binarize_grip_inference'
+    WIRE_VERSION = 2
+    BINARY_VERSION = 1
 
-    def __init__(self, threshold: float = 0.5, key: str = obs_keys.TARGET_GRIP):
+    def __init__(self, threshold: float = 0.5, key: str = obs_keys.TARGET_GRIP, close_only: bool = False):
         self._threshold = threshold
         self._key = key
+        self._close_only = close_only
 
     def encode(self, data):
         return data
@@ -78,16 +84,17 @@ class BinarizeGripInference(Codec):
         return Identity()
 
     def _decode_single(self, data: dict) -> dict:
-        if self._key in data:
-            return {**data, self._key: 1.0 if data[self._key] > self._threshold else 0.0}
-        return data
+        if self._key not in data:
+            return data
+        if data[self._key] > self._threshold:
+            return {**data, self._key: 1.0}
+        return data if self._close_only else {**data, self._key: 0.0}
 
     def to_spec(self):
-        return {
-            NAME: self.WIRE_NAME,
-            VERSION: self.WIRE_VERSION,
-            ARGS: {'threshold': self._threshold, 'key': self._key},
-        }
+        args = {'threshold': self._threshold, 'key': self._key}
+        if not self._close_only:
+            return {NAME: self.WIRE_NAME, VERSION: self.BINARY_VERSION, ARGS: args}
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: args | {'close_only': True}}
 
 
 class FlipGrip(CommandsPathCodec):
@@ -118,9 +125,9 @@ class FlipGrip(CommandsPathCodec):
     def _encode_command(self, values: Mapping[str, Any]) -> dict[str, Any]:
         return self._flip_target_grips(values)
 
-    def encode(self, data):
-        # ``data`` belongs to the caller, so the flip goes on a copy.
-        flipped = {key: 1.0 - data[key] for key in self._grips if key in data} | super().encode(data)
+    def encode(self, data: Obs) -> Obs:
+        flipped = {key: 1.0 - data[key] for key in self._grips if key in data}
+        flipped.update(super().encode(data))
         return {**data, **flipped} if flipped else data
 
     @property

@@ -2,18 +2,26 @@
 
 positronic's suite cannot import Isaac Lab, so a robot's check script (``droid_validate.py``, ``yam_validate.py``)
 builds the real env and drives it with no sockets. It prints one line per check, and ``ALL CHECKS PASSED`` only when
-every check passes. With ``--max-envs`` above one it also checks a batch of clones, in an env of its own.
+every check passes. A check script runs its ``main`` through ``run``, so a check that raises exits with status 1.
+With ``--max-envs`` above one it also checks a batch of clones, in an env of its own.
 ``--cameras`` names the camera set of the resets.
 
 Run a check script on a RoboLab-capable box as the launcher runs ``serve.py`` (AppLauncher flags apply)::
 
-    PYTHONPATH=positronic/simulator/env_server \
+    PYTHONPATH=positronic/simulator/env_server:positronic/drivers/roboarm/standalone \
         uv run --extra isaac50 --project <robolab clone> positronic/simulator/robolab/droid_validate.py --headless
+
+On the Isaac Sim 6 stack, the flags are ``--python 3.12 --extra isaac60 --with websockets==17.1``, and
+``UV_PROJECT_ENVIRONMENT=<robolab clone>/.venv-isaac60`` selects the venv of that stack (``launcher.IsaacStack``).
 
 The script of a robot from another package also puts the directory of its robot module on ``PYTHONPATH``.
 """
 
 import argparse
+import os
+import sys
+import traceback
+from collections.abc import Callable
 
 import keys
 import numpy as np
@@ -42,7 +50,7 @@ def token(cameras: str) -> dict:
 
 def reset(env: RobolabEnv, token: dict) -> dict:
     """Reset the env under validation and report its one slot's frame: these checks drive a single scene."""
-    return protocol.slot_frame(env.reset(token), 0)
+    return protocol.slot_frame(env.reset(token, {}), 0)
 
 
 def step(env: RobolabEnv, action: dict) -> dict:
@@ -89,3 +97,17 @@ def passed() -> None:
     # because a redirected stdout is block-buffered and would otherwise lose every check line with it.
     print('ALL CHECKS PASSED', flush=True)
     simulation_app.close()
+
+
+def run(main: Callable[[], None]) -> None:
+    """Run a check script's ``main``, and end the process with status 1 when it raises.
+
+    The Isaac app turns an uncaught exception into status 0, and its shutdown can hang, so a failed check ends here.
+    """
+    try:
+        main()
+    except Exception:
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(1)

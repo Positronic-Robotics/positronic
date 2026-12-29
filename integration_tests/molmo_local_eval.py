@@ -13,6 +13,7 @@ from positronic_evals.scoring import Scores, score
 from positronic.cli.eval.run import SCORE_LINE_PREFIX, score_line
 from positronic.dataset.episode import META_PATH
 from positronic.dataset.local_dataset import LocalDataset
+from positronic.utils import run_and_pass_sigterm
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SMOKE = 'molmo.franka_pick_mini_smoke'
@@ -76,13 +77,12 @@ def run(output_dir: str, eval_name: str, host: str, port: int, wall_timeout: flo
     log = output / LOG_NAME
     print(f'Running {eval_name}; log: {log}', flush=True)
     with log.open('w') as stream:
-        subprocess.run(
+        run_and_pass_sigterm(
             eval_command(eval_name, host, port, output / RECORDING_DIR),
+            wall_timeout,
             cwd=REPO_ROOT,
             stdout=stream,
             stderr=subprocess.STDOUT,
-            check=True,
-            timeout=wall_timeout,
         )
     check_run(output, eval_name)
 

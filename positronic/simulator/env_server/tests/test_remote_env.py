@@ -6,9 +6,11 @@ import time
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from functools import partial
+from typing import Any
 
 import numpy as np
 import pos3
+import psutil
 import pytest
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import OP_PING
@@ -28,7 +30,7 @@ from positronic.dataset.local_dataset import LocalDataset
 from positronic.drivers.roboarm import command as roboarm_command
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE
-from positronic.eval import InferenceCharge
+from positronic.eval import InferenceCharge, mount_pose
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
@@ -174,6 +176,37 @@ def test_serve_subprocess_gives_again_the_port_of_a_launcher_that_exited(monkeyp
             assert given == port
 
 
+def _runs(process: psutil.Process) -> bool:
+    """False also for a zombie, which stays where PID 1 of a container does not reap orphans."""
+    try:
+        return process.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
+@pytest.mark.timeout(60.0)
+def test_serve_subprocess_kills_a_server_below_uv_that_ignores_sigterm(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(launcher, '_STOP_DEADLINE', 0.5)
+    ignore_sigterm = 'import signal\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+    spawned: list[subprocess.Popen] = []
+
+    def spawn(host: str, port: int) -> subprocess.Popen:
+        command = ['uv', 'run', '--no-project', '--', sys.executable, '-c', ignore_sigterm + _LISTEN_SCRIPT, str(port)]
+        spawned.append(subprocess.Popen(command, stdin=subprocess.PIPE, text=True))
+        _let_bind(spawned[0])
+        return spawned[0]
+
+    with serve_subprocess(spawn, 'localhost'):
+        servers = psutil.Process(spawned[0].pid).children(recursive=True)
+    assert servers
+    deadline = time.monotonic() + 10.0
+    while (alive := [server for server in servers if _runs(server)]) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    for server in alive:
+        server.kill()
+    assert not alive
+
+
 @pytest.mark.timeout(60.0)
 def test_transport_is_transparent(env_server):
     """The same seed and actions must yield identical raw observations in-process and over the socket."""
@@ -181,7 +214,7 @@ def test_transport_is_transparent(env_server):
     seed = 7
 
     direct = make_mujoco_env(list(CAMERAS.values()))
-    direct_reset = protocol.slot_frame(direct.reset(seed), 0)
+    direct_reset = protocol.slot_frame(direct.reset(SCENE_NAME, {0: seed}), 0)
     base = np.asarray(direct_reset[protocol.FRAME_OBS]['q'])
     actions = [
         protocol.single_arm_action(
@@ -193,7 +226,7 @@ def test_transport_is_transparent(env_server):
     direct.close()
 
     conn = EnvConnection(host, port)
-    socket_reset = conn.reset(seed)
+    socket_reset = conn.reset(SCENE_NAME, seed)
     socket_steps = [conn.step(action) for action in actions]
     conn.close()
 
@@ -374,6 +407,9 @@ class _CommandOnlyAdapter(WireCommandAdapter):
     def _reset_token(self, params: dict) -> None:
         return None
 
+    def reset_draw(self, params: dict) -> None:
+        return None
+
     def task_params(self, records):
         return []
 
@@ -466,10 +502,20 @@ class TestSingleArm:
     def test_the_wire_names_mirror_the_positronic_keys(self):
         assert protocol.ROBOT_COMMAND == keys.ROBOT_COMMAND
         assert protocol.TARGET_GRIP == keys.TARGET_GRIP
-        assert protocol.arm_channel(protocol.ROBOT_COMMAND, 'left') == keys.arm_channel(keys.ROBOT_COMMAND, 'left')
+        for arm in ('left', None):
+            assert protocol.arm_channel(protocol.ROBOT_COMMAND, arm) == keys.arm_channel(keys.ROBOT_COMMAND, arm)
         assert protocol.ROBOT_STATE == keys.ROBOT_STATE
         assert protocol.JOINTS_SUFFIX == keys.JOINTS_SUFFIX
         assert protocol.MOUNTS == eval_keys.MOUNTS
+
+    def test_the_mount_an_env_writes_reads_back_as_its_arm_base_pose(self):
+        quarter_turn = (np.cos(np.pi / 4), 0.0, 0.0, np.sin(np.pi / 4))
+
+        mount = protocol.mount((0.3, -0.305, 0.3015), quarter_turn)
+
+        assert mount_pose(mount) == geom.Transform3D(
+            np.array([0.3, -0.305, 0.3015]), geom.Rotation.from_quat(quarter_turn)
+        )
 
     def test_it_returns_the_two_channels(self):
         action = protocol.single_arm(protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 0.5))
@@ -707,7 +753,7 @@ def test_cartesian_delta_matches_absolute_target():
     lift = np.array([0.0, 0.0, 0.04])
 
     abs_env = make_mujoco_env(list(CAMERAS.values()))
-    reset = protocol.slot_frame(abs_env.reset(seed), 0)
+    reset = protocol.slot_frame(abs_env.reset(SCENE_NAME, {0: seed}), 0)
     ee0 = np.asarray(reset[protocol.FRAME_OBS]['ee_pos'])
     target = geom.Transform3D(ee0 + lift, geom.Rotation.from_quat(reset[protocol.FRAME_OBS]['ee_quat']))
     absolute = protocol.single_arm_action(
@@ -717,7 +763,7 @@ def test_cartesian_delta_matches_absolute_target():
     abs_env.close()
 
     delta_env = make_mujoco_env(list(CAMERAS.values()))
-    delta_env.reset(seed)
+    delta_env.reset(SCENE_NAME, {0: seed})
     delta = geom.Transform3D(lift, geom.Rotation.identity)
     delta_action = protocol.single_arm_action(
         {protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA, protocol.COMMAND_DELTA: delta.as_vector(rotmat)}, 0.0
@@ -749,7 +795,7 @@ class _CountdownEnv(EnvProtocol):
             raise ValueError(f'_CountdownEnv serves {_COUNTDOWN!r}, not {names}')
         return [{'name': name, protocol.TASK_INSTRUCTION: f'count down from {name}'} for name in names]
 
-    def reset(self, token, slots=None):
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         self._steps = 0
         meta = {'task': _COUNTDOWN}
         return {
@@ -785,7 +831,10 @@ class _CountdownAdapter(EnvAdapter):
     def task_params(self, records):
         return [{eval_keys.TASK: record['name']} for record in records]
 
-    def reset_token(self, params):
+    def reset_token(self, params: dict[str, Any]) -> str:
+        return _COUNTDOWN
+
+    def reset_draw(self, params: dict[str, Any]) -> int | None:
         return params.get(eval_keys.SEED)
 
     def action(self, commands):
@@ -925,8 +974,8 @@ class _GoalPerStepEnv(_CountdownEnv):
         super().__init__()
         self.goals: list[str] = []
 
-    def reset(self, token, slots=None):
-        frame = super().reset(token)
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
+        frame = super().reset(token, draws)
         self.goals = ['reset']
         frame[protocol.SLOTS][0][protocol.FRAME_GOAL] = self.goals[-1]
         return frame
@@ -1107,7 +1156,7 @@ def test_server_failure_crosses_as_error_frame(env_server, message):
     """Rejected commands must reach the client as errors while leaving the connection usable."""
     host, port = env_server
     conn = EnvConnection(host, port)
-    conn.reset(7)
+    conn.reset(SCENE_NAME, 7)
     with pytest.raises(RuntimeError, match='bogus'):
         conn._request(message)
     joints = {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: np.zeros(7)}

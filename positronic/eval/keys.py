@@ -14,8 +14,8 @@ from eval_vocabulary.episode import EndedBy as EndedBy
 
 # The namespace of the names that a trial owns in its record. Each name of a ``done`` payload is under it.
 NAMESPACE = 'eval'
-# The fault of a trial that the env ended because the robot could not go on, as the env names it. Absent for any
-# other trial.
+# The fault of a trial that ended because the robot could not go on: as the env names it, or the ``FaultKind`` value
+# of the device fault that the harness ended it on, such as ``overheat``. Absent for any other trial.
 FAULT = 'eval.fault'
 
 DURATION = 'eval.duration'
@@ -50,9 +50,11 @@ INSTRUCTION = vocabulary.INSTRUCTION
 UNIVERSE = 'eval.universe'
 EMBODIMENT = 'eval.embodiment'
 TIMEOUT = 'eval.timeout'
+# The config that built the rig, with the defaults of each target and each secret redacted.
+RIG_CONFIG = 'rig.config'
 
 # A trial's place in its eval's sweep, stamped into every trial's params and recorded in its episode's
-# statics. ``SEED`` also rides an env's reset token, where absent means the env draws its own.
+# statics. ``SEED`` also rides an env's reset draw, where absent means the env draws its own.
 SEED = vocabulary.SEED
 TRIAL_INDEX = 'eval.trial_index'
 TRIAL_COUNT = 'eval.trial_count'
@@ -67,8 +69,10 @@ SCHEDULE = 'eval.schedule'
 SCHEDULED = 'scheduled'
 EMITTED = 'emitted'
 DROPPED = 'dropped'
-# Milliseconds. ``GAP_MAX_MS`` is the largest time between two emits of one chunk. ``HOLD_SUM_MS`` and
-# ``HOLD_MAX_MS`` are the total and the longest time that the arm holds its last target between two chunks.
+# Milliseconds. ``LATE_SUM_MS`` is the total lateness of the emitted waypoints. ``GAP_MAX_MS`` is the largest time
+# between two emits of one chunk. ``HOLD_SUM_MS`` and ``HOLD_MAX_MS`` are the total and the longest time that the arm
+# holds its last target between two chunks.
+LATE_SUM_MS = 'late_sum_ms'
 LATE_P50_MS = 'late_p50_ms'
 LATE_P90_MS = 'late_p90_ms'
 LATE_MAX_MS = 'late_max_ms'

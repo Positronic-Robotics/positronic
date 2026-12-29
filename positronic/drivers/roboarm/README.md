@@ -53,7 +53,7 @@ pins the YAM constant to poses of the earlier model.
 | Franka FR3 (`franka.py`) | `gripper` | The driver publishes the flange pose times the 2F-85 grip offset, and solves IK at the flange. The `F_T_EE` setting in Desk changes no pose. |
 | MuJoCo panda (`simulator/mujoco/sim.py`) | `gripper` | The site in `panda.xml` and `franka_table.xml`. The sim adds it to an older scene that lacks it. |
 | RoboLab (`simulator/robolab/`) | `gripper` | Ships the FR3 model unchanged. The env measures and drives at `robolab_eef`; `RobolabDroidAdapter` converts, and `robolab/droid_validate.py` checks that conversion against RoboLab's own scene. |
-| RoboLab YAM (`simulator/robolab/yam_spec.py`) | `gripper` | Each arm of the two-arm model carries a `<side>_gripper` link at the site of the i2rt model. The env reports every pose in the world frame of the rig recordings. |
+| RoboLab YAM (`simulator/robolab/yam_spec.py`) | `gripper` | Each arm of the two-arm model carries a `<side>_gripper` link at the site of the i2rt model. `YamEnv` reports every pose in the world frame of the rig recordings, `YamAbcEnv` in ABC's world frame. |
 | MolmoSpaces (`simulator/molmo_spaces/`) | `gripper` | Ships the FR3 model unchanged. The env measures and drives at the 2F-85 grasp site, in the arm base `fr3_link0`. MolmoSpaces' own robot base is at the bottom of the stand below it. |
 | RoboDojo (`simulator/robodojo/`) | `gripper` | The bundled ARX X5 model (`assets/arx_x5`) carries the link `gripper` between the inner faces of the closed fingers. The env measures and drives at `link6`; `RobodojoAdapter` converts, and `robodojo/x5_validate.py` checks the model against RoboDojo's own scene. |
 | LIBERO (`simulator/libero/`) | `gripper` | `LiberoAdapter` takes the env's grip site to be the panda's `end_effector` (`PANDA_HAND_FRAME`); it is not ([#557](https://github.com/Positronic-Robotics/positronic/issues/557)). |
@@ -69,11 +69,12 @@ pins the YAM constant to poses of the earlier model.
    `eval.ROBOT_STATIC_META` does this for one arm.
 4. Report `robot_state.ee_pose` at that site and drive `CartesianPosition` to it.
 5. For `CartesianDelta`, compose through `CartesianDelta.apply`, which applies the command's own `frame`
-   before anchoring on the measured pose.
+   before anchoring on the pose the delta starts from: the measured pose, or the last commanded pose on an arm
+   that stands off its command (`JointDelta` says why).
 
-An arm whose controller runs settings of its own emits the values that the controller reports. The embodiment names
-that emitter in `arm_meta_sources`, keyed by the arm's joint signal, and the harness records each key as
-`{key: {joint signal: value}}`.
+An arm whose controller runs settings of its own emits them: the values that the controller reports, else the values
+that the driver gives it. The embodiment names that emitter in `arm_meta_sources`, keyed by the arm's joint signal,
+and the harness records each key as `{key: {joint signal: value}}`.
 
 For a remote benchmark env that measures somewhere else, give `WireCommandAdapter` a control frame
 for each arm — the transform from `gripper` to what the env uses for that arm — and it converts both paths

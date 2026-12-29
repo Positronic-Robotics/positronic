@@ -12,11 +12,14 @@ system starts, with the per-logger levels `component_log_levels` collected befor
 """
 
 import logging
+import math
 import os
 from collections.abc import Mapping
 from typing import NamedTuple
 
 import coloredlogs
+
+from .time import Clock
 
 LOG_FORMAT = '%(asctime)s.%(msecs)03d [%(levelname)s] (%(filename)s:%(lineno)s) %(message)-80s'
 LOG_DATEFMT = '%H:%M:%S'  # renders the `asctime` in `LOG_FORMAT`, so changing either alone breaks the timestamp
@@ -131,3 +134,33 @@ def init_logging(level: str | int = 'INFO') -> None:
     os.environ[RESOLVED_LOG_LEVEL_ENV] = str(log_level)
     configure_process_logging()  # reads the number just written, so the main process configures as its subprocesses do
     coloredlogs.install(level=log_level, fmt=LOG_FORMAT, datefmt=LOG_DATEFMT)
+
+
+class LogEvery:
+    """Logs to ``logger`` a fault that stands at most once each ``every_s`` of ``clock``, in s. A line of another key
+    logs at once.
+
+    A line's key is the line, or ``key`` where the line alone cannot name the fault: a line that carries a pose differs
+    on each tick, and the fault does not.
+    """
+
+    def __init__(self, logger: logging.Logger, clock: Clock, every_s: float):
+        self._logger, self._clock, self._every_s = logger, clock, every_s
+        self._key: str | None = None
+        self._at = -math.inf
+
+    def _log(self, level: int, message: str, key: str | None) -> None:
+        now = self._clock.now()
+        key = message if key is None else key
+        if key == self._key and now - self._at < self._every_s:
+            return
+        self._key, self._at = key, now
+        self._logger.log(level, message, stacklevel=3)
+
+    def error(self, message: str, key: str | None = None) -> None:
+        """Log ``message`` at ERROR, unless a line of its key logged less than ``every_s`` ago."""
+        self._log(logging.ERROR, message, key)
+
+    def warning(self, message: str, key: str | None = None) -> None:
+        """Log ``message`` at WARNING, unless a line of its key logged less than ``every_s`` ago."""
+        self._log(logging.WARNING, message, key)

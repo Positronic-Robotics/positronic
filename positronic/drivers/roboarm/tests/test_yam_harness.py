@@ -3,17 +3,23 @@
 ``YAM_HARNESS_CASES`` sets the count of random cases (default 8); the CI job of the YAM driver runs more.
 """
 
+import dataclasses
 import os
+from typing import Any
 
 import mujoco
 import numpy as np
 import pytest
+from shared_kinematics import hull_distance  # pyright: ignore[reportMissingImports]
 
 from positronic import geom
 from positronic.drivers.roboarm import command
+from positronic.drivers.roboarm.motion import Motion
+from positronic.drivers.roboarm.tests import reach_return
 from positronic.drivers.roboarm.tests import yam_harness as harness
 from positronic.drivers.roboarm.tests.menagerie_judge import HalfSpace, MenagerieYam, Source
 from positronic.drivers.roboarm.yam import driver as yam
+from positronic.drivers.roboarm.yam.guard import YamGuard
 from positronic.drivers.roboarm.yam.kinematics import YamKinematics
 from positronic.drivers.roboarm.yam.settle import PARK_SETTLE
 
@@ -66,6 +72,17 @@ def test_the_judge_measures_each_moving_body_and_no_camera_that_the_rigs_lack(ju
     assert all(judge_model.model.geom_type[g] == mujoco.mjtGeom.mjGEOM_MESH for p in judge_model.parts for g in p.geoms)
 
 
+def test_a_flat_hull_off_a_point_is_as_far_as_its_plane():
+    """Rounding can make the 4-point simplex of GJK flat; the point is then not inside it."""
+    square = np.array([[x, y, 1.0] for x, y in ((0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0))])
+    assert hull_distance(square, np.zeros((1, 3))) == pytest.approx(1.0)
+
+
+def test_a_hull_around_a_point_is_at_no_distance_from_it():
+    corners = np.array([(1.0, 0.0, -1.0), (-1.0, 1.0, -1.0), (-1.0, -1.0, -1.0), (0.0, 0.0, 1.0)])
+    assert hull_distance(corners, np.zeros((1, 3))) == 0.0
+
+
 def test_with_no_guard_a_target_across_the_mid_plane_takes_the_arm_past_it(judge_model):
     across = command.JointPosition(np.array([1.2, 1.2, 1.0, 0.0, 0.0, 0.0]))  # joint 1 turns toward the other arm
     case = harness.Case(0, (harness.Step(0.0, harness.Kind.JOINTS, across),), harness.Faults(), duration_s=3.0)
@@ -95,10 +112,11 @@ def test_a_random_case_sends_only_finite_joints_inside_the_joint_ranges(seed, ju
     assert set(verdict.nearest) == {side.name for side in harness.RIGHT_ARM_SIDES}
 
 
-# The speed cap of a streamed target
-JOINT_SPEED_CAP_RAD_S = yam._Arm._MAX_STREAMED_JOINT_SPEED_RAD_S
-# A joint takes at least 0.25 s from rest to the speed cap
-JOINT_ACCEL_BOUND_RAD_S2 = JOINT_SPEED_CAP_RAD_S / 0.25
+# The highest joint speed limit of the arm; it sets no acceleration limit by default
+JOINT_SPEED_CAP_RAD_S = float(np.max(yam.DEFAULT_MOTION.speed))
+# The joint motion limits with an acceleration limit on each joint, and that limit
+CAPPED_MOTION = dataclasses.replace(yam.DEFAULT_MOTION, accel=np.full(6, 12.0))
+JOINT_ACCEL_CAP_RAD_S2 = float(np.max(CAPPED_MOTION.accel))
 REFUSED_FROM_S = 2.0
 
 
@@ -118,10 +136,248 @@ def test_the_return_into_reach_after_refused_targets_keeps_the_joint_speed_cap(r
     assert np.max(reach_return_motion.speed_rad_s) <= JOINT_SPEED_CAP_RAD_S * (1 + 1e-6)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason='The YAM stream caps the joint speed but not the acceleration: a joint starts at the cap at once',
+# A tick later than this counts as a hold: the chain kept the joints, so a stream starts again from rest
+CATCH_UP_S = yam._Arm._MAX_CATCH_UP_S
+# A streamed step counts this long at most: a late tick does not catch up
+STEP_S = yam._Arm._MAX_STEP_S
+# Ticks of every length: a tick in three comes up to 0.25 s late, and the one after it comes early
+RANDOM_TICKS = {'late_tick_rate': 0.3, 'late_tick_s': 0.0, 'late_tick_max_s': 0.25}
+# Joint targets, past the joint ranges at times, targets that the driver refuses, and blocking moves
+JOINT_WEIGHTS = (3, 2, 0, 0, 0, 0, 1, 1)
+
+
+@dataclasses.dataclass(frozen=True)
+class _StreamStep:
+    """A streamed step: when the joints before it went out, when it went out, both joints, the target it stepped
+    toward, and whether the guard changed the step."""
+
+    from_s: float
+    at_s: float
+    sent: np.ndarray
+    taken: np.ndarray
+    target: np.ndarray
+    guard_changed: bool
+
+
+def _record_stream_steps(monkeypatch) -> list[_StreamStep]:
+    steps, changed = [], []
+    step_toward, guard_step = yam._Arm.command_step_toward, YamGuard.step
+
+    def recorded(arm, target, grip, receipt=None, top=None):
+        sent, from_s = arm._setpoint.q.copy(), arm._sent_at
+        changed.clear()
+        step_toward(arm, target, grip, receipt, top)
+        taken = arm._setpoint.q.copy()
+        steps.append(_StreamStep(from_s, arm._sent_at, sent, taken, np.array(target), any(changed)))
+
+    def watched(guard: YamGuard, sent: np.ndarray, read: np.ndarray, target: np.ndarray, *args: Any, **kwargs: Any):
+        out = guard_step(guard, sent, read, target, *args, **kwargs)
+        changed.append(not np.allclose(out, target, rtol=0.0, atol=1e-9))
+        return out
+
+    monkeypatch.setattr(yam._Arm, 'command_step_toward', recorded)
+    monkeypatch.setattr(YamGuard, 'step', watched)
+    return steps
+
+
+def _speed_changes_past_the_cap(steps: list[_StreamStep]) -> list[float]:
+    """For each step that the guard left whole: how far its speed change goes past the acceleration cap. The speed of a
+    step is its travel over its tick, counted up to ``STEP_S``. A tick longer than ``CATCH_UP_S`` holds the joints, so
+    the step after it starts from rest, as the first step after a blocking move does."""
+    excess, before, before_at = [], np.zeros(6), None
+    for step in steps:
+        tick = step.at_s - step.from_s
+        if tick <= 0:
+            if before_at != step.from_s:
+                before = np.zeros(6)
+            before_at = step.at_s
+            continue
+        counted = min(tick, STEP_S)
+        speed = (step.taken - step.sent) / counted
+        start = np.zeros(6) if tick > CATCH_UP_S or before_at != step.from_s else before
+        if not step.guard_changed:
+            excess.append(float(np.max(np.abs(speed - start))) - JOINT_ACCEL_CAP_RAD_S2 * counted)
+        before, before_at = speed, step.at_s
+    return excess
+
+
+def _random_ticks(case: harness.Case) -> harness.Case:
+    return dataclasses.replace(case, faults=dataclasses.replace(case.faults, **RANDOM_TICKS))
+
+
+@pytest.mark.parametrize('seed', range(CASES))
+def test_a_capped_stream_keeps_the_acceleration_cap_on_every_tick_of_a_random_case(
+    seed: int, monkeypatch: pytest.MonkeyPatch
+):
+    """Random targets, refusals, guard cuts and joint limits, at ticks of every length, with the box of the guard."""
+    pytest.importorskip('shared_kinematics')
+    steps = _record_stream_steps(monkeypatch)
+    case = _random_ticks(harness.random_case(seed))
+    harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=harness.guard_box(), motion=CAPPED_MOTION)
+    assert max(_speed_changes_past_the_cap(steps), default=0.0) <= 1e-6
+
+
+@pytest.mark.parametrize('boxed', [False, True], ids=['no_box', 'box'])
+def test_a_capped_return_into_reach_after_refused_targets_keeps_the_acceleration_cap(
+    boxed: bool, monkeypatch: pytest.MonkeyPatch
+):
+    """In the box the return comes back along a side, where the guard bends steps. As in the random cases, the cap
+    holds on each step that the guard leaves whole."""
+    box = None
+    if boxed:
+        pytest.importorskip('shared_kinematics')
+        box = harness.guard_box()
+    steps = _record_stream_steps(monkeypatch)
+    case = harness.reach_return_case(hold_s=REFUSED_FROM_S)
+    harness.run_case(case, base_pose=harness.RIGHT_MOUNT, box=box, motion=CAPPED_MOTION)
+    changes = _speed_changes_past_the_cap(steps)
+    assert changes, 'the return took no streamed step'
+    assert max(changes) <= 1e-6
+
+
+def _uncapped_step(step: _StreamStep) -> np.ndarray:
+    """The joints that a stream with no acceleration limit sends: toward the target at the speed cap, counting one
+    tick at most."""
+    toward = step.target - step.sent
+    farthest = float(np.max(np.abs(toward)))
+    max_step = JOINT_SPEED_CAP_RAD_S * min(step.at_s - step.from_s, 1 / yam._CONTROL_HZ)
+    return step.target if farthest <= max_step else step.sent + toward * (max_step / farthest)
+
+
+@pytest.mark.parametrize('seed', range(CASES))
+def test_a_random_stream_with_no_acceleration_limit_steps_at_the_speed_cap_alone(
+    seed: int, monkeypatch: pytest.MonkeyPatch
+):
+    """By default a YAM arm sets no acceleration limit, so a refused target changes no step after it."""
+    steps = _record_stream_steps(monkeypatch)
+    harness.run_case(_random_ticks(harness.random_case(seed, weights=JOINT_WEIGHTS)), base_pose=harness.RIGHT_MOUNT)
+    assert steps
+    for step in steps:
+        np.testing.assert_allclose(step.taken, _uncapped_step(step), rtol=0.0, atol=1e-12)
+
+
+# The return into reach of joint targets, of a pose target, and of a turn
+TIMING = reach_return.Timing()
+# Joint 1 of the right arm past its upper limit turns the arm toward the other arm
+TOWARD_THE_OTHER_ARM_RAD = harness.JOINT_RANGES[0, 1] + harness.PAST_RANGE_RAD
+# How near the grip point ends to a pose target back in reach
+REACHED_M = 0.005
+LONG_TURN = 'The YAM IK turns the grip the long way round to reach a target'
+STALL_AT_A_SIDE = 'The guard does not let an arm that touches a box side return along a path that dips into that side'
+
+
+@pytest.fixture(scope='module', params=[False, True], ids=['no_box', 'box'])
+def box(request):
+    """No box, or the box of the YAM guard."""
+    if not request.param:
+        return None
+    pytest.importorskip('shared_kinematics')
+    return harness.guard_box()
+
+
+def _sent(case: harness.Case, box, servo_on: bool = False, motion: Motion = yam.DEFAULT_MOTION) -> reach_return.Ticks:
+    """The joints that the driver sent, from the first far target to the case end."""
+    trace = harness.run_case(case, servo_on, base_pose=harness.RIGHT_MOUNT, box=box, motion=motion)
+    t = trace.times - trace.start_s
+    inside = (t >= TIMING.hold_s) & (t <= trace.case.duration_s)
+    return reach_return.Ticks(t[inside], trace.sent[inside, :6])
+
+
+@pytest.fixture(scope='module')
+def joint_return(box) -> reach_return.Ticks:
+    return _sent(harness.joint_return_case(TIMING), box)
+
+
+@pytest.fixture(scope='module')
+def pose_return(box) -> reach_return.Ticks:
+    return _sent(harness.reach_return_case(TIMING.hold_s, TIMING.far_s, TIMING.back_s, TIMING.rate_hz), box)
+
+
+@pytest.fixture(scope='module')
+def turn_return(box) -> reach_return.Ticks:
+    return _sent(harness.turn_return_case(TIMING), box)
+
+
+@pytest.fixture(scope='module')
+def servo_pose_return(box) -> reach_return.Ticks:
+    case = harness.reach_return_case(TIMING.hold_s, TIMING.far_s, TIMING.back_s, TIMING.rate_hz)
+    return _sent(case, box, servo_on=True)
+
+
+@pytest.fixture(scope='module')
+def servo_turn_return(box) -> reach_return.Ticks:
+    return _sent(harness.turn_return_case(TIMING), box, servo_on=True)
+
+
+def test_a_joint_target_return_ends_at_the_joints_back_in_reach(joint_return):
+    _, back = harness.return_joints()
+    np.testing.assert_allclose(joint_return.sent[-1], back, atol=SAME_JOINT_RAD)
+
+
+def test_a_joint_target_return_moves_no_joint_past_the_speed_cap_in_a_tick(joint_return):
+    assert np.max(np.abs(joint_return.speeds())) <= JOINT_SPEED_CAP_RAD_S * (1 + reach_return.CAP_ROUNDING)
+
+
+def test_a_capped_joint_target_return_keeps_the_acceleration_cap():
+    """The cap holds on each step, also on a joint target that the stream clips to the joint range. In a box the guard
+    bends steps past the cap."""
+    ticks = _sent(harness.joint_return_case(TIMING), None, motion=CAPPED_MOTION)
+    assert np.max(np.abs(ticks.accelerations())) <= JOINT_ACCEL_CAP_RAD_S2 * (1 + reach_return.CAP_ROUNDING)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=STALL_AT_A_SIDE)
+def test_a_joint_target_return_from_the_side_toward_the_other_arm_ends_at_the_joints_back_in_reach():
+    pytest.importorskip('shared_kinematics')
+    ticks = _sent(harness.joint_return_case(TIMING, TOWARD_THE_OTHER_ARM_RAD), harness.guard_box())
+    _, back = harness.return_joints()
+    np.testing.assert_allclose(ticks.sent[-1], back, atol=SAME_JOINT_RAD)
+
+
+def _grip_turn_rad(ticks: reach_return.Ticks) -> float:
+    kin = YamKinematics()
+    return reach_return.largest_turn_rad([kin.fk(joints).rotation for joints in ticks.sent])
+
+
+def test_the_return_into_reach_ends_at_the_pose_back_in_reach(pose_return):
+    back = YamKinematics().fk(pose_return.sent[-1]).translation
+    np.testing.assert_allclose(back, harness.RETURN_XYZ, atol=REACHED_M)
+
+
+REACH_TOWARD = (
+    'The YAM stream follows a pose target out of reach to the nearest pose, and gives up the grip turn for the reach: '
+    'at full stretch toward FAR_XYZ the grip turns about 79 degrees'
 )
-def test_the_return_into_reach_after_refused_targets_ramps_the_joint_speed(reach_return_motion):
-    assert np.max(reach_return_motion.accel_rad_s2) <= JOINT_ACCEL_BOUND_RAD_S2
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=REACH_TOWARD)
+def test_the_return_into_reach_turns_the_grip_less_than_30_degrees(pose_return):
+    assert _grip_turn_rad(pose_return) < reach_return.MAX_GRIP_TURN_RAD
+
+
+def test_a_turn_back_into_reach_moves_no_joint_past_the_speed_cap_in_a_tick(turn_return):
+    assert np.max(np.abs(turn_return.speeds())) <= JOINT_SPEED_CAP_RAD_S * (1 + reach_return.CAP_ROUNDING)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=LONG_TURN)
+def test_a_turn_back_into_reach_turns_the_grip_less_than_30_degrees(turn_return):
+    """The return turn is 129 degrees from the held one the short way, through turns that no posture reaches. An arm
+    that keeps its posture stays near the end of the range of joint 6, and only the long way round reaches the
+    target."""
+    assert _grip_turn_rad(turn_return) < reach_return.MAX_GRIP_TURN_RAD
+
+
+def test_the_return_into_reach_on_the_servo_ends_at_the_pose_back_in_reach(servo_pose_return):
+    back = YamKinematics().fk(servo_pose_return.sent[-1]).translation
+    np.testing.assert_allclose(back, harness.RETURN_XYZ, atol=REACHED_M)
+
+
+def test_the_return_into_reach_on_the_servo_turns_the_grip_less_than_30_degrees(servo_pose_return):
+    assert _grip_turn_rad(servo_pose_return) < reach_return.MAX_GRIP_TURN_RAD
+
+
+def test_a_turn_back_into_reach_on_the_servo_moves_no_joint_past_the_speed_cap_in_a_tick(servo_turn_return):
+    assert np.max(np.abs(servo_turn_return.speeds())) <= JOINT_SPEED_CAP_RAD_S * (1 + reach_return.CAP_ROUNDING)
+
+
+def test_a_turn_back_into_reach_on_the_servo_turns_the_grip_less_than_30_degrees(servo_turn_return):
+    assert _grip_turn_rad(servo_turn_return) < reach_return.MAX_GRIP_TURN_RAD

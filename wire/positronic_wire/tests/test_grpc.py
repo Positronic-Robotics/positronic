@@ -4,6 +4,7 @@ import dataclasses
 import queue
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from typing import cast
 from unittest.mock import MagicMock
 
@@ -208,6 +209,9 @@ class _ManualChannel:
         # The client half-closed, so the server ends the stream and the response iterator finishes.
         self._responses.put(None)
 
+    def initial_metadata(self):
+        return ()
+
     def __iter__(self):
         while (message := self._responses.get()) is not None:
             yield message
@@ -253,6 +257,72 @@ def _manual_connection() -> tuple[_ManualChannel, client_grpc.GrpcClientConnecti
     """A connection whose channel the test drives by hand; the fake serves the members the connection uses."""
     channel = _ManualChannel()
     return channel, client_grpc.GrpcClientConnection(cast(grpc.Channel, channel), 'manual', ())
+
+
+def test_proxy_headers_preserve_a_cold_refusal_when_arguments_were_requested():
+    def refuse(requests, context):
+        context.send_initial_metadata((('x-request-id', 'test'),))
+        context.abort(grpc.StatusCode.UNAVAILABLE, 'backend is starting')
+
+    with ThreadPoolExecutor() as workers:
+        server = grpc.server(workers)
+        server.add_generic_rpc_handlers((
+            grpc.method_handlers_generic_handler(
+                client_grpc.SERVICE, {client_grpc.METHOD: grpc.stream_stream_rpc_method_handler(refuse)}
+            ),
+        ))
+        port = server.add_insecure_port('127.0.0.1:0')
+        server.start()
+        try:
+            address = wire.HostPortAddress('127.0.0.1', port, wire.SESSION_PATH, '')
+            conn = client_grpc.GrpcClientWire().dial(address, {wire.SESSION_ARGUMENTS_HEADER: '1'}, 5)
+            try:
+                with pytest.raises(wire.ConnectRefused) as refused:
+                    conn.response_headers(timeout=5)
+                assert refused.value.refusal is wire.Refusal.COLD
+                assert isinstance(refused.value.__cause__, grpc.RpcError)
+            finally:
+                conn.close()
+        finally:
+            server.stop(0).wait()
+
+
+def test_missing_confirmation_is_reported_when_the_server_waits_for_a_frame(monkeypatch):
+    channel = _ManualChannel()
+    received = threading.Event()
+
+    def initial_metadata():
+        received.set()
+        return (('x-request-id', 'test'),)
+
+    monkeypatch.setattr(channel, 'initial_metadata', initial_metadata)
+    conn = client_grpc.GrpcClientConnection(
+        cast(grpc.Channel, channel), 'manual', ((wire.SESSION_ARGUMENTS_HEADER, '1'),)
+    )
+    try:
+        assert received.wait(5)
+        assert conn.response_headers(timeout=1) == {'x-request-id': 'test'}
+    finally:
+        conn.close()
+
+
+def test_waiting_for_opening_headers_has_its_own_deadline(monkeypatch):
+    release = threading.Event()
+
+    def initial_metadata(self):
+        assert release.wait(5)
+        return ((wire.SESSION_ARGUMENTS_HEADER, '1'),)
+
+    monkeypatch.setattr(_ManualChannel, 'initial_metadata', initial_metadata)
+    _, conn = _manual_connection()
+    try:
+        with pytest.raises(TimeoutError):
+            conn.response_headers(timeout=0.01)
+        release.set()
+        assert conn.response_headers(timeout=5) == {wire.SESSION_ARGUMENTS_HEADER: '1'}
+    finally:
+        release.set()
+        conn.close()
 
 
 def test_a_send_returns_only_once_grpc_has_written_the_frame():

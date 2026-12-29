@@ -15,9 +15,9 @@ def code_text(code: object) -> CouponCode:
 
 
 def credits_text(units: int) -> str:
-    """`units` as credits with two decimals, rounded down, so the line never shows more than the balance holds."""
-    hundredths = units * 100 // CREDIT_SCALE
-    return f'{hundredths // 100}.{hundredths % 100:02d}'
+    """`units` as credits with two decimals, rounded toward zero, so a line never shows more than the balance."""
+    hundredths = abs(units) * 100 // CREDIT_SCALE
+    return f'{"-" if units < 0 else ""}{hundredths // 100}.{hundredths % 100:02d}'
 
 
 @cfn.config()

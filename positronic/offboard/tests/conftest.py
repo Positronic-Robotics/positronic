@@ -22,6 +22,7 @@ from positronic.offboard.server import PolicyServer
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
+from positronic.policy.tests.conftest import statics as statics
 
 
 class Served(NamedTuple):
@@ -105,6 +106,7 @@ def socket_path() -> Generator[str, None, None]:
 def make_mock_model():
     def make(action, meta):
         model = MagicMock(spec=Model)
+        model.independent_sessions = Model.independent_sessions
         model.return_value = action
         model.meta.return_value = meta
         model.usage.return_value = None

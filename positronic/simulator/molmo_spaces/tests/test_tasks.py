@@ -25,18 +25,17 @@ from positronic.simulator.env_server.server import EnvProtocol
 from positronic.simulator.env_server.tests.conftest import serve_env
 from positronic.simulator.molmo_spaces import keys as molmo_keys
 from positronic.simulator.molmo_spaces import mapping
-from positronic.simulator.molmo_spaces.adapter import ShoulderSide, camera_dict
+from positronic.simulator.molmo_spaces.adapter import ShoulderSide, benchmark_params, camera_dict
 from positronic.simulator.molmo_spaces.success_profile import SuccessProfile
 from positronic.simulator.molmo_spaces.tests.make_fixture import build_payload
 
-_SUITE, _SCENE_DATASET, _TASK_CONFIG, _BENCHMARK = molmo_keys.BENCHMARK_DIMENSIONS
 _PICK = {
-    _SUITE: 'molmospaces-bench-v1',
-    _SCENE_DATASET: 'procthor-10k',
-    _TASK_CONFIG: 'FrankaPickDroidMiniBench',
-    _BENCHMARK: 'pick_20251231',
+    molmo_keys.SUITE: 'molmospaces-bench-v1',
+    molmo_keys.SCENE_DATASET: 'procthor-10k',
+    molmo_keys.TASK_CONFIG: 'FrankaPickDroidMiniBench',
+    molmo_keys.BENCHMARK: 'pick_20251231',
 }
-_PLACE = {**_PICK, _TASK_CONFIG: 'FrankaPickandPlaceDroidMiniBench', _BENCHMARK: 'pnp_20260111'}
+_PLACE = {**_PICK, molmo_keys.TASK_CONFIG: 'FrankaPickandPlaceDroidMiniBench', molmo_keys.BENCHMARK: 'pnp_20260111'}
 _PICK_HORIZON_SEC = 30.0
 _PLACE_HORIZON_SEC = 60.0
 
@@ -81,7 +80,7 @@ def test_the_env_answers_which_episodes_the_sweep_runs(asked):
 
     assert asked == [{mapping.WITH_RIGHT_SHOULDER: True}]
     scenes = [trial.prepare_args[eval_keys.SCENE] for trial in trials]
-    assert [scene[_TASK_CONFIG] for scene in scenes] == [
+    assert [scene[molmo_keys.TASK_CONFIG] for scene in scenes] == [
         'FrankaPickDroidMiniBench',
         'FrankaPickDroidMiniBench',
         'FrankaPickandPlaceDroidMiniBench',
@@ -89,7 +88,7 @@ def test_the_env_answers_which_episodes_the_sweep_runs(asked):
     ]
     assert all(eval_keys.SEED not in scene for scene in scenes)
     assert [trial.meta[eval_keys.TRIAL_INDEX] for trial in trials] == [0, 1, 2, 3]
-    assert trials[0].meta[_BENCHMARK] == 'pick_20251231'
+    assert trials[0].meta[molmo_keys.BENCHMARK] == 'pick_20251231'
     assert [trial.instruction for trial in trials] == ['put the banana in the bowl'] * 2 + [
         'put the mug on the shelf'
     ] * 2
@@ -140,10 +139,9 @@ def test_the_collection_config_asks_the_pick_mini_benchmark_for_a_two_minute_hor
 
 def _listing_of(selection: dict[str, Any]) -> list[EnvTask]:
     """What the env lists for a selection of one benchmark and pinned episodes."""
-    bench = {
-        key: selection[dimension]
-        for dimension, key in zip(mapping.BenchmarkPath._fields, molmo_keys.BENCHMARK_DIMENSIONS, strict=True)
-    }
+    bench = benchmark_params(
+        mapping.BenchmarkPath(**{field: selection[field] for field in mapping.BenchmarkPath._fields})
+    )
     return [
         EnvTask(
             f'pick it, episode {i}',
@@ -175,7 +173,7 @@ def test_episode_paths_list_each_benchmark_once_and_run_the_pins_in_their_order(
         'holodeck-objaverse',
     ]
     scenes = [trial.prepare_args[eval_keys.SCENE] for trial in trials]
-    assert [(scene[_SCENE_DATASET], scene[molmo_keys.EPISODE_INDEX]) for scene in scenes] == [
+    assert [(scene[molmo_keys.SCENE_DATASET], scene[molmo_keys.EPISODE_INDEX]) for scene in scenes] == [
         ('procthor-10k', 11),
         ('procthor-10k', 11),
         ('holodeck-objaverse', 0),
@@ -304,6 +302,7 @@ class _MolmoObservationEnv(EnvProtocol):
         self._done_after = done_after
         self.selections = []
         self.tokens = []
+        self.draws = []
         self.actions = []
         self.observation = {
             **build_payload(),
@@ -320,7 +319,7 @@ class _MolmoObservationEnv(EnvProtocol):
         return [
             {
                 **self.BENCHMARK._asdict(),
-                mapping.TOKEN_EPISODE_INDEX: 3,
+                mapping.DRAW_EPISODE_INDEX: 3,
                 mapping.TASK_NAME: self.INSTRUCTION,
                 protocol.TASK_INSTRUCTION: self.INSTRUCTION,
                 mapping.TASK_HORIZON_SEC: self.HORIZON_STEPS * self.CONTROL_DT,
@@ -328,8 +327,9 @@ class _MolmoObservationEnv(EnvProtocol):
             }
         ]
 
-    def reset(self, token, slots=None):
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         self.tokens.append(token)
+        self.draws.append(draws)
         self.actions.clear()
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: self.observation}],
@@ -377,13 +377,12 @@ def test_molmo_eval_carries_observations_commands_and_trial_results(monkeypatch,
     assert env.tokens == [
         {
             **env.BENCHMARK._asdict(),
-            mapping.TOKEN_EPISODE_INDEX: 3,
-            mapping.TOKEN_SEED: seed,
             mapping.WITH_RIGHT_SHOULDER: True,
             mapping.WITH_OBJECT_IMAGE_POINTS: True,
             mapping.TOKEN_SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value,
         }
     ]
+    assert env.draws == [{0: {mapping.DRAW_EPISODE_INDEX: 3, mapping.DRAW_SEED: seed}}]
     assert policy.observations
     last_obs = policy.observations[-1]
     assert last_obs[keys.TASK] == env.INSTRUCTION
@@ -570,3 +569,113 @@ def test_the_listing_of_an_eval_with_a_hook_names_the_hook_file_with_the_digest_
 
     (selection,) = asked
     assert mapping.HookFile.of(selection) == mapping.HookFile.read(hook)
+
+
+_PICK_PATH = 'molmospaces-bench-v1/procthor-10k/FrankaPickDroidMiniBench/pick_20251231'
+_HARD_PATH = 'molmospaces-bench-v1/holodeck-objaverse/FrankaPickHardBench/hard_20260206'
+# The settings of an episode set that sees an episode camera in place of the right shoulder camera.
+_EPISODE_CAMERA_SET = {
+    'with_right_shoulder': False,
+    'episode_cameras': {keys.EXTERIOR_IMAGE_2: _EPISODE_CAMERA},
+    'with_object_image_points': False,
+    'success_profile': SuccessProfile.STRICT_V1.value,
+}
+
+
+def test_episode_sets_list_each_set_under_its_settings_and_run_the_sets_in_order(monkeypatch):
+    specs: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        RemoteEnvControlSystem, 'tasks', lambda self, selection: specs.append(selection) or _listing_of(selection)
+    )
+    sets = [
+        {'episode_paths': [f'{_PICK_PATH}/11', f'{_HARD_PATH}/0']},
+        {'episode_paths': [f'{_PICK_PATH}/49'], **_EPISODE_CAMERA_SET},
+    ]
+
+    ev = benchmarks.override(episode_sets=sets, success_profile='molmo_native_tail_v1', seed=3).instantiate()
+    trials = ev.tasks()
+
+    assert [(s[mapping.SELECT_EPISODES], s[mapping.WITH_RIGHT_SHOULDER]) for s in specs] == [
+        ([11], True),
+        ([0], True),
+        ([49], False),
+    ]
+    scenes = [trial.prepare_args[eval_keys.SCENE] for trial in trials]
+    assert [scene[molmo_keys.EPISODE_INDEX] for scene in scenes] == [11, 0, 49]
+    assert [scene[molmo_keys.SUCCESS_PROFILE] for scene in scenes] == ['molmo_native_tail_v1'] * 2 + ['strict_v1']
+    assert [scene[molmo_keys.WITH_RIGHT_SHOULDER] for scene in scenes] == [True, True, False]
+    assert [scene[molmo_keys.WITH_OBJECT_IMAGE_POINTS] for scene in scenes] == [True, True, False]
+    assert [scene[molmo_keys.EPISODE_CAMERAS] for scene in scenes] == [{}, {}, {keys.EXTERIOR_IMAGE_2: _EPISODE_CAMERA}]
+    assert scenes[0][molmo_keys.EXTERIOR_SIDES] == scenes[1][molmo_keys.EXTERIOR_SIDES]
+    assert scenes[2][molmo_keys.EXTERIOR_SIDES] == [ShoulderSide.LEFT.value]
+    assert ev.embodiment.observations.keys() >= {keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2}
+
+
+@pytest.mark.timeout(60.0)
+def test_one_eval_resets_each_episode_set_under_its_hook_cameras_and_profile(monkeypatch, tmp_path):
+    hook = tmp_path / 'site_hook.py'
+    hook.write_text('HOOK = None\n')
+    hook_file = mapping.HookFile.read(hook)
+    env = _MolmoObservationEnv(done_after=2)
+    env.observation[_EPISODE_CAMERA] = np.full_like(env.observation[mapping.RIGHT_SHOULDER_CAMERA], 7)
+    policy = StubPolicy(command=JointPosition(env.observation[protocol.OBS_JOINT_POS]), target_grip=0.0)
+    episode = f'{env.BENCHMARK.relative}/3'
+    sets = [{'episode_paths': [episode], 'env_hook': str(hook), **_EPISODE_CAMERA_SET}, {'episode_paths': [episode]}]
+    monkeypatch.setattr(molmo_cfg, 'serve_molmo_spaces', _no_launch)
+    with serve_env(env) as (host, port), pos3.mirror():
+        ev = benchmarks.override(episode_sets=sets, env_server=f'{host}:{port}').instantiate()
+        main(policy=policy, evals=[ev], output_dir=tmp_path / 'run')
+
+    assert [mapping.HookFile.of(selection) for selection in env.selections] == [hook_file, None]
+    settings = (mapping.WITH_RIGHT_SHOULDER, mapping.WITH_OBJECT_IMAGE_POINTS, mapping.TOKEN_SUCCESS_PROFILE)
+    assert [[token[key] for key in settings] for token in env.tokens] == [
+        [False, False, SuccessProfile.STRICT_V1.value],
+        [True, True, SuccessProfile.MOLMO_NATIVE.value],
+    ]
+    assert [mapping.HookFile.of(token) for token in env.tokens] == [hook_file, None]
+    np.testing.assert_array_equal(policy.observations[0][keys.EXTERIOR_IMAGE_2], env.observation[_EPISODE_CAMERA])
+    statics = [episode.static for episode in LocalDataset(tmp_path / 'run')]
+    assert [static[molmo_keys.ENV_HOOK] for static in statics] == [hook_file.record, None]
+    assert [static[molmo_keys.WITH_RIGHT_SHOULDER] for static in statics] == [False, True]
+
+
+@pytest.mark.parametrize(
+    'bound', [{'episode_paths': [f'{_PICK_PATH}/11']}, {'suite': 'molmospaces-bench-v1'}, {'episodes': [0]}]
+)
+def test_episode_sets_refuse_episode_paths_a_benchmark_dimension_or_episodes_beside_them(asked, bound):
+    with pytest.raises(ValueError, match=f'--eval.{next(iter(bound))} must be unset'):
+        benchmarks.override(episode_sets=[{'episode_paths': [f'{_PICK_PATH}/49']}], **bound).instantiate()
+    assert asked == []
+
+
+@pytest.mark.parametrize(
+    ('sets', 'match'),
+    [
+        ([], 'must hold at least one set'),
+        ([{'env_hook': None}], r'episode_sets\[0\].episode_paths must name at least one episode'),
+        ([{'episode_paths': [f'{_PICK_PATH}/11'], 'seed': 3}], "not \\['seed'\\]"),
+        (
+            [
+                {'episode_paths': [f'{_PICK_PATH}/11']},
+                {'episode_paths': [f'{_PICK_PATH}/49'], 'with_right_shoulder': False},
+            ],
+            'other image keys',
+        ),
+        ([{'episode_paths': [f'{_PICK_PATH}/11'], 'success_profile': 'strict_v0'}], 'strict_v0'),
+    ],
+)
+def test_a_malformed_episode_set_is_refused(asked, sets, match):
+    with pytest.raises(ValueError, match=match):
+        benchmarks.override(episode_sets=sets).instantiate()
+    assert asked == []
+
+
+def test_episode_sets_with_hook_files_in_two_directories_need_a_dialed_server(asked, tmp_path):
+    hooks = [tmp_path / 'a' / 'hook_a.py', tmp_path / 'b' / 'hook_b.py']
+    for hook in hooks:
+        hook.parent.mkdir()
+        hook.write_text('HOOK = None\n')
+    sets = [{'episode_paths': [f'{_PICK_PATH}/{i}'], 'env_hook': str(hook)} for i, hook in enumerate(hooks)]
+    with pytest.raises(ValueError, match='dial a server'):
+        benchmarks.override(episode_sets=sets).instantiate()
+    benchmarks.override(episode_sets=sets, env_server='localhost:8765').instantiate()

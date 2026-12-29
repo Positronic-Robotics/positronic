@@ -30,7 +30,14 @@ Use `--inference_charge=wall` (the default) to count API latency against simulat
 
 The `llm` extra installs the Pydantic AI core and Pillow for image encoding. Each provider extra adds only that provider's SDK dependencies. Other [Pydantic AI providers](https://ai.pydantic.dev/models/overview/) work without policy changes when their dependencies are installed. Choose a model that supports images and function calls; incompatible models raise errors.
 
-To spread `anthropic:` episodes over the keys of different organizations, set `ANTHROPIC_API_KEYS` to a comma-separated list of keys. Each episode uses one key from the list at random; a model name with no prefix that pydantic-ai reads as Anthropic, such as `claude-sonnet-4-5`, uses the list too. When the variable is set, `ANTHROPIC_API_KEY` has no effect on `anthropic:` models. A list that is empty or has a blank entry stops the episode with an error. The pool does not apply to a `gateway/anthropic:` model, which uses the gateway key, or to a configured `Model`, which uses its own provider. Do not put keys in arguments or config values: the episode records those.
+To spread `anthropic:` episodes over the keys of different organizations, set `ANTHROPIC_API_KEYS` to a comma-separated list of keys. Each episode starts on one key from the list at random; a model name with no prefix that pydantic-ai reads as Anthropic, such as `claude-sonnet-4-5`, uses the list too. When the variable is set, `ANTHROPIC_API_KEY` has no effect on `anthropic:` models. A list that is empty or has a blank entry stops the episode with an error.
+
+A call that fails on its key can retry on another key from the list. It tries each other key at most once:
+
+- The API refuses the key (HTTP 401 or 403), or the organization of the key has no credit: the call retries, and no later episode of the process uses that key. Anthropic gives a missing credit no error type of its own, so the policy finds it from the text of the error message.
+- The API is busy (HTTP 429 or 5xx): the call retries after the SDK's own retries on the key. All keys stay in use.
+
+The episode stays on the new key. When no key is left to try, the episode stops with the last error of the API. All the attempts of a call share its `timeout`. The pool does not apply to a `gateway/anthropic:` model, which uses the gateway key, or to a configured `Model`, which uses its own provider. Do not put keys in arguments or config values: the episode records those.
 
 Use provider environment variables for supported endpoint overrides, such as `OPENAI_BASE_URL` for an OpenAI-compatible service. For further customization, a Python config can pass an already configured Pydantic AI `Model` to `llm(model=...)`. For example:
 
@@ -59,7 +66,7 @@ Provider-specific behavior follows the library defaults. The example explicitly 
 
 ## Control contract
 
-The default config runs `LLMPolicy`. Each episode runs a processor generator that yields `Step` values with commands and the next requested call time. A decision sees one frozen observation. The control thread prepares the messages and images, then submits one model invocation to the worker runtime. SDK network retries belong to that invocation. The processor consumes the reply on a later control-loop call. It can request a correction or picture, play a path, or end the episode. Picture and correction requests share the frozen observation. Once the waypoints play, the next decision receives measured state. Each observation includes the previous target and the remaining translation/gripper error.
+The default config runs `LLMPolicy`. Each episode runs a processor generator that yields `Step` values with commands and the next requested call time. A decision sees one frozen observation. The control thread prepares the messages and images, then submits one model invocation to the worker runtime. SDK network retries belong to that invocation. The processor consumes the reply on a later control-loop call. It can request a correction or picture, play a path, or end the episode. Picture and correction requests share the frozen observation. Once the waypoints play, the next decision receives measured state. Each observation includes the previous target and the remaining error: `remaining_translation_m` in metres, `remaining_rotation_rad` (the shortest turn angle, from 0 to pi), `remaining_twist_rad` (the signed part of that turn about hand z, from -pi to pi), and `remaining_gripper`.
 
 Only the task instruction, the measured hand pose and gripper, the configured camera mounts, and selected labelled RGB images enter the model prompt. Privileged simulator state and ground-truth success do not. Positions use the measured pose's coordinate frame, in metres. The axes of a hand start at its measured position and turn with its measured rotation, and hand z points along the approach direction. The prompt does not say where the measured position is on the gripper, because that point is not the same on every embodiment. Orientations use roll/pitch/yaw in radians, with `R = Rz(yaw) Ry(pitch) Rx(roll)`. Gripper values run from 0 (open) to 1 (closed).
 
@@ -69,7 +76,7 @@ Only the task instruction, the measured hand pose and gripper, the configured ca
 | `done` | `reason` and `hindsight`; end the episode with `PolicyEnd.COMPLETE` |
 | `reveal_frames` | `cameras` and `note`; reveal selected frames in `images=on_demand` mode |
 
-The model must return exactly one tool call. Malformed arguments, unavailable tools, and multiple calls receive explicit correction feedback. Oversized segments are clamped and accepted with the bounded waypoints in the tool result. A path with more than `motion.max_waypoints` waypoints receives correction feedback. Three consecutive invalid replies raise an error. SDK retry defaults apply, and terminal API errors propagate. The overall timeout covers the invocation and its retry waits. The episode has a budget of 100 model invocations, including pictures and corrections; individual network attempts within an invocation do not consume additional budget. Exhaustion ends the episode with `PolicyEnd.GIVE_UP`.
+The model must return exactly one tool call. Malformed arguments, unavailable tools, and multiple calls receive explicit correction feedback. Oversized segments are clamped and accepted with the bounded waypoints in the tool result. A path with more than `motion.max_waypoints` waypoints receives correction feedback. Three consecutive invalid replies raise an error. SDK retry defaults apply, and terminal API errors propagate. The overall timeout covers the invocation and its retry waits. The episode has a budget of 100 model invocations, including pictures and corrections; individual network attempts within an invocation do not consume additional budget. Exhaustion ends the episode with `PolicyEnd.GIVE_UP`. The budget is a stop on cost, and the prompt does not state it: a model that knows a call limit can end an episode early to stay inside it.
 
 After `done` or call-budget exhaustion, the run returns its `PolicyEnd`, and the harness ends the episode at once. The episode records `eval.ended_by = policy` and `eval.policy_end`. The `PolicyEnd` is the claim of the model, not a verdict. Each new episode gets a fresh conversation.
 
@@ -92,7 +99,9 @@ Defaults are experimental bounds for supervised testing:
 | `max_calls` / `max_invalid` | 100 / 3 |
 | `camera_keys` | `image.wrist`, `image.exterior` |
 | `camera_mounts` | none |
+| `rig_notes` | none |
 | `arms` / `min_hand_distance` / `max_tracking_error` | `ONE_ARM` (one arm with no name) / 0.1 m / 0.005 m |
+| `control_mode` | none: the arm runs its native law |
 | `image_size` | 640 pixels on the longest edge; aspect ratio preserved |
 | `image_horizon` | Frames of the most recent 3 observations |
 | `images` | `always` |
@@ -105,6 +114,22 @@ Set, for example, `--policy.motion.max_translation=0.02` or `--policy.images=on_
 '--policy.camera_mounts=[{"camera": "image.wrist", "position_m": [-0.074, 0.031, -0.126], "view": [0.313, 0.008, 0.95], "image_up": [-0.95, -0.016, 0.313]}]'
 ```
 
+`--policy.rig_notes` adds text about the robot to the prompt, as it is written. `YAM_CLEARANCE` holds the notes for two YAM arms that face +x, with their bases at x 0.3 and y ±0.3 and a camera on each wrist. They tell the model to keep out of the camera and the cable of the other arm, to keep the hands apart, not to reach behind the arm bases, not to put a hand close to the base of its own arm, to pull an object back from these places, not to wind a wrist, and to go back when a hand is blocked:
+
+```bash
+--policy.rig_notes=@positronic.vendors.llm.policy.YAM_CLEARANCE
+```
+
+The notes are instructions to the model. The policy does not check a path against them.
+
+`--policy.control_mode` sets the control mode of every arm command. The native law of a Franka is a stiff position servo, and the workspace guard gives it no allowance to press into a surface. For contact with a table, as when the hand picks up a flat object, run the Franka under the DROID impedance:
+
+```bash
+--policy.control_mode=@positronic.cfg.hardware.roboarm.DROID_IMPEDANCE
+```
+
+An arm that runs only its native law refuses a command with a control mode.
+
 A path plays its waypoints in order, with no observation between them. Translation is linear and rotation follows the shortest spherical interpolation. The first segment starts from the latest measured pose, and each later segment from the previous bounded waypoint. Oversized translation and rotation are clamped independently to the per-segment limits, preserving the translation direction and shortest rotation path. A waypoint sets its gripper at the start of its segment. When the gripper changes, the hand holds still at the waypoint for `motion.grip_hold`. The processor waits one sampling period after the final command before requesting the next decision. The tool result and recorded acceptance contain the bounded waypoints, whether any was clamped, and the trajectory duration including that final period. The next observation reports the final waypoint as `previous_target` alongside the measured state; scheduling a path does not confirm arrival. Malformed tool arguments still require correction. The driver performs inverse kinematics and enforces its own joint constraints. These bounds are not collision detection or contact-force limits.
 
 ### Named arms
@@ -115,7 +140,7 @@ A waypoint of `move_path` maps arm names to hand targets. An arm that a waypoint
 
 ## Recordings and lifecycle
 
-Each episode buffers a compact transcript. With `--output_dir`, the episode recorder saves the event list as `inference.policy.transcript` in the episode's `static.json` when the episode finishes. Model configuration, stop reason, and hindsight are stored alongside it in the policy metadata. An episode that used a key from `ANTHROPIC_API_KEYS` records `inference.policy.api_key_fingerprint`: the first 8 hex digits of the SHA-256 of that key. To split cost by organization, compare it with the fingerprint of each key: `printf %s "$KEY" | sha256sum | cut -c1-8`. The key itself is not recorded. Endpoint URLs are not recorded. Without an output directory, the transcript remains in memory.
+Each episode buffers a compact transcript. With `--output_dir`, the episode recorder saves the event list as `inference.policy.transcript` in the episode's `static.json` when the episode finishes. Model configuration, stop reason, and hindsight are stored alongside it in the policy metadata. An episode that used keys from `ANTHROPIC_API_KEYS` records `inference.policy.api_key_fingerprints`: for each key, the first 8 hex digits of the SHA-256 of that key, in order of use. A list with more than one fingerprint shows that a call moved to another key. To find the organization of a fingerprint, compare it with the fingerprint of each key: `printf %s "$KEY" | sha256sum | cut -c1-8`. The keys are not recorded. Endpoint URLs are not recorded. Without an output directory, the transcript remains in memory.
 
 The episode also records the token usage of its model calls, summed over the episode, under `inference.policy.usage`. The fields are those of the Pydantic AI `RequestUsage` of each response: `input_tokens`, `cache_read_tokens`, `cache_write_tokens`, `output_tokens`, the audio counts, and the provider's own counts under `details`. An OpenAI Responses model gives `details.reasoning_tokens`. The sum includes the calls of rejected replies and of pictures. It does not include a call that fails before its response.
 
@@ -127,7 +152,7 @@ Only one model invocation can be in flight. The processor continues consuming re
 
 ## Serve as an endpoint
 
-`positronic.vendors.llm.server` serves the policy over the [offboard protocol](../../offboard/README.md). One process serves one model, and the API key comes from the server's environment. Each session opens its own model client at its first call, and closes it when the session ends or fails. So with `ANTHROPIC_API_KEYS` set, each session uses one key from the list at random, as each local episode does. `--policy.*` takes the same flags as the local config:
+`positronic.vendors.llm.server` serves the policy over the [offboard protocol](../../offboard/README.md). One process serves one model, and the API key comes from the server's environment. Each session opens its own model client at its first call, and closes it when the session ends or fails. So with `ANTHROPIC_API_KEYS` set, each session starts on one key from the list at random, as each local episode does. No later session of the server process uses a key that the API refused or that has no credit. `--policy.*` takes the same flags as the local config:
 
 ```bash
 uv run --locked --extra llm-anthropic python -m positronic.vendors.llm.server \
@@ -142,13 +167,13 @@ uv run --locked positronic eval run --eval=.sim.positronic.stack_cubes --eval.ti
   --policy.infer_timeout=600 --output_dir=~/datasets/llm-policy/remote
 ```
 
-Each session has its own conversation, and the end of the session drops it. One inference call is one decision, and it includes all corrections and pictures. A decision makes at most `max_invalid` API calls with `images=always`, and `(cameras + 1) × max_invalid` with `images=on_demand`, each up to `timeout` seconds. `--decision_timeout` (360 s by default) stops a decision before its next call, so one decision takes at most `decision_timeout + timeout` seconds: 480 s by default. Set the client's `--policy.infer_timeout` above that: 600 s here. The server sees a dropped client only when it sends the answer, so a reconnect during a decision waits for the dropped decision first, up to twice that bound. A decision that raises or passes its deadline fails the session, and every later call of that session fails. A path answers one part per call: its first segment, then each later segment and gripper hold. A call for a later part makes no model call. The client plays each part at `motion.fps` with the local cadence, and asks for the next part when it ends, so each waypoint and each gripper hold reaches the robot. Between two parts the hand holds still for one round trip. A path starts from the pose in the request, not from the pose when the answer arrives. `done` and call-budget exhaustion answer with the `end` field, and the episode records `eval.policy_end`.
+Each session has its own conversation, and the end of the session drops it. One inference call is one decision, and it includes all corrections and pictures. A decision makes at most `max_invalid` API calls with `images=always`, and `(cameras + 1) × max_invalid` with `images=on_demand`, each up to `timeout` seconds. `--decision_timeout` (360 s by default) stops a decision before its next call, so one decision takes at most `decision_timeout + timeout` seconds: 480 s by default. Set the client's `--policy.infer_timeout` above that: 600 s here. The server sees a dropped client only when it sends the answer, so the dropped decision runs to its end beside the session of the reconnect. A decision that raises or passes its deadline fails the session, and every later call of that session fails. A path answers one part per call: its first segment, then each later segment and gripper hold. A call for a later part makes no model call. The client plays each part at `motion.fps` with the local cadence, and asks for the next part when it ends, so each waypoint and each gripper hold reaches the robot. Between two parts the hand holds still for one round trip. A path starts from the pose in the request, not from the pose when the answer arrives. `done` and call-budget exhaustion answer with the `end` field, and the episode records `eval.policy_end`.
 
-The server runs one call at a time, so concurrent episodes wait for each other. Declare a platform endpoint for it with `max_concurrent_sessions: 1`, and start one server process for each parallel episode. The server runs no warmup inference, because each call to the provider is paid.
+Each session runs its calls on a thread of its own, so the sessions of concurrent episodes do not wait for each other. One server process serves all parallel episodes. The provider's rate limit and the CPU and memory of the host set how many it can serve. In a platform endpoint, set `max_concurrent_sessions` to that number. The server runs no warmup inference, because each call to the provider is paid.
 
 ### Find the transcript of a remote episode
 
-The episode records the model configuration under `inference.policy.server`, and the session ID under `inference.policy.session_id`. Each answer carries the token usage of the session so far, and the episode records the usage of its last answer under `inference.policy.usage`, as a local episode does. The server writes the rest of what a local episode records to `<sessions_dir>/<session_id>.json` on the server host: the policy meta, `stop_reason`, `hindsight`, `transcript` with the token usage of each response, `usage`, `session_id`, and `api_key_fingerprint` when the session used a key from `ANTHROPIC_API_KEYS`. `--sessions_dir` is `llm_sessions` under the server's working directory by default, and the server logs the absolute path when it starts. It writes the file when the session decides its end or fails, and again when the session closes. So a session that the client ends by a timeout or a disconnect also has a file, without `stop_reason`. A connection that drops before its first answer reconnects under a new session ID, and the dropped session keeps a file of its own. The episode records the new ID once the new session has answered; an episode that ends first, or whose new session fails, records the dropped ID. The server stamps each observation with its own monotonic clock, so the `obs_time_ns` values in a remote transcript do not match the times of the recorded signals.
+The episode records the model configuration under `inference.policy.server`, and the session ID under `inference.policy.session_id`. Each answer carries the token usage of the session so far, and the episode records the usage of its last answer under `inference.policy.usage`, as a local episode does. The server writes the rest of what a local episode records to `<sessions_dir>/<session_id>.json` on the server host: the policy meta, `stop_reason`, `hindsight`, `transcript` with the token usage of each response, `usage`, `session_id`, and `api_key_fingerprints` when the session used keys from `ANTHROPIC_API_KEYS`. `--sessions_dir` is `llm_sessions` under the server's working directory by default, and the server logs the absolute path when it starts. It writes the file when the session decides its end or fails, and again when the session closes. So a session that the client ends by a timeout or a disconnect also has a file, without `stop_reason`. A connection that drops before its first answer reconnects under a new session ID, and the dropped session keeps a file of its own. The episode records the new ID once the new session has answered; an episode that ends first, or whose new session fails, records the dropped ID. The server stamps each observation with its own monotonic clock, so the `obs_time_ns` values in a remote transcript do not match the times of the recorded signals.
 
 ## Supervised hardware
 

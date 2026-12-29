@@ -1,3 +1,5 @@
+import os
+import shutil
 import stat
 from pathlib import Path
 
@@ -74,7 +76,8 @@ def test_jetson_command_pins_the_elements_the_caps_and_the_bitrate():
         'gst-launch-1.0 -q fdsrc fd=0 ! rawvideoparse width=800 height=600 format=bgrx framerate=100/1 ! '
         'nvvidconv ! video/x-raw(memory:NVMM),format=I420 ! nvv4l2h264enc control-rate=1 bitrate=3333300 '
         'iframeinterval=30 idrinterval=30 insert-sps-pps=true num-B-Frames=0 ! h264parse ! '
-        'video/x-h264,stream-format=avc,alignment=au ! mp4mux ! filesink location=/data/ep/cam.mp4'
+        'video/x-h264,stream-format=avc,alignment=au ! queue max-size-buffers=0 max-size-time=0 '
+        'max-size-bytes=67108864 ! mp4mux ! filesink location=/data/ep/cam.mp4'
     )
 
 
@@ -162,3 +165,65 @@ def test_abort_stops_the_process_and_deletes_the_files(tmp_path):
 
     assert not video.exists()
     assert not index.exists()
+
+
+def _launch_with_a_slow_disk(directory: Path, seconds_per_frame: float) -> None:
+    """A ``gst-launch-1.0`` in ``directory`` that waits ``seconds_per_frame`` before each write to the file."""
+    directory.mkdir()
+    launch = directory / GST_LAUNCH
+    launch.write_text(
+        '#!/bin/sh\nfor arg; do shift; [ "$arg" = filesink ] && '
+        f'set -- "$@" identity sleep-time={round(seconds_per_frame * 1e6)} "!"; set -- "$@" "$arg"; done\n'
+        f'exec {shutil.which(GST_LAUNCH)} "$@"\n'
+    )
+    launch.chmod(launch.stat().st_mode | stat.S_IXUSR)
+
+
+@needs_gstreamer
+def test_append_does_not_wait_for_a_disk_that_is_slower_than_the_encoder(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    _launch_with_a_slow_disk(tmp_path / 'bin', seconds_per_frame=0.03)
+    monkeypatch.setenv('PATH', f'{tmp_path / "bin"}{os.pathsep}{os.environ["PATH"]}')
+    video, index = tmp_path / 'cam.mp4', tmp_path / 'cam.frames.parquet'
+    times = [i + 1 for i in range(200)]
+    with VideoSignalWriter(video, index, SOFTWARE_H264) as w:
+        for i in times:
+            w.append(_textured_frame(i), Time(**{RECORDED_TIME: i}))
+        written = video.stat().st_size if video.exists() else 0
+
+    assert written < video.stat().st_size / 2
+    signal = VideoSignal(video, index)
+    np.testing.assert_array_equal(signal.timestamps(RECORDED_TIME), times)
+    assert _psnr(signal[199][0], _textured_frame(200)) > 30
+
+
+def _launch_that_keeps_its_input(directory: Path) -> None:
+    """A ``gst-launch-1.0`` in ``directory`` that copies its stdin to the file of its ``location=`` argument."""
+    directory.mkdir()
+    launch = directory / GST_LAUNCH
+    launch.write_text(
+        '#!/bin/sh\nfor arg; do case "$arg" in location=*) out="${arg#location=}";; esac; done\ncat > "$out"\n'
+    )
+    launch.chmod(launch.stat().st_mode | stat.S_IXUSR)
+
+
+@pytest.mark.parametrize('raw_format', list(RawFormat))
+def test_the_process_reads_each_frame_in_its_raw_format_with_an_opaque_fourth_byte(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raw_format: RawFormat
+):
+    _launch_that_keeps_its_input(tmp_path / 'bin')
+    monkeypatch.setenv('PATH', f'{tmp_path / "bin"}{os.pathsep}{os.environ["PATH"]}')
+    encoder = GstH264Encoder(SOFTWARE_H264.encode, SOFTWARE_H264.elements, SOFTWARE_H264.frame_bits, raw_format)
+    rng = np.random.default_rng(0)
+    frames = [rng.integers(0, 256, (480, 640, 3), dtype=np.uint8) for _ in range(3)]
+
+    session = encoder.open(tmp_path / 'raw', 640, 480, 30, 30)
+    for index, frame in enumerate(frames):
+        session.write(frame, index)
+    session.finish()
+
+    channels = [2, 1, 0] if raw_format is RawFormat.BGRX else [0, 1, 2]
+    opaque = np.full((480, 640, 1), 255, dtype=np.uint8)
+    expected = b''.join(np.concatenate([frame[..., channels], opaque], axis=-1).tobytes() for frame in frames)
+    assert (tmp_path / 'raw').read_bytes() == expected
