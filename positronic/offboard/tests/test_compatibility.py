@@ -23,7 +23,7 @@ from positronic.offboard.server import PolicyServer
 from positronic.offboard.spec import PolicyDeployment
 from positronic.offboard.tests.conftest import StartServer
 from positronic.policy import PolicyEnd, spec
-from positronic.policy.base import Answer, Step
+from positronic.policy.base import Answer, Step, prepare
 from positronic.policy.codecs import Codec, PolicyCommandError, ResizeMode, TransformImages
 from positronic.policy.compatibility import PauseOnUnavailable
 from positronic.policy.executor import Executor
@@ -39,9 +39,7 @@ def test_unavailability_withholds_commands_and_resumes_on_recovery(controlled_ru
     inner = Mock(send=Mock(side_effect=lambda obs: Step(obs, 100_000_000)))
     policy = spec.from_spec(PauseOnUnavailable().to_spec())
     assert isinstance(policy, PauseOnUnavailable)
-    run = policy.run(runtime, inner)
-    next(run)
-    try:
+    with prepare(policy.run(runtime, inner)) as run:
         obs = {keys.ROBOT_STATUS: RobotStatus.AVAILABLE, channel: status, **runtime.start_tick()}
         assert run.send(obs) == Step({}, now[0] + 1_000_000)
         inner.send.assert_not_called()
@@ -49,8 +47,6 @@ def test_unavailability_withholds_commands_and_resumes_on_recovery(controlled_ru
         assert run.send(obs) == Step(obs, 100_000_000)
         value = {'value': 1, **runtime.start_tick()}
         assert run.send(value) == Step(value, 100_000_000)
-    finally:
-        run.close()
 
 
 def test_legacy_pause_returns_the_inner_run_result(controlled_runtime):
@@ -60,12 +56,9 @@ def test_legacy_pause_returns_the_inner_run_result(controlled_runtime):
         yield
         return PolicyEnd.COMPLETE
 
-    inner_run = inner()
-    next(inner_run)
-    run = PauseOnUnavailable().run(runtime, inner_run)
-    next(run)
-    with pytest.raises(StopIteration) as end:
-        run.send({})
+    with prepare(inner()) as inner_run, prepare(PauseOnUnavailable().run(runtime, inner_run)) as run:
+        with pytest.raises(StopIteration) as end:
+            run.send({})
     assert end.value.value is PolicyEnd.COMPLETE
 
 

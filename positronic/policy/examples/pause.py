@@ -10,7 +10,7 @@ drives, and the hand back goes to its fourth waypoint.
 from contextlib import closing
 
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.base import Policy, PolicyEnd, PolicyGenerator, Runtime, Step, prepare
 from positronic.policy.control import CONTROL_SOURCE
 from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor
@@ -22,28 +22,26 @@ class Scripted(Policy):
     def __init__(self, *steps: Step):
         self._steps = steps
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         yield
         for step in self._steps:  # noqa: UP028
             yield step
         return PolicyEnd.COMPLETE
 
 
-def run(policy: Dagger) -> list[Step | None]:
+def run(policy: Dagger) -> list[Step]:
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
-        with closing(policy.run(runtime)) as rollout:
-            next(rollout)
+        with prepare(policy.run(runtime)) as rollout:
             return [rollout.send(runtime.start_tick()) for _ in range(4)]
 
 
-def main() -> dict[str, list[Step | None]]:
+def main() -> dict[str, list[Step]]:
     program = Scripted(*(Step({'joint': joint}, 10) for joint in range(1, 6)))
     person = Scripted(Step({}, 10), Step({'grip': 1}, 10), Step({'grip': 2}, 10), Step({}, 10))
     runs = {'pause': run(Dagger(program, person, shadow_base=False)), 'no pause': run(Dagger(program, person))}
     for name, steps in runs.items():
         print(name)
         for step in steps:
-            assert step is not None
             print(' ', step.outputs[CONTROL_SOURCE], dict(step.commands), dict(step.outputs))
     return runs
 

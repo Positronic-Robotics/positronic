@@ -18,11 +18,11 @@ from positronic import telemetry, telemetry_keys
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.image import CropBox, Resample, ResizeMode, fitted_size, zero_padded
 from positronic.gui.video_stream import AnnexBEncoder
-from positronic.policy.base import Obs, ProcessorRun
+from positronic.policy.base import Obs, ProcessorGenerator
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_positive_int
 
-from .base import Codec
+from .base import Codec, LiveRun
 from .metadata import Metadata
 from .observation import SelectObservationFields
 
@@ -362,7 +362,7 @@ class TransformImages(Codec):
             fields = frozenset(path[0] for path in self._paths)
         return _TransformedOnRead(unchanged, fields, partial(self._replace_frames, data, frames))
 
-    def _wrap_run(self, inner: ProcessorRun[Obs, Any]) -> ProcessorRun[Obs, Any]:
+    def _wrap_run(self, inner: LiveRun) -> ProcessorGenerator[Obs, Any]:
         """Send each input to ``inner`` as ``_encode_on_read`` gives it, and each step back as ``inner`` yields it."""
         encode = telemetry.traced(
             telemetry_keys.SPAN_POLICY_ENCODE, telemetry.Level.STEP, **{telemetry_keys.ATTR_CODEC: type(self).__name__}
