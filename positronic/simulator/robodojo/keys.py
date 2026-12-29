@@ -1,5 +1,5 @@
-"""The keys of a RoboDojo task record, of the trial params the eval config owns, of a reset token, of the privileged
-fields of an observation, the env's camera names, and the eval config of the robot.
+"""The keys of a RoboDojo task record, of the trial params the eval config owns, of a reset token and its draw, of the
+privileged fields of an observation, the env's camera names, and the eval config of the robot.
 
 The env server runs in RoboDojo's own interpreter and cannot import positronic, so it reads this module as a
 top-level ``keys`` from its own directory. The eval config reads it as ``positronic.simulator.robodojo.keys``.
@@ -35,7 +35,8 @@ LAYOUT = 'robodojo.layout'
 # The fields of a reset token.
 TOKEN_TASK = 'task'
 TOKEN_LAYOUT_SET = 'layout_set'
-TOKEN_LAYOUT = 'layout'
+# The field of a reset draw.
+DRAW_LAYOUT = 'layout'
 
 # The fault of an episode that RoboDojo finds unstable: at reset, the layout fails RoboDojo's stability check; after a
 # step, the task marks the episode unstable. RoboDojo's own eval leaves such a layout out of its count.

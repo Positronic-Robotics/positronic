@@ -148,6 +148,7 @@ def _spawn(host: str, port: int) -> subprocess.Popen:
 def serve_robodojo(host: str = 'localhost') -> AbstractContextManager[tuple[str, int]]:
     """Run a RoboDojo server for the context's lifetime and yield its address (the ``serve_subprocess`` contract).
 
-    The server runs one episode at a time. Each reset token names the task, the layout set and the layout.
+    The server runs one episode at a time. Each reset token names the task and the layout set, and each draw
+    names the layout.
     """
     return serve_subprocess(_spawn, host)

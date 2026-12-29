@@ -8,6 +8,7 @@ import queue
 import threading
 import time
 from collections.abc import Mapping
+from concurrent.futures import Future
 
 import grpc
 from positronic_wire import wire
@@ -91,9 +92,12 @@ class GrpcClientConnection(wire.ClientConnection):
 
     def __init__(self, channel: grpc.Channel, target: str, metadata: tuple[tuple[str, str], ...]):
         self._target = target
+        self._expects_arguments = (wire.SESSION_ARGUMENTS_HEADER, wire.SESSION_ARGUMENTS_VALUE) in metadata
         self._channel = channel
         self._outbox: queue.SimpleQueue[bytes | None] = queue.SimpleQueue()
         self._inbox: queue.SimpleQueue[bytes | BaseException] = queue.SimpleQueue()
+        self._headers: Future[Mapping[str, str]] = Future()
+        self._first_response: Future[None] = Future()
         # One receipt per frame gRPC writes, and a last ``False`` once the call can write no more.
         self._written: queue.SimpleQueue[bool] = queue.SimpleQueue()
         self._closed = False
@@ -115,17 +119,41 @@ class GrpcClientConnection(wire.ClientConnection):
     def _read(self) -> None:
         """Drain the response stream into the inbox, and end the inbox with what stopped the stream."""
         try:
-            for message in self._responses:
+            self._headers.set_result({k: v for k, v in self._responses.initial_metadata() or () if isinstance(v, str)})
+            messages = iter(self._responses)
+            first = next(messages, None)
+            self._first_response.set_result(None)
+            if first is not None:
+                self._inbox.put(first)
+            for message in messages:
                 self._inbox.put(message)
             self._stopped_by = wire.PeerDisconnected(f'{self._target} ended the session')
             self._inbox.put(self._stopped_by)
         except Exception as e:
+            if not self._headers.done():
+                self._headers.set_exception(e)
+            if not self._first_response.done():
+                self._first_response.set_exception(e)
             self._stopped_by = e
             self._inbox.put(e)
         finally:
             self._responses.cancel()
             # The call is over, so no further frame leaves the iterator. Release a send waiting on one.
             self._written.put(False)
+
+    def response_headers(self, timeout: float) -> Mapping[str, str]:
+        deadline = time.monotonic() + timeout
+        try:
+            headers = self._headers.result(timeout)
+            if self._expects_arguments and headers.get(wire.SESSION_ARGUMENTS_HEADER) != wire.SESSION_ARGUMENTS_VALUE:
+                # A proxy can attach headers to a refusal. Surface its status if it arrives within the opening budget.
+                try:
+                    self._first_response.result(max(0.0, deadline - time.monotonic()))
+                except TimeoutError:
+                    pass
+            return headers
+        except grpc.RpcError as error:
+            raise wire.ConnectRefused(_refusal(error), str(error)) from error
 
     def send(self, message: bytes, timeout: float | None = None) -> None:
         if self._closed or self._ended:

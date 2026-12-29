@@ -1,5 +1,6 @@
 """How the RoboDojo env drives RoboDojo's ``EvalEnv``, checked on a stand-in ``EvalEnv`` with no Isaac."""
 
+from collections.abc import Callable, Collection
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -42,6 +43,7 @@ def _robot(arm: str, *, robot_type: str = 'target', sign: int = 1) -> SimpleName
 
 # Where the scene puts the env, and the root of each arm in the env frame.
 _ENV_ORIGIN = np.array([4.0, -2.0, 0.0])
+_ROOT_QUAT = [0.7071, 0.0, 0.0, 0.7071]
 _ROOTS = {
     'left_arm': np.array([0.0, 0.3, 0.75]),
     'right_arm': np.array([0.0, -0.3, 0.75]),
@@ -68,7 +70,7 @@ class _RobotManager:
             joint_pos=cls._tensor(np.zeros((1, _JOINTS + 2))),
             joint_vel=cls._tensor(np.zeros((1, _JOINTS + 2))),
             joint_pos_limits=cls._tensor(limits),
-            root_link_pose_w=cls._tensor([[*(root + _ENV_ORIGIN), 0.7071, 0.0, 0.0, 0.7071]]),
+            root_link_pose_w=cls._tensor([[*(root + _ENV_ORIGIN), *_ROOT_QUAT]]),
         )
 
     def __init__(self, robots: list[SimpleNamespace]):
@@ -97,10 +99,13 @@ class _RobotManager:
         return {'status': 'Success', 'joint_value': np.array([*target_pose[:3], 0.0, 0.0, 0.0])}
 
 
+_Objects = dict[str, list[dict[str, str]]]
+
+
 class _LayoutManager:
     """Stands in for RoboDojo's ``LayoutManager``: an object at x = its index, and no pose for a fluid."""
 
-    def __init__(self, objects: dict[str, list[dict[str, str]]]):
+    def __init__(self, objects: _Objects):
         self.object_records_by_type = {kind: SimpleNamespace(layout_records_by_env=[r]) for kind, r in objects.items()}
         self._fluids = {record['inst_name'] for record in objects.get('Fluid', [])}
         self._index = {record['inst_name']: i for i, record in enumerate(sum(objects.values(), []))}
@@ -132,7 +137,17 @@ class _EvalEnv:
     the query once.
     """
 
-    def __init__(self, task: str, layout_set: int, *, unstable: set[int], succeed_at, unstable_at, robots, objects):
+    def __init__(
+        self,
+        task: str,
+        layout_set: int,
+        *,
+        unstable: set[int],
+        succeed_at: int | None,
+        unstable_at: int | None,
+        robots: list[SimpleNamespace],
+        objects: _Objects,
+    ):
         self.task, self.layout_set = task, layout_set
         self.unstable, self.succeed_at, self.unstable_at = unstable, succeed_at, unstable_at
         self.robot_manager = _RobotManager(robots)
@@ -221,7 +236,7 @@ class _EvalEnv:
 
 
 # RoboDojo's layout records of each object type: two labelled bowls, a piece of clutter with no label, and a fluid.
-_OBJECTS = {
+_OBJECTS: _Objects = {
     'Rigid': [
         {'label': 'bowl0', 'inst_name': 'bowl_10_1'},
         {'label': 'bowl1', 'inst_name': 'bowl_10_2'},
@@ -230,12 +245,22 @@ _OBJECTS = {
     'Fluid': [{'label': 'water', 'inst_name': 'water_0_4'}],
 }
 
+_MakeEnv = Callable[..., tuple[RobodojoEnv, list[_EvalEnv]]]
+
 
 @pytest.fixture
-def make_env():
+def make_env() -> _MakeEnv:
     """A ``RobodojoEnv`` over stand-in ``EvalEnv`` objects, and the list of the ``EvalEnv`` objects that it built."""
 
-    def make(*, unstable=(), succeed_at=None, unstable_at=None, env_class=_EvalEnv, robots=None, objects=_OBJECTS):
+    def make(
+        *,
+        unstable: Collection[int] = (),
+        succeed_at: int | None = None,
+        unstable_at: int | None = None,
+        env_class: type[_EvalEnv] = _EvalEnv,
+        robots: list[SimpleNamespace] | None = None,
+        objects: _Objects = _OBJECTS,
+    ):
         built: list[_EvalEnv] = []
 
         def build(task: str, layout_set: int) -> _EvalEnv:
@@ -257,8 +282,12 @@ def make_env():
     return make
 
 
-def _token(task: str = 'stack_bowls', layout_set: int = 0, layout: int = 0) -> dict[str, Any]:
-    return {keys.TOKEN_TASK: task, keys.TOKEN_LAYOUT_SET: layout_set, keys.TOKEN_LAYOUT: layout}
+def _token(task: str = 'stack_bowls', layout_set: int = 0) -> dict[str, Any]:
+    return {keys.TOKEN_TASK: task, keys.TOKEN_LAYOUT_SET: layout_set}
+
+
+def _draws(layout: int = 0) -> dict[int, Any]:
+    return {0: {keys.DRAW_LAYOUT: layout}}
 
 
 def _joint_action(q: np.ndarray, grip: float) -> dict[str, Any]:
@@ -277,19 +306,19 @@ def _slot(frame: dict[str, Any]) -> dict[str, Any]:
     return slot
 
 
-def test_a_reset_answers_the_instruction_the_layout_draws_and_the_control_period(make_env):
+def test_a_reset_answers_the_instruction_the_layout_draws_and_the_control_period(make_env: _MakeEnv):
     env, _ = make_env()
 
-    frame = env.reset(_token())
+    frame = env.reset(_token(), _draws())
 
     assert _slot(frame)[protocol.FRAME_GOAL] == _INSTRUCTION
     assert frame[protocol.FRAME_CONTROL_DT] == pytest.approx(0.04)
 
 
-def test_an_observation_holds_each_arms_state_and_each_camera_frame(make_env):
+def test_an_observation_holds_each_arms_state_and_each_camera_frame(make_env: _MakeEnv):
     env, _ = make_env()
 
-    obs = _slot(env.reset(_token()))[protocol.FRAME_OBS]
+    obs = _slot(env.reset(_token(), _draws()))[protocol.FRAME_OBS]
 
     for arm in keys.ARMS:
         assert obs[protocol.arm_channel(protocol.OBS_JOINT_POS, arm)].shape == (_JOINTS,)
@@ -299,20 +328,20 @@ def test_an_observation_holds_each_arms_state_and_each_camera_frame(make_env):
     assert obs[_CAMERA].shape == (480, 640, 3)
 
 
-def test_a_reset_records_the_root_of_each_arm_in_the_env_frame_as_its_mount(make_env):
+def test_a_reset_records_the_root_of_each_arm_in_the_env_frame_as_its_mount(make_env: _MakeEnv):
     env, _ = make_env(robots=[_robot('left'), _robot('right'), _robot('support', robot_type='support')])
 
-    mounts = env.reset(_token())[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
+    mounts = env.reset(_token(), _draws())[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
 
     assert mounts.keys() == {'robot_state.left.q', 'robot_state.right.q'}
-    np.testing.assert_allclose(mounts['robot_state.left.q'], [0.0, 0.3, 0.75], atol=1e-6)
-    np.testing.assert_allclose(mounts['robot_state.right.q'], [0.0, -0.3, 0.75], atol=1e-6)
+    np.testing.assert_allclose(mounts['robot_state.left.q'], [0.0, 0.3, 0.75, *_ROOT_QUAT], atol=1e-6)
+    np.testing.assert_allclose(mounts['robot_state.right.q'], [0.0, -0.3, 0.75, *_ROOT_QUAT], atol=1e-6)
 
 
-def test_a_reset_reads_the_layout_of_the_token_and_starts_the_task_as_robodojo_does(make_env):
+def test_a_reset_reads_the_layout_of_the_draw_and_starts_the_task_as_robodojo_does(make_env: _MakeEnv):
     env, built = make_env()
 
-    env.reset(_token(layout=7))
+    env.reset(_token(), _draws(7))
 
     assert built[0].calls == ['reset', 'run_reward', 'get_score']
 
@@ -324,30 +353,30 @@ class _Interact(_EvalEnv):
         self.calls.append(f'query_support_arm_traj {env_idx}')
 
 
-def test_a_task_with_a_support_arm_plans_it_before_the_first_action(make_env):
+def test_a_task_with_a_support_arm_plans_it_before_the_first_action(make_env: _MakeEnv):
     env, built = make_env(env_class=_Interact)
 
-    env.reset(_token())
+    env.reset(_token(), _draws())
 
     assert built[0].calls[-1] == 'query_support_arm_traj 0'
 
 
-def test_each_episode_starts_on_a_new_scene_as_robodojo_eval_does(make_env):
+def test_each_episode_starts_on_a_new_scene_as_robodojo_eval_does(make_env: _MakeEnv):
     env, built = make_env()
 
-    env.reset(_token())
-    env.reset(_token(layout=1))
+    env.reset(_token(), _draws())
+    env.reset(_token(), _draws(1))
 
     assert built[0].calls.count('close') == 1
     assert len(built) == 1
 
 
-def test_another_task_or_layout_set_gets_its_own_eval_env(make_env):
+def test_another_task_or_layout_set_gets_its_own_eval_env(make_env: _MakeEnv):
     env, built = make_env()
 
-    env.reset(_token())
-    env.reset(_token(layout_set=1))
-    env.reset(_token(task='stack_blocks', layout_set=1))
+    env.reset(_token(), _draws())
+    env.reset(_token(layout_set=1), _draws())
+    env.reset(_token(task='stack_blocks', layout_set=1), _draws())
 
     assert [(native.task, native.layout_set) for native in built] == [
         ('stack_bowls', 0),
@@ -357,9 +386,9 @@ def test_another_task_or_layout_set_gets_its_own_eval_env(make_env):
     assert built[0].sim is None and built[1].sim is None
 
 
-def test_a_joint_command_and_a_grip_become_robodojos_joint_action(make_env):
+def test_a_joint_command_and_a_grip_become_robodojos_joint_action(make_env: _MakeEnv):
     env, built = make_env()
-    env.reset(_token())
+    env.reset(_token(), _draws())
     q = np.linspace(0.1, 0.6, _JOINTS)
 
     env.step({0: _joint_action(q, 1.0)})
@@ -371,9 +400,9 @@ def test_a_joint_command_and_a_grip_become_robodojos_joint_action(make_env):
     np.testing.assert_allclose(action['left_ee_joint_state'], [0.0])
 
 
-def test_a_hold_command_holds_the_measured_joints(make_env):
+def test_a_hold_command_holds_the_measured_joints(make_env: _MakeEnv):
     env, built = make_env()
-    env.reset(_token())
+    env.reset(_token(), _draws())
     hold = {protocol.COMMAND_TYPE: protocol.HOLD}
     action = {**_joint_action(np.zeros(_JOINTS), 0.0), protocol.arm_channel(protocol.ROBOT_COMMAND, 'left'): hold}
 
@@ -384,9 +413,9 @@ def test_a_hold_command_holds_the_measured_joints(make_env):
 
 @pytest.mark.parametrize('sign', [1, -1])
 @pytest.mark.parametrize(('grip', 'closure'), [(0.0, 0.0), (1.0, 1.0), (0.25, 0.25)])
-def test_the_grip_is_the_measured_closure_of_the_gripper(make_env, sign, grip, closure):
+def test_the_grip_is_the_measured_closure_of_the_gripper(make_env: _MakeEnv, sign: int, grip: float, closure: float):
     env, _ = make_env(robots=[_robot('left', sign=sign), _robot('right', sign=sign)])
-    env.reset(_token())
+    env.reset(_token(), _draws())
 
     obs = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), grip)}))[protocol.FRAME_OBS]
 
@@ -394,18 +423,18 @@ def test_the_grip_is_the_measured_closure_of_the_gripper(make_env, sign, grip, c
         assert obs[protocol.arm_channel(protocol.OBS_GRIP, arm)] == pytest.approx(closure, abs=1e-5)
 
 
-def test_only_the_arms_that_the_policy_drives_are_on_the_wire(make_env):
+def test_only_the_arms_that_the_policy_drives_are_on_the_wire(make_env: _MakeEnv):
     robots = [_robot('left'), _robot('right'), _robot('support', robot_type='support')]
     env, _ = make_env(robots=robots)
 
-    obs = _slot(env.reset(_token()))[protocol.FRAME_OBS]
+    obs = _slot(env.reset(_token(), _draws()))[protocol.FRAME_OBS]
 
     assert protocol.arm_channel(protocol.OBS_JOINT_POS, 'support') not in obs
 
 
-def test_the_episode_ends_at_the_step_limit_with_no_success(make_env):
+def test_the_episode_ends_at_the_step_limit_with_no_success(make_env: _MakeEnv):
     env, _ = make_env()
-    env.reset(_token())
+    env.reset(_token(), _draws())
 
     results = [_slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)})) for _ in range(_STEP_LIMIT)]
 
@@ -414,9 +443,9 @@ def test_the_episode_ends_at_the_step_limit_with_no_success(make_env):
     assert protocol.FRAME_FAULT not in results[-1]
 
 
-def test_the_episode_ends_with_success_at_robodojos_verdict(make_env):
+def test_the_episode_ends_with_success_at_robodojos_verdict(make_env: _MakeEnv):
     env, _ = make_env(succeed_at=2)
-    env.reset(_token())
+    env.reset(_token(), _draws())
 
     results = [_slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)})) for _ in range(2)]
 
@@ -426,10 +455,10 @@ def test_the_episode_ends_with_success_at_robodojos_verdict(make_env):
     ]
 
 
-def test_an_unstable_layout_ends_its_episode_at_the_first_step_with_a_fault(make_env):
+def test_an_unstable_layout_ends_its_episode_at_the_first_step_with_a_fault(make_env: _MakeEnv):
     env, built = make_env(unstable={3})
 
-    frame = env.reset(_token(layout=3))
+    frame = env.reset(_token(), _draws(3))
     result = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))
 
     assert protocol.FRAME_OBS in _slot(frame)
@@ -439,9 +468,9 @@ def test_an_unstable_layout_ends_its_episode_at_the_first_step_with_a_fault(make
     assert 'run_reward' not in built[0].calls
 
 
-def test_an_episode_that_robodojo_marks_unstable_after_a_step_ends_with_a_fault(make_env):
+def test_an_episode_that_robodojo_marks_unstable_after_a_step_ends_with_a_fault(make_env: _MakeEnv):
     env, _ = make_env(unstable_at=2)
-    env.reset(_token())
+    env.reset(_token(), _draws())
 
     results = [_slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)})) for _ in range(2)]
 
@@ -450,19 +479,19 @@ def test_an_episode_that_robodojo_marks_unstable_after_a_step_ends_with_a_fault(
     assert results[1][protocol.FRAME_FAULT] == keys.FAULT_UNSTABLE_LAYOUT
 
 
-def test_the_next_layout_after_an_unstable_one_runs_its_episode(make_env):
+def test_the_next_layout_after_an_unstable_one_runs_its_episode(make_env: _MakeEnv):
     env, _ = make_env(unstable={3})
-    env.reset(_token(layout=3))
-    env.reset(_token(layout=4))
+    env.reset(_token(), _draws(3))
+    env.reset(_token(), _draws(4))
 
     result = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))
 
     assert not result[protocol.FRAME_DONE]
 
 
-def test_an_arm_state_that_is_not_finite_ends_the_episode_with_a_fault(make_env):
+def test_an_arm_state_that_is_not_finite_ends_the_episode_with_a_fault(make_env: _MakeEnv):
     env, _ = make_env()
-    env.reset(_token())
+    env.reset(_token(), _draws())
 
     result = _slot(env.step({0: _joint_action(np.full(_JOINTS, 1e9), 0.0)}))
 
@@ -484,9 +513,9 @@ def _with_command(action: dict[str, Any], arm: str, command: dict[str, Any]) -> 
     return {**action, protocol.arm_channel(protocol.ROBOT_COMMAND, arm): command}
 
 
-def test_a_pose_command_on_each_arm_becomes_robodojos_pose_action(make_env):
+def test_a_pose_command_on_each_arm_becomes_robodojos_pose_action(make_env: _MakeEnv):
     env, built = make_env()
-    env.reset(_token())
+    env.reset(_token(), _draws())
     action = _with_command(_joint_action(np.zeros(_JOINTS), 1.0), 'left', _pose_command([0.4, 0.1, 0.2]))
     action = _with_command(action, 'right', _pose_command([0.5, -0.1, 0.3]))
 
@@ -499,9 +528,9 @@ def test_a_pose_command_on_each_arm_becomes_robodojos_pose_action(make_env):
     np.testing.assert_allclose(native['left_ee_joint_state'], [0.0])
 
 
-def test_a_pose_delta_moves_link_6_from_its_measured_pose(make_env):
+def test_a_pose_delta_moves_link_6_from_its_measured_pose(make_env: _MakeEnv):
     env, built = make_env()
-    env.reset(_token())
+    env.reset(_token(), _draws())
     delta = _pose_command([0.0, 0.0, 0.05], kind=protocol.CARTESIAN_DELTA)
     action = _with_command(_with_command(_joint_action(np.zeros(_JOINTS), 0.0), 'left', delta), 'right', delta)
 
@@ -511,9 +540,9 @@ def test_a_pose_delta_moves_link_6_from_its_measured_pose(make_env):
     np.testing.assert_allclose(built[0].actions[0][_pose_key('left')], [0.1, 0.2, 0.35, *_TURN_QUAT], atol=1e-9)
 
 
-def test_a_pose_beside_a_joint_command_becomes_the_joints_that_robodojos_ik_solves(make_env):
+def test_a_pose_beside_a_joint_command_becomes_the_joints_that_robodojos_ik_solves(make_env: _MakeEnv):
     env, built = make_env()
-    env.reset(_token())
+    env.reset(_token(), _draws())
     q = np.linspace(0.1, 0.6, _JOINTS)
 
     env.step({0: _with_command(_joint_action(q, 0.0), 'left', _pose_command([0.4, 0.1, 0.2]))})
@@ -525,9 +554,11 @@ def test_a_pose_beside_a_joint_command_becomes_the_joints_that_robodojos_ik_solv
     np.testing.assert_allclose(built[0].robot_manager.ik_targets[0], [0.4, 0.1, 0.2, *_TURN_QUAT], atol=1e-9)
 
 
-def test_a_pose_beside_a_joint_command_with_no_ik_solution_holds_the_measured_joints_and_logs(make_env, caplog):
+def test_a_pose_beside_a_joint_command_with_no_ik_solution_holds_the_measured_joints_and_logs(
+    make_env: _MakeEnv, caplog: pytest.LogCaptureFixture
+):
     env, built = make_env()
-    env.reset(_token())
+    env.reset(_token(), _draws())
     q = np.linspace(0.1, 0.6, _JOINTS)
 
     env.step({0: _with_command(_joint_action(q, 0.0), 'left', _pose_command([2.0, 0.0, 0.0]))})
@@ -536,9 +567,11 @@ def test_a_pose_beside_a_joint_command_with_no_ik_solution_holds_the_measured_jo
     assert 'no IK solution' in caplog.text
 
 
-def test_a_pose_with_no_ik_solution_in_the_pose_action_keeps_the_arm_and_logs(make_env, caplog):
+def test_a_pose_with_no_ik_solution_in_the_pose_action_keeps_the_arm_and_logs(
+    make_env: _MakeEnv, caplog: pytest.LogCaptureFixture
+):
     env, built = make_env()
-    env.reset(_token())
+    env.reset(_token(), _draws())
     action = _with_command(_joint_action(np.zeros(_JOINTS), 0.0), 'left', _pose_command([2.0, 0.0, 0.0]))
     action = _with_command(action, 'right', _pose_command([0.4, 0.1, 0.2]))
 
@@ -550,9 +583,9 @@ def test_a_pose_with_no_ik_solution_in_the_pose_action_keeps_the_arm_and_logs(ma
     assert 'RoboDojo IK has no solution for the left_arm' in caplog.text
 
 
-def test_a_pose_that_is_not_finite_holds_its_arm_in_a_joint_action(make_env):
+def test_a_pose_that_is_not_finite_holds_its_arm_in_a_joint_action(make_env: _MakeEnv):
     env, built = make_env()
-    env.reset(_token())
+    env.reset(_token(), _draws())
     action = _with_command(_joint_action(np.zeros(_JOINTS), 0.0), 'left', _pose_command([np.nan, 0.0, 0.0]))
     action = _with_command(action, 'right', _pose_command([0.4, 0.1, 0.2]))
 
@@ -563,18 +596,18 @@ def test_a_pose_that_is_not_finite_holds_its_arm_in_a_joint_action(make_env):
     np.testing.assert_allclose(native['right_arm_joint_state'], [0.4, 0.1, 0.2, 0.0, 0.0, 0.0])
 
 
-def test_an_action_on_a_channel_the_robot_has_not_is_refused(make_env):
+def test_an_action_on_a_channel_the_robot_has_not_is_refused(make_env: _MakeEnv):
     env, _ = make_env()
-    env.reset(_token())
+    env.reset(_token(), _draws())
     action = {**_joint_action(np.zeros(_JOINTS), 0.0), protocol.ROBOT_COMMAND: {protocol.COMMAND_TYPE: protocol.HOLD}}
 
     with pytest.raises(ValueError, match='no action channels'):
         env.step({0: action})
 
 
-def test_each_frame_records_the_pose_of_each_object_under_its_label_in_the_layout(make_env):
+def test_each_frame_records_the_pose_of_each_object_under_its_label_in_the_layout(make_env: _MakeEnv):
     env, _ = make_env()
-    env.reset(_token())
+    env.reset(_token(), _draws())
 
     poses = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))[protocol.FRAME_OBS][keys.OBJECT_POSE]
 
@@ -583,30 +616,30 @@ def test_each_frame_records_the_pose_of_each_object_under_its_label_in_the_layou
     assert poses['.bowl0'].dtype == np.float32
 
 
-def test_an_object_with_no_label_records_under_robodojos_instance_name_and_a_fluid_records_no_pose(make_env):
+def test_an_object_with_no_label_records_under_robodojos_instance_name_and_a_fluid_records_no_pose(make_env: _MakeEnv):
     env, _ = make_env()
 
-    poses = _slot(env.reset(_token()))[protocol.FRAME_OBS][keys.OBJECT_POSE]
+    poses = _slot(env.reset(_token(), _draws()))[protocol.FRAME_OBS][keys.OBJECT_POSE]
 
     assert poses.keys() == {'.bowl0', '.bowl1', '.pen_3_3'}
 
 
-def test_two_objects_of_one_name_are_refused(make_env):
+def test_two_objects_of_one_name_are_refused(make_env: _MakeEnv):
     twins = {'Rigid': [{'label': 'bowl', 'inst_name': 'bowl_10_1'}, {'label': 'bowl', 'inst_name': 'bowl_10_2'}]}
     env, _ = make_env(objects=twins)
 
     with pytest.raises(ValueError, match="two objects of the layout have the name 'bowl'"):
-        env.reset(_token())
+        env.reset(_token(), _draws())
 
 
 def _checks(obs: dict[str, Any]) -> dict[str, Any]:
     return {name: np.asarray(value).tolist() for name, value in obs[keys.CHECKS].items()}
 
 
-def test_each_frame_records_robodojos_counters_of_the_checks_of_the_task(make_env):
+def test_each_frame_records_robodojos_counters_of_the_checks_of_the_task(make_env: _MakeEnv):
     env, _ = make_env()
 
-    reset = _slot(env.reset(_token()))[protocol.FRAME_OBS]
+    reset = _slot(env.reset(_token(), _draws()))[protocol.FRAME_OBS]
     step = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))[protocol.FRAME_OBS]
 
     counters = {
@@ -618,7 +651,7 @@ def test_each_frame_records_robodojos_counters_of_the_checks_of_the_task(make_en
     assert _checks(step) == {**counters, f'.{keys.CHECKS_LEFT}': 1, f'.{keys.CHECKS_QUERY_COUNTS}': [1]}
 
 
-def test_a_triggered_query_records_its_count_and_its_target(make_env):
+def test_a_triggered_query_records_its_count_and_its_target(make_env: _MakeEnv):
     class _Triggered(_EvalEnv):
         def run_reward(self) -> None:
             super().run_reward()
@@ -626,55 +659,55 @@ def test_a_triggered_query_records_its_count_and_its_target(make_env):
 
     env, _ = make_env(env_class=_Triggered)
 
-    checks = _checks(_slot(env.reset(_token()))[protocol.FRAME_OBS])
+    checks = _checks(_slot(env.reset(_token(), _draws()))[protocol.FRAME_OBS])
 
     assert checks[f'.{keys.CHECKS_TRIGGER_QUERY_COUNTS}'] == [0]
     assert checks[f'.{keys.CHECKS_TRIGGER_QUERY_TARGETS}'] == [2]
 
 
-def test_each_frame_records_robodojos_process_score(make_env):
+def test_each_frame_records_robodojos_process_score(make_env: _MakeEnv):
     env, _ = make_env()
 
-    reset = _slot(env.reset(_token()))[protocol.FRAME_OBS]
+    reset = _slot(env.reset(_token(), _draws()))[protocol.FRAME_OBS]
     step = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))[protocol.FRAME_OBS]
 
     assert (reset[keys.PROCESS_SCORE], step[keys.PROCESS_SCORE]) == (0.0, 15.0)
 
 
-def test_each_frame_records_the_last_gripper_command_of_each_arm_with_1_for_open(make_env):
+def test_each_frame_records_the_last_gripper_command_of_each_arm_with_1_for_open(make_env: _MakeEnv):
     env, _ = make_env()
 
-    reset = _slot(env.reset(_token()))[protocol.FRAME_OBS]
+    reset = _slot(env.reset(_token(), _draws()))[protocol.FRAME_OBS]
     step = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.25)}))[protocol.FRAME_OBS]
 
     assert reset[keys.COMMANDED_GRIP] == {'.left': 1.0, '.right': 1.0}
     assert step[keys.COMMANDED_GRIP] == {'.left': 0.75, '.right': 0.75}
 
 
-def test_a_layout_that_fails_the_stability_check_records_no_gripper_command(make_env):
+def test_a_layout_that_fails_the_stability_check_records_no_gripper_command(make_env: _MakeEnv):
     env, _ = make_env(unstable={3})
 
-    obs = _slot(env.reset(_token(layout=3)))[protocol.FRAME_OBS]
+    obs = _slot(env.reset(_token(), _draws(3)))[protocol.FRAME_OBS]
 
     assert obs[keys.COMMANDED_GRIP] == {}
     assert obs[keys.PROCESS_SCORE] == 0.0
 
 
-def test_close_releases_a_launched_scene_and_no_other(make_env):
+def test_close_releases_a_launched_scene_and_no_other(make_env: _MakeEnv):
     env, built = make_env()
     env.close()
-    env.reset(_token())
+    env.reset(_token(), _draws())
 
     env.close()
 
     assert built[0].calls[-1] == 'close'
 
 
-def test_a_reset_and_a_step_each_write_their_span_under_timing(make_env, tmp_path):
+def test_a_reset_and_a_step_each_write_their_span_under_timing(make_env: _MakeEnv, tmp_path: Path):
     env, _ = make_env()
 
     with telemetry.bind(tmp_path, 'run'):
-        env.reset(_token())
+        env.reset(_token(), _draws())
         env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)})
 
     spans = positronic_telemetry.read_spans(tmp_path / f'{telemetry.ENV_PROCESS}{telemetry.SPANS_SUFFIX}')

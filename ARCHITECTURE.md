@@ -87,7 +87,7 @@ in-process inside the world and needs no shim.)
 |---|---|---|
 | Foreign simulator (LIBERO, Isaac Lab / RoboLab) | env server in its own interpreter, behind the `env_server` wire | client-side `EnvAdapter` mapping the canonical embodiment contract ↔ the sim's raw payloads |
 | Model stack (LeRobot, GR00T, OpenPI) | inference server behind the session protocol, on a WebSocket or a gRPC wire | vendor `Codec` translating raw observations ↔ model I/O |
-| Scenes / task batteries | instantiated inside the env server | reset tokens (suite, task, seed) carried through the `EnvAdapter` |
+| Scenes / task batteries | instantiated inside the env server | reset tokens (suite, task) and per-episode draws (episode index, seed) carried through the `EnvAdapter` |
 | Scoring / success criteria | computed where the ground truth lives (usually the env server) | reported alongside observations and recorded into the dataset; aggregation happens on the Positronic side |
 | Hardware embodiment | pimm drivers inside the world | the same canonical embodiment contract the sims speak |
 
@@ -108,9 +108,8 @@ often its own interpreter — a helper two of them need belongs in core.
 What the goals and principles force. Each is stated with what forces it —
 revisit a decision only by revisiting its premises.
 
-**One runtime owns policy time.** A policy reads `runtime.time_ns`, which uses the
-world's clock in simulation and on hardware. Sensor values carry no shared current-time
-field. Submitted work becomes available according to the runtime's timing rules, so
+**One clock governs policy time.** The harness supplies the episode time and tick in
+each observation. Submitted work becomes available according to the runtime's timing rules, so
 simulation can include inference latency without exposing its clock implementation.
 
 **The scheduling processor owns and plays the plan; the driver executes commands.**

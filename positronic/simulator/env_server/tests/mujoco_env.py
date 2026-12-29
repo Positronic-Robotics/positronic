@@ -113,14 +113,14 @@ class MujocoEnv(EnvProtocol):
             raise ValueError(f'MujocoEnv serves {SCENE_NAME!r}, not {names}')
         return [{'name': name, protocol.TASK_INSTRUCTION: STACK_CUBES_INSTRUCTION} for name in names]
 
-    def reset(self, token: Any, slots: int | None = None) -> dict[str, Any]:
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         # Close the prior generator before rebuilding the scene, so its ``run`` cleanup tears down the old
         # renderer before ``reset`` creates the new one. ``reset`` loads the scene and publishes it, so the
         # frame returned here is the one it drew, unstepped. The first ``step`` advances the generator with
         # the first action (Gym-style).
         if self._gen is not None:
             self._gen.close()
-        self._sim.reset(token)
+        self._sim.reset(draws[0])  # the seed
         self._gen = self._sim.run(_NeverStop(), self._clock)
         next(self._gen)  # loop setup + first control-period sleep
         robot_meta = self._robot_meta_recv.read()
@@ -189,6 +189,9 @@ class StackCubesAdapter(WireCommandAdapter):
         return [{eval_keys.TASK: record['name']} for record in records]
 
     def _reset_token(self, params: dict[str, Any]) -> Any:
+        return SCENE_NAME
+
+    def reset_draw(self, params: dict[str, Any]) -> Any:
         return params.get(eval_keys.SEED)
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:

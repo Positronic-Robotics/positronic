@@ -39,7 +39,8 @@ from positronic import keys
 from positronic.dataset.local_dataset import LocalDataset
 from positronic.drivers.roboarm import command as roboarm_command
 from positronic.eval import keys as eval_keys
-from positronic.policy.base import Policy, PolicyRun, Step
+from positronic.policy.base import Policy, PolicyRun, Runtime, Step
+from positronic.policy.keys import OBS
 from positronic.simulator.env_server.launcher import PYTHONPATH_ENV, ensure_venv, serve_subprocess, uv_pip_install
 from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo import launcher
@@ -55,14 +56,14 @@ class DemoPolicy(Policy):
     def __init__(self, period_sec: float = 0.04):
         self._period_ns = round(period_sec * 1e9)
 
-    def run(self, runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyRun:
         commands: dict[str, Any] = {}
         for arm in robodojo_keys.ARMS:
             commands[keys.arm_channel(keys.ROBOT_COMMAND, arm)] = roboarm_command.JointPosition(np.zeros(_ARM_JOINTS))
             commands[keys.arm_channel(keys.TARGET_GRIP, arm)] = 1.0
-        yield
+        obs = yield
         while True:
-            yield Step(commands, runtime.time_ns + self._period_ns)
+            obs = yield Step(commands, obs[OBS.TIME_NS] + self._period_ns)
 
 
 demo_policy = cfn.Config(DemoPolicy)

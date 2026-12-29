@@ -17,7 +17,7 @@ the same order. The client side of each wire, and the facts both ends share, shi
 `positronic-wire` distribution ([wire/README.md](../../wire/README.md)). The server transports,
 shared message fields, pipeline descriptions and neutral value serialization live in
 [`positronic-model-server`](../../model_server/README.md). Robot-command encoding and protocol
-v1/v2 support remain in `positronic.offboard.protocol`.
+v2 support remain in `positronic.offboard.protocol`.
 
 | Wire                       | `--policy.wire`                                   | Where it answers                                                  |
 | -------------------------- | ------------------------------------------------- | ----------------------------------------------------------------- |
@@ -135,7 +135,7 @@ Rules:
 - **Params cannot change the loaded checkpoint.** The server builds the model once at launch. Session parameters configure the pipeline or the model's session state.
 - **A configured pipeline accepts params.** A `PolicyServer` built from an already-instantiated pipeline rejects every param.
 
-Any violation — including an unknown key — fails at connect: the server sends `{"status": "error", "error": ...}` and ends the session before anything moves, and the Python client raises `RuntimeError`. Overrides apply per session, and the `local_stack` declared in the ready handshake reflects them.
+Any violation — including an unknown key — fails at connect: the server sends `{"status": "error", "error": ...}` and ends the session before anything moves, and the Python client raises `PolicyServerError` (a `RuntimeError` whose `answer` holds the server's text). Overrides apply per session, and the `local_stack` declared in the ready handshake reflects them.
 
 The client names each part: `--policy=.remote --policy.wire=websocket --policy.address.host=gpu-host --policy.address.port=8000
 --policy.address.query='fps=10'`, and forwards the query string verbatim. Credentials stay a
@@ -211,7 +211,8 @@ This metadata tells the client:
   `TrajectoryPlayer` emits their commands as they become due; the harness delivers them immediately.
   A codec outside the scheduler runs on every policy call and decodes each emitted command set,
   preserving the step's wake-up time. A codec inside the scheduler runs with submitted inference
-  and decodes whole chunks. Codec specs also support `"par"` composition.
+  and decodes whole chunks. Declare an image codec inside the scheduler
+  ([Images](../policy/codecs/README.md#images)). Codec specs also support `"par"` composition.
   Processor and codec names and versions resolve only through `COMPONENTS` in
   `positronic.policy.spec`, or through a Processor or Codec class that an installed package declares
   under its `WIRE_NAME` in the `positronic.policy.components` entry-point group. The client imports such a
@@ -224,11 +225,11 @@ This metadata tells the client:
 
 #### Compatibility and deprecation
 
-Protocol and component versions are independent positive integers. Missing versions mean **v1**.
+Protocol and component versions are independent positive integers. A server must announce protocol
+v2 or later as `protocol_version` in its ready message. A component with no `version` means its **v1**.
 The client reads the handshake before sending requests; it never probes an old server with new
-messages. Protocol v1 sends observations directly and ends a session by disconnecting. Protocol v2
-uses the session-ID envelope and explicit end-session acknowledgement described below. The URL's
-`/api/v1` prefix identifies the route; it does not select the inference-message protocol.
+messages. Protocol v2 uses the session-ID envelope and explicit end-session acknowledgement described
+below. The URL's `/api/v1` prefix identifies the route; it does not select the inference-message protocol.
 
 Each component leaf declares its own `version`. `seq` and `par` belong to the protocol grammar.
 The client preserves the behavior of the requested version, translating older configurations when needed.
@@ -237,11 +238,9 @@ Published `chunked_schedule` v2/v3 and `rtc_schedule` v1 include playback, inclu
 Unsupported versions fail with supported-version information.
 `positronic_version` identifies the server build for diagnostics, not compatibility selection.
 
-The client runs a protocol v1 server's stack on the current processors with its own chunked schedule.
-It rejects a v1 stack declaring `rtc_schedule`; RTC requires protocol v2 or later. `positronic.offboard.server`
-serves v2, including its optional server codec. `positronic_model_server.server` serves v3: the same
-session envelopes carry native model results without robot-command interpretation. Its full codec
-pipeline runs on the client, and image compression is explicitly selected by client components.
+`positronic.offboard.server` serves v2, including its optional server codec. `positronic_model_server.server`
+serves v3: the same session envelopes carry native model results without robot-command interpretation. Its
+full codec pipeline runs on the client, and image compression is explicitly selected by client components.
 See [the lightweight server contract](../../model_server/README.md) for readiness, parameters and cleanup.
 
 Published versions have three states in the protocol and component registries:
@@ -254,12 +253,14 @@ Published versions have three states in the protocol and component registries:
   and removal date so the error explains how to migrate. Removal cannot precede the announced date.
 
 Dates never disable an installed client. Reaching the earliest removal date leaves a deprecated
-version working until an upgrade installs a release that explicitly removes it. No v1 version is
-currently deprecated.
+version working until an upgrade installs a release that explicitly removes it. No protocol or
+component version is currently deprecated.
 
 To evolve a component, add a `Version(factory)` under a new integer in `COMPONENTS` and set the
-emitting class's `WIRE_VERSION`. Keep the old factory and its input/output behavior. Breaking changes
-to message shapes or composition grammar instead need a new protocol version. Mark a version
+emitting class's `WIRE_VERSION`. Keep the old factory and its input/output behavior. Its input includes
+the argument names that a spec can give and the names that a spec must give, so a new argument or a new
+default needs a new version.
+Breaking changes to message shapes or composition grammar instead need a new protocol version. Mark a version
 deprecated by attaching `Deprecation(announced_on, remove_after, replacement)` to its registry entry;
 removal replaces the factory with `None` and records `removed_on`. Both registries use the same
 validation in `positronic.utils.versions`. Compatibility tests cover wire messages and behavior,
@@ -286,7 +287,7 @@ After handshake, the client streams observations and receives actions:
 
 **Client → Server (Observation):**
 
-Keys are flat strings — the dots are literal, not nesting. Arrays travel as numpy, not base64. Each image frame travels as JPEG unless the deployment sets `compress_images` false (see above). `deserialise()` decodes each frame to the uint8 array below. `docs/connect-your-model.md` carries the full key table and the JPEG envelope.
+Keys are flat strings — the dots are literal, not nesting. Arrays travel as numpy, not base64. Each image frame travels as JPEG unless the deployment sets `compress_images` false (see above). An output of a camera, such as the depth image `image.exterior.depth`, travels only on ask: see [needs](../policy/docs/needs.md#the-check-in-a-run). Where the needs name a camera, each camera travels on ask too. `deserialise()` decodes each frame to the uint8 array below. `docs/connect-your-model.md` carries the full key table and the JPEG envelope.
 
 ```json
 {
@@ -357,6 +358,25 @@ closes the connection. The loaded model stays available for other sessions. ACT 
 state, so its `end_session` does nothing. A disconnected client also triggers session cleanup after
 any running inference finishes. Reconnecting creates a new session ID.
 
+#### Call records
+
+`RemotePolicy` and `RoboarenaPolicy` record each call with `telemetry.append`, as series under `call.`. The episode
+keeps them as `policy.log.call.*` ([policy design](../policy/DESIGN.md#recording-and-logging)):
+
+| Series | Holds |
+|---|---|
+| `call.id` | the `call_id` of the observation; a call whose observation has no `call_id` records none. `RoboarenaPolicy` records none: its codec keeps only the keys of the server |
+| `call.sent_ns`, `call.answered_ns` | the episode-clock times of the start of the call and of its answer |
+| `call.elapsed_ms` | the time from the send to the answer |
+| `call.served_ms` | the compute time of a server that reports its timing |
+| `call.uplink_ms`, `call.downlink_ms` | the one-way times of a server that stamps them |
+| `call.answer` | the answer as the wire carried it |
+| `call.request` | the observation as sent, in the encoding of the wire; each bytes value, each array of three or more dimensions and each value in a wire envelope, such as an image, is in place of its shape and the SHA-256 of its encoding |
+| `call.error` | the failure of a call that raised |
+
+`call.answer` keeps each field of the answer, so a server puts a value into the episode as a field of its answer.
+`InferenceSession.infer_reply` and `RoboarenaClient.infer_reply` give the result of a call and the bytes of its answer.
+
 ### Key Benefits
 
 **Unified API:** All vendors implement the same protocol, so swapping models is as simple as changing the server:
@@ -382,7 +402,9 @@ checkpoints, start one server for each.
 
 **Python Client:** A Python client (`positronic.offboard.client.InferenceClient`) handles the protocol. The API is in alpha and may change.
 
-Servers can set `Session(max_in_flight=...)` above its default of one to pipeline ordinary calls.
+Servers can set `Session(max_in_flight=...)` above its default of one to pipeline the calls of a client stack that
+keeps no state between encodes. The client runs a stack that keeps such state, such as one with `EncodeVideo` or
+`ChangesOnly`, one call at a time.
 The ready handshake carries this setting separately from metadata.
 Each remote session owns its workers and limit: calls occupy capacity until their answers are read
 or cancelled calls finish. Sessions share episode timing and completion delivery, without a shared
@@ -632,6 +654,7 @@ Vendors provide their own launch configurations and share the inference protocol
 - **DreamZero**: `positronic.vendors.dreamzero.serving.server` - Serves the public DROID checkpoint directly through the standalone model server
 - **MolmoAct2**: `positronic.vendors.molmoact2.server` - Serves the pretrained MolmoAct2 DROID model
 - **LLM**: `positronic.vendors.llm.server` - Serves an API-backed LLM policy, one conversation per session
+- **Ora**: `positronic.vendors.ora.server` - Serves Ora of Amazon FAR from its own model server, one Ora episode per session
 
 ## See Also
 

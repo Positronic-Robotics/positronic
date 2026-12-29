@@ -19,6 +19,7 @@ from positronic.drivers.roboarm.cron.controller import (
     PowerState,
     Reading,
 )
+from positronic.drivers.roboarm.dls import damped_step
 from positronic.drivers.utils import CommandReceipt, DriverRun, MoveRefused, MoveStatus, log_failure
 from positronic.eval import NO_MODEL_ROBOT_META
 
@@ -264,11 +265,7 @@ class _Arm(DriverRun[command.CommandType]):
         for _ in range(_DLS_ITERATIONS):
             now = self.controller.forward(joints)
             error = np.concatenate([pose.translation - now.translation, (pose.rotation * now.rotation.inv).as_rotvec])
-            jacobian = self.controller.jacobian(joints)
-            smallest = float(np.linalg.svd(jacobian, compute_uv=False)[-1])
-            damping = _DLS_DAMPING**2 * max(0.0, 1.0 - (smallest / _DLS_SINGULAR) ** 2)
-            step = jacobian.T @ np.linalg.solve(jacobian @ jacobian.T + damping * np.eye(6), error)
-            joints += step * min(1.0, _DLS_MAX_STEP / max(float(np.max(np.abs(step))), 1e-12))
+            joints += damped_step(self.controller.jacobian(joints), error, _DLS_DAMPING, _DLS_SINGULAR, _DLS_MAX_STEP)
             elbow = float(np.remainder(joints[_ELBOW] + np.pi, 2 * np.pi) - np.pi)
             if side * elbow < least:
                 joints[_ELBOW] += side * least - elbow
@@ -316,35 +313,22 @@ class _Arm(DriverRun[command.CommandType]):
         in ``reading``."""
         # TODO: PositionControl and Impedance need a controller that takes them; the velocity loop runs its own law
         command.require_native_mode(cmd, 'CRON')
-        match cmd:
-            case command.CartesianPosition(pose):
-                pass
-            case command.CartesianDelta() as delta_cmd:
-                pose = delta_cmd.apply(reading.tcp_pose)
-            case command.JointPosition():
-                return None
-            case other:
-                raise NotImplementedError(f'Unsupported command {other}')
-        if not (np.all(np.isfinite(pose.translation)) and np.all(np.isfinite(pose.rotation.as_quat))):
-            raise ValueError(f'{cmd} asks for a pose that is not finite: {pose}')
-        return pose
-
-    @staticmethod
-    def _checked(cmd: command.CommandType, joints: np.ndarray) -> np.ndarray:
-        # A scalar would broadcast to every joint, and the controller stops the arm with a TIMEOUT error on a velocity
-        # that is not finite
-        if joints.shape != (JOINTS,) or not np.all(np.isfinite(joints)):
-            raise ValueError(f'{cmd} asks for joints that are not {JOINTS} finite values: {joints}')
-        return joints
+        if isinstance(cmd, command.JointDelta):
+            raise NotImplementedError(f'Unsupported command {cmd}')
+        return command.pose_target(cmd, lambda: reading.tcp_pose)
 
     def _to_joints(self, cmd: command.CommandType, reading: Reading) -> np.ndarray:
         """The joints that a move ``cmd`` goes to from ``reading``: a Cartesian target through the exact solution of
-        the controller."""
-        pose = self._pose_of(cmd, reading)
-        if pose is not None:
-            return self.controller.inverse(pose, reading.q)
-        assert isinstance(cmd, command.JointPosition)
-        return self._checked(cmd, np.asarray(cmd.positions, dtype=np.float64))
+        the controller. A target that is not finite joints is refused: the controller stops the arm with a TIMEOUT
+        error on a velocity that is not finite."""
+        command.require_native_mode(cmd, 'CRON')
+        return command.joint_target(
+            cmd,
+            JOINTS,
+            start_q=None,
+            start_pose=lambda: reading.tcp_pose,
+            ik=lambda pose: self.controller.inverse(pose, reading.q),
+        )
 
     def _end_stream(self) -> None:
         """Drop the streamed target, with its receipt: the arm brakes to a stop."""

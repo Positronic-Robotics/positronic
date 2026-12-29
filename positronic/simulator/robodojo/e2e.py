@@ -77,11 +77,11 @@ def _check_privileged(obs: dict[str, Any]) -> None:
     print(f'  privileged: {len(poses)} object poses, checks {dict(checks)}, process score {score}')
 
 
-def _check_reset(conn: EnvConnection, token: dict[str, Any]) -> dict[str, Any]:
-    """Reset to ``token`` and assert the frame: three camera frames, six joints and a grip per arm, the goal, a mount
-    per arm, and the privileged fields."""
+def _check_reset(conn: EnvConnection, token: dict[str, Any], draw: dict[str, Any]) -> dict[str, Any]:
+    """Reset to ``draw`` in the scene ``token`` and assert the frame: three camera frames, six joints and a grip per
+    arm, the goal, a mount per arm, and the privileged fields."""
     frame_shape, arm_joints = (480, 640, 3), 6
-    frame = conn.reset(token)
+    frame = conn.reset(token, draw)
     obs = frame[protocol.FRAME_OBS]
     for camera in CAMERAS.values():
         shape = np.asarray(obs[camera]).shape
@@ -98,7 +98,7 @@ def _check_reset(conn: EnvConnection, token: dict[str, Any]) -> dict[str, Any]:
     signals = {keys.arm_channel(keys.ROBOT_STATE, arm) + keys.JOINTS_SUFFIX for arm in robodojo_keys.ARMS}
     assert mounts.keys() == signals, f'the reset gives the mounts {sorted(mounts)}'
     for signal, mount in mounts.items():
-        assert np.asarray(mount).shape == (3,) and np.isfinite(mount).all(), f'{signal} has the mount {mount}'
+        assert np.asarray(mount).shape == (7,) and np.isfinite(mount).all(), f'{signal} has the mount {mount}'
     _check_privileged(obs)
     print(f'  reset: goal {goal!r}, control_dt {frame[protocol.FRAME_CONTROL_DT]} s, mounts {mounts}')
     return obs
@@ -108,9 +108,9 @@ def _hold() -> dict[str, dict[str, Any]]:
     return {arm: {protocol.COMMAND_TYPE: protocol.HOLD} for arm in robodojo_keys.ARMS}
 
 
-def _check_episode_end(conn: EnvConnection, token: dict[str, Any], step_limit: int) -> None:
+def _check_episode_end(conn: EnvConnection, token: dict[str, Any], draw: dict[str, Any], step_limit: int) -> None:
     """Hold both arms with open grippers: the episode ends at the step limit, with no success and no fault."""
-    _check_reset(conn, token)
+    _check_reset(conn, token, draw)
     start = time.monotonic()
     steps, result = 0, {protocol.FRAME_DONE: False}
     while not result[protocol.FRAME_DONE] and steps < step_limit:
@@ -134,14 +134,14 @@ def _settle(conn: EnvConnection, commands: dict[str, dict[str, Any]], grip: floa
     return result[protocol.FRAME_OBS]
 
 
-def _check_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
+def _check_commands(conn: EnvConnection, token: dict[str, Any], draw: dict[str, Any]) -> None:
     """Move the first joint of each arm, and close and open both grippers: the measured state follows each command."""
     # The offset of the first joint of each arm in the joint pass, and how close the joint must come to its target.
     joint_offset = 0.1  # rad
     joint_tol = 0.02  # rad
     # How much more closed the gripper of each arm must measure after a close command than after an open command.
     grip_travel = 0.5
-    start = _check_reset(conn, token)
+    start = _check_reset(conn, token, draw)
     targets = {}
     for arm in robodojo_keys.ARMS:
         targets[arm] = _joints(start, arm).copy()
@@ -165,7 +165,7 @@ def _check_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
         assert np.allclose(commands, (0.0, 1.0)), f'the {arm} gripper commands are {commands}, not (0, 1)'
 
 
-def _check_pose_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
+def _check_pose_commands(conn: EnvConnection, token: dict[str, Any], draw: dict[str, Any]) -> None:
     """Move the gripper of each arm up through the adapter: the pose that the adapter measures at the gripper follows
     each pose command."""
     # How far each gripper moves up, and how close it must come to its target.
@@ -173,7 +173,7 @@ def _check_pose_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
     position_tol = 0.005  # m
     rotation_tol = 0.05  # rad
     adapter = RobodojoAdapter(CAMERAS)
-    start = adapter.observations(_check_reset(conn, token))
+    start = adapter.observations(_check_reset(conn, token, draw))
     targets, messages = {}, {}
     for arm in robodojo_keys.ARMS:
         ee_pose = start[keys.arm_channel(keys.ROBOT_STATE, arm)].ee_pose
@@ -193,23 +193,16 @@ def _check_pose_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
         assert rotation < rotation_tol, f'the {arm} gripper stops {rotation:.4f} rad from its pose target'
 
 
-def _token(task: str, layout_set: int, layout: int) -> dict[str, Any]:
-    return {
-        robodojo_keys.TOKEN_TASK: task,
-        robodojo_keys.TOKEN_LAYOUT_SET: layout_set,
-        robodojo_keys.TOKEN_LAYOUT: layout,
-    }
-
-
 def run(task: str, layout_set: int, layout: int) -> None:
-    token = _token(task, layout_set, layout)
+    token = {robodojo_keys.TOKEN_TASK: task, robodojo_keys.TOKEN_LAYOUT_SET: layout_set}
+    draw = {robodojo_keys.DRAW_LAYOUT: layout}
     with serve_robodojo() as (host, port):
         conn = EnvConnection(host, port)
         try:
             step_limit = _check_task_list(conn, task)
-            _check_episode_end(conn, token, step_limit)
-            _check_commands(conn, token)
-            _check_pose_commands(conn, token)
+            _check_episode_end(conn, token, draw, step_limit)
+            _check_commands(conn, token, draw)
+            _check_pose_commands(conn, token, draw)
         finally:
             conn.close()
 

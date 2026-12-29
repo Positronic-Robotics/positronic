@@ -21,7 +21,7 @@ from platform_client.billing import (
     Tariff,
 )
 from platform_client.boards import BoardRef
-from platform_client.catalog import TaskSummary
+from platform_client.catalog import EmbodimentListResponse, EmbodimentSummary, TaskSummary
 from platform_client.enums import (
     BillingMode,
     BillingRole,
@@ -30,6 +30,7 @@ from platform_client.enums import (
     CameraVantage,
     EndpointKind,
     ErrorCode,
+    Executor,
     KeyStatus,
     OnExhausted,
     Placement,
@@ -37,7 +38,9 @@ from platform_client.enums import (
     ReasonCode,
     RigShape,
     StartPose,
+    StationName,
     SubmissionStatus,
+    TeleopOperator,
     Wire,
 )
 from platform_client.errors import QUOTA_DETAIL, REASON_CODE_DETAIL, ApiErrorBody, ErrorEnvelope, PlatformError
@@ -51,7 +54,16 @@ from platform_client.eval_plan import (
     TaskNode,
     plan_of_image,
 )
-from platform_client.ids import ApiKey, OrgSlug, PackageId, PurchaseId, SubmissionId, TransactionKey, UserId
+from platform_client.ids import (
+    ApiKey,
+    OrgSlug,
+    PackageId,
+    PurchaseId,
+    ReportVersionId,
+    SubmissionId,
+    TransactionKey,
+    UserId,
+)
 from platform_client.model_config import INPUT_MODEL_CONFIG
 from platform_client.policy_images import PolicyImage
 from platform_client.requests import (
@@ -76,6 +88,7 @@ from platform_client.responses import (
     REPLAY_FIELD,
     REPORT_FIELD,
     STATUS_FIELD,
+    SUMMARY_FIELD,
     ArtifactEntry,
     ArtifactListResponse,
     ArtifactRefs,
@@ -86,6 +99,7 @@ from platform_client.responses import (
     BoardSummary,
     CancelledSubmissionView,
     CancelResponse,
+    Change,
     DataBackedReplayLink,
     EndpointOutcome,
     EpisodeCounts,
@@ -101,6 +115,7 @@ from platform_client.responses import (
     RegisterResponse,
     ReplayLink,
     ReportLink,
+    ReportVersion,
     ResolvedEndpoint,
     ResolvedPlan,
     ResolvedTask,
@@ -111,12 +126,13 @@ from platform_client.responses import (
     SubmissionListResponse,
     SubmissionListRow,
     SubmissionView,
+    Success,
     WorkOSSettings,
 )
 from platform_client.tasks import TaskRef
 from positronic_evals import scoring
 from positronic_evals.evals import EvalRef
-from positronic_evals.slug import slug_of
+from positronic_evals.slug import members_by_slug, slug_of
 from pydantic import BaseModel, Tag, TypeAdapter, ValidationError
 
 AT = datetime(2026, 3, 4, 5, 6, 7, tzinfo=UTC)
@@ -238,6 +254,33 @@ RESOLVED_TASK = ResolvedTask(
 )
 RESOLVED = ResolvedPlan(rig_shape=RigShape.franka, episodes_total=3, tasks=[RESOLVED_TASK])
 
+
+REPORT_VERSION = ReportVersionId('00000000-0000-4000-8000-000000000001')
+CONSOLE_URL = 'https://console.example/requests/1f'
+
+# A finished rig plan whose report compares it with an earlier plan.
+REPORTED_ROW = SubmissionListRow(
+    id=SUB,
+    user_id=USER,
+    status=SubmissionStatus.finished,
+    received_at=AT,
+    kind=Executor.rig,
+    success=Success(succeeded=3, judged=4, provisional=False),
+    change=Change(reference=SubmissionId(0x0E), alias='base', received_at=AT, points=8.5),
+    report=ReportLink(url='https://reports.example/r/token/report.html'),
+    replay=ReplayLink(url='https://replays.example/r/token/'),
+    report_versions=[
+        ReportVersion(id=REPORT_VERSION, delivered_at=AT, current=False, console_url=f'{CONSOLE_URL}/report/a'),
+        ReportVersion(
+            delivered_at=AT,
+            current=True,
+            link=ReportLink(url='https://reports.example/r/token/report.html', expires_at=AT),
+            what_changed='The verdict of 1 episode changed.',
+        ),
+    ],
+    console_url=CONSOLE_URL,
+)
+
 MODELS: list[BaseModel] = [
     Scores(),
     SCORES,
@@ -252,6 +295,13 @@ MODELS: list[BaseModel] = [
         embodiments=[RigShape.franka, RigShape.yam],
         task='Stack the cubes',
         start_pose=StartPose.droid_reset,
+    ),
+    EmbodimentListResponse(
+        embodiments=[
+            EmbodimentSummary(
+                id=RigShape.yam_d405, arms=RigShape.yam, title='Bimanual YAM', description='Two 6-joint arms'
+            )
+        ]
     ),
     PLAN_OF_AN_IMAGE,
     CancelRequest(id=SUB),
@@ -277,6 +327,7 @@ MODELS: list[BaseModel] = [
         submission_id=SUB, status=SubmissionStatus.errored, reason_code=ReasonCode.image_unpullable
     ),
     SubmissionCreateResponse(submission_id=SUB, status=SubmissionStatus.pending, resolved=RESOLVED),
+    SubmissionCreateResponse(submission_id=SUB, status=SubmissionStatus.pending, console_url=CONSOLE_URL),
     SubmissionListResponse(),
     SubmissionListResponse(
         submissions=[
@@ -293,9 +344,22 @@ MODELS: list[BaseModel] = [
             SubmissionListRow(
                 id=SUB, user_id=USER, status=SubmissionStatus.finished, received_at=AT, started_at=AT, ended_at=AT
             ),
+            REPORTED_ROW,
         ]
     ),
     PendingSubmissionView(id=SUB, alias='demo', received_at=AT, queued_at=AT, queue_position=1),
+    PendingSubmissionView(
+        id=SUB,
+        received_at=AT,
+        queued_at=AT,
+        queue_position=1,
+        summary=SubmissionListRow(id=SUB, user_id=USER, status=SubmissionStatus.pending, received_at=AT),
+    ),
+    FinishedSubmissionView(
+        id=SUB,
+        evals=[EvalView(status=SubmissionStatus.finished, artifacts=ArtifactRefs(result=RESULT_URL))],
+        summary=REPORTED_ROW,
+    ),
     PendingSubmissionView(id=SUB, received_at=AT, queued_at=AT, queue_position=1, resolved=RESOLVED),
     RunningSubmissionView(id=SUB, running_since=AT, stage='evaluating', stage_detail='task 2/10'),
     ErroredSubmissionView(id=SUB, reason_code=ReasonCode.policy_oom, reason='policy ran out of memory'),
@@ -318,6 +382,19 @@ MODELS: list[BaseModel] = [
                 artifacts=ArtifactRefs(result=RESULT_URL),
                 scores=SCORES,
                 episodes=EpisodeCounts(total=12, done=6, outstanding=6),
+            )
+        ],
+    ),
+    FinishedSubmissionView(
+        id=SUB,
+        resumes=SubmissionId(0x2A),
+        station=StationName('bench-b'),
+        evals=[
+            EvalView(
+                status=SubmissionStatus.finished,
+                scores=SCORES,
+                combined_scores=Scores(primary=0.5),
+                artifacts=ArtifactRefs(result='s3://b/result.json'),
             )
         ],
     ),
@@ -479,6 +556,11 @@ def test_a_task_summary_that_names_one_embodiment_and_no_list_is_refused():
         TaskSummary.model_validate({'id': 'fold-the-towel', 'embodiment': 'yam', 'task': 'Fold the towel'})
 
 
+def test_a_task_summary_reads_an_embodiment_this_client_has_never_seen():
+    task = TaskSummary.model_validate({**TASK_SUMMARY_WIRE, 'embodiments': ['yam', 'hexapod']})
+    assert task.embodiments == [RigShape.yam, RigShape('hexapod')]
+
+
 def test_ids_and_statuses_leave_as_wire_values():
     payload = SubmissionListResponse(
         submissions=[
@@ -562,6 +644,102 @@ def test_a_listed_row_reads_its_run_times_from_the_wire():
     assert row.started_at == datetime(2026, 8, 13, 10, 1, tzinfo=UTC)
     assert row.estimated_end_at == datetime(2026, 8, 13, 11, 50, tzinfo=UTC)
     assert row.ended_at is None
+
+
+def test_a_listed_row_reads_what_runs_it_its_success_and_its_change_from_the_wire():
+    row = SubmissionListRow.model_validate({
+        'id': '1f',
+        'user_id': 'a0',
+        'status': 'running',
+        'received_at': '2026-08-13T10:00:00Z',
+        'kind': 'rig',
+        'success': {'succeeded': 3, 'judged': 4, 'provisional': True},
+        'change': {'reference': '0e', 'alias': None, 'received_at': '2026-08-12T10:00:00Z', 'points': -12.5},
+        'report_versions': [{'delivered_at': '2026-08-13T12:00:00Z', 'current': True}],
+    })
+    assert row.kind is Executor.rig
+    assert row.success == Success(succeeded=3, judged=4, provisional=True)
+    assert row.change == Change(
+        reference=SubmissionId(0x0E), alias=None, received_at=datetime(2026, 8, 12, 10, tzinfo=UTC), points=-12.5
+    )
+    assert row.report_versions == [ReportVersion(delivered_at=datetime(2026, 8, 13, 12, tzinfo=UTC), current=True)]
+
+
+def test_a_listed_row_reads_its_address_and_each_version_of_its_report_from_the_wire():
+    row = SubmissionListRow.model_validate({
+        'id': '1f',
+        'user_id': 'a0',
+        'status': 'finished',
+        'received_at': '2026-08-13T10:00:00Z',
+        'console_url': CONSOLE_URL,
+        'report_versions': [
+            {
+                'id': REPORT_VERSION,
+                'delivered_at': '2026-08-13T12:00:00Z',
+                'current': False,
+                'console_url': f'{CONSOLE_URL}/report/{REPORT_VERSION}',
+                'link': None,
+                'what_changed': 'The verdict of 1 episode changed.',
+            }
+        ],
+    })
+    assert row.console_url == CONSOLE_URL
+    (version,) = row.report_versions
+    assert (version.id, version.link) == (REPORT_VERSION, None)
+    assert version.console_url == f'{CONSOLE_URL}/report/{REPORT_VERSION}'
+    assert version.what_changed == 'The verdict of 1 episode changed.'
+
+
+def test_a_listed_row_from_a_platform_that_sends_no_address_has_none():
+    row = SubmissionListRow.model_validate({
+        'id': '1f',
+        'user_id': 'a0',
+        'status': 'finished',
+        'received_at': '2026-08-13T10:00:00Z',
+        'report_versions': [{'delivered_at': '2026-08-13T12:00:00Z', 'current': True}],
+    })
+    assert row.console_url is None
+    (version,) = row.report_versions
+    assert (version.id, version.console_url, version.link, version.what_changed) == (None,) * 4
+
+
+def test_a_listed_row_from_a_platform_that_sends_no_success_has_none():
+    row = SubmissionListRow.model_validate({
+        'id': '1f',
+        'user_id': 'a0',
+        'status': 'finished',
+        'received_at': '2026-08-13T10:00:00Z',
+    })
+    assert (row.kind, row.reason, row.success, row.change, row.report, row.replay) == (None,) * 6
+    assert row.report_versions == []
+
+
+def test_a_success_rate_is_the_share_of_the_judged_episodes_and_absent_with_none():
+    assert Success(succeeded=3, judged=4, provisional=False).rate == 0.75
+    assert Success(succeeded=0, judged=0, provisional=True).rate is None
+
+
+def test_a_view_reads_its_row_of_the_list_from_the_wire():
+    view = SUBMISSION_VIEWS.validate_python({
+        'id': '1f',
+        'status': 'blocked',
+        'reason': 'the rig is not ready',
+        'summary': {
+            'id': '1f',
+            'user_id': 'a0',
+            'status': 'blocked',
+            'received_at': '2026-08-13T10:00:00Z',
+            'kind': 'rig',
+            'reason': 'the rig is not ready',
+        },
+    })
+    assert view.summary is not None
+    assert (view.summary.kind, view.summary.reason) == (Executor.rig, 'the rig is not ready')
+
+
+def test_a_view_from_a_platform_that_sends_no_summary_has_none():
+    view = SUBMISSION_VIEWS.validate_python({'id': '1f', 'status': 'blocked'})
+    assert view.summary is None
 
 
 def test_a_listed_row_that_has_not_started_has_no_run_times():
@@ -736,8 +914,9 @@ def test_the_status_slug_selects_the_view_variant(payload: dict, expected: type[
 def test_the_published_field_names_are_ones_every_variant_declares(variant: type[BaseModel]):
     # `positronic eval status` prints these two on its header line and excludes them from the body
     # by these names, so a name that outlived its field would print it twice. It prints the one entry
-    # of `evals` in place of the list, by the names of the list and of the entry's eval.
-    assert {ID_FIELD, STATUS_FIELD, EVALS_FIELD} <= set(variant.model_fields)
+    # of `evals` in place of the list, by the names of the list and of the entry's eval. It prints the success and
+    # the change of `summary` as plain lines, so it excludes that field by its name too.
+    assert {ID_FIELD, STATUS_FIELD, EVALS_FIELD, SUMMARY_FIELD} <= set(variant.model_fields)
     assert {EVAL_FIELD, STATUS_FIELD} <= set(EvalView.model_fields)
 
 
@@ -904,12 +1083,14 @@ def test_every_reason_code_is_on_one_side_of_the_fault_split():
         ReasonCode.policy_oom,
         ReasonCode.latency_budget_exceeded,
         ReasonCode.wall_clock_exceeded,
+        ReasonCode.not_runnable,
     }
     platform = {
         ReasonCode.internal_error,
         ReasonCode.quota_exceeded,
         ReasonCode.provision_wedged,
         ReasonCode.runner_unresponsive,
+        ReasonCode.not_served,
     }
     assert caller | platform == set(ReasonCode)
     assert {reason for reason in ReasonCode if reason.is_platform_fault} == platform
@@ -1187,6 +1368,13 @@ def test_a_resolved_side_may_state_the_piece_is_absent():
     assert task.tote_placement is Placement.none
 
 
+def test_a_resolved_task_reads_back_the_instruction_its_policy_gets():
+    assert RESOLVED_TASK.instruction is None
+    stated = RESOLVED_TASK.model_copy()
+    stated.instruction = 'Stack the red cube on the blue cube'
+    assert ResolvedTask.model_validate(stated.model_dump(mode='json')) == stated
+
+
 def test_the_episode_order_serves_each_endpoint_its_count():
     with pytest.raises(ValidationError, match='orders 2 episodes'):
         ResolvedTask.model_validate({**RESOLVED_TASK.model_dump(mode='json'), 'episode_order': ['pi05', 'baseline']})
@@ -1262,13 +1450,35 @@ def test_the_resolved_total_is_the_sum_over_the_tasks():
         ResolvedPlan(rig_shape=RigShape.franka, episodes_total=4, tasks=[RESOLVED_TASK])
 
 
-@pytest.mark.parametrize('shape', [shape for shape in RigShape if shape is not RigShape.INVALID])
-def test_a_resolved_plan_carries_its_rig_shape_as_a_slug(shape: RigShape):
-    plan = ResolvedPlan(episodes_total=3, tasks=[RESOLVED_TASK], rig_shape=shape)
+@pytest.mark.parametrize('shape', ['yam_d405', 'hexapod'])
+def test_a_resolved_plan_carries_the_name_of_its_rig_shape(shape: str):
+    plan = ResolvedPlan(episodes_total=3, tasks=[RESOLVED_TASK], rig_shape=RigShape(shape))
 
-    assert plan.rig_shape is shape
-    assert plan.model_dump(mode='json')['rig_shape'] == slug_of(shape)
+    assert plan.model_dump(mode='json')['rig_shape'] == shape
     assert ResolvedPlan.model_validate_json(plan.model_dump_json()) == plan
+
+
+@pytest.mark.parametrize('mode', ['validation', 'serialization'])
+def test_a_resolved_plan_schema_includes_the_optional_operator(mode):
+    schema = ResolvedPlan.model_json_schema(mode=mode)
+    assert 'dagger_operator' in schema['properties']
+    assert 'dagger_operator' not in schema['required']
+
+
+@pytest.mark.parametrize('operator', [None, *members_by_slug(TeleopOperator)])
+def test_a_filed_plan_keeps_an_explicit_headset_wearer_and_omits_an_unstated_one(operator):
+    plan = RESOLVED.model_dump(mode='json') | {'dagger': True}
+    assert 'dagger_operator' not in plan
+    if operator is not None:
+        plan['dagger_operator'] = operator
+    filed = SubmissionCreateResponse.model_validate({'submission_id': '2a', 'status': 'pending', 'resolved': plan})
+    assert filed.model_dump(mode='json')['resolved'] == plan
+    assert SubmissionCreateResponse.model_validate_json(filed.model_dump_json()) == filed
+
+
+def test_a_resolved_plan_without_corrections_refuses_a_correction_operator():
+    with pytest.raises(ValidationError, match='dagger_operator requires'):
+        ResolvedPlan.model_validate(RESOLVED.model_dump(mode='json') | {'dagger_operator': 'remote'})
 
 
 def test_a_resolved_plan_refuses_an_absent_rig_shape():
@@ -1276,7 +1486,7 @@ def test_a_resolved_plan_refuses_an_absent_rig_shape():
         ResolvedPlan.model_validate({'episodes_total': 3, 'tasks': [RESOLVED_TASK.model_dump(mode='json')]})
 
 
-@pytest.mark.parametrize('shape', ['unknown', 'invalid', 1, RigShape.INVALID])
+@pytest.mark.parametrize('shape', ['', 'two words', 1])
 def test_a_resolved_plan_refuses_an_invalid_rig_shape(shape: object):
     with pytest.raises(ValidationError, match='rig_shape'):
         ResolvedPlan.model_validate({**RESOLVED.model_dump(mode='json'), 'rig_shape': shape})

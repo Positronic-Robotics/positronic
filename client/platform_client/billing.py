@@ -5,7 +5,8 @@ from typing import Annotated, Self
 
 from platform_client.enums import BillingMode, BillingRole, BillingState
 from platform_client.ids import INT64_MAX as INT64_MAX
-from platform_client.ids import OrgSlug, PackageId, PurchaseId, UserId
+from platform_client.ids import OrgSlug, PackageId, PurchaseId, SubmissionId, UserId
+from positronic_evals.evals import EvalRef
 from positronic_evals.slug import Slugged
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, computed_field, model_validator
 
@@ -104,6 +105,14 @@ class RequestBilling(BaseModel):
         return self
 
 
+class Charge(BaseModel):
+    """The credit units of one run: `held_units` on hold now, and `charged_units` charged. A correction can make each
+    one negative."""
+
+    held_units: int
+    charged_units: int
+
+
 class CreditBalance(BaseModel):
     posted_units: CreditUnits
     reserved_units: CreditUnits
@@ -164,3 +173,99 @@ class CouponRedemption(BaseModel):
 class PurchaseListResponse(BaseModel):
     purchases: list[PurchaseView]
     next: PurchaseId | None
+
+
+class LedgerEntry(BaseModel):
+    """One entry of the credit ledger of an organization. Each delta is in credit units, and can be negative.
+
+    `posted_delta` changes the credits of the organization: a purchase adds, and a charge subtracts. `reserved_delta`
+    changes the credits on hold for a run. `kind` is `purchase`, `coupon`, `adjustment`, `expiry`, `rig_hold`,
+    `rig_settlement`, `sim_hold`, `sim_settlement` or `other`. A platform can add a kind. `submission` is the run that
+    the entry holds credits for or charges.
+    """
+
+    id: int
+    created_at: AwareDatetime
+    kind: str
+    posted_delta: int
+    reserved_delta: int
+    submission: SubmissionId | None = None
+
+
+class LedgerListResponse(BaseModel):
+    """`billing.ledger.list` — one page, newest first. `next` is the `before` of the page after it."""
+
+    entries: list[LedgerEntry]
+    next: int | None
+
+
+class ExpiringCredits(BaseModel):
+    """`units` are the available credits of an organization. They expire at `at`, unless credits are added before."""
+
+    at: AwareDatetime
+    units: CreditUnits
+
+
+class CreditExpiry(BaseModel):
+    """`billing.credits.expiry`. `expiring` is None for an organization with no available credits."""
+
+    expiring: ExpiringCredits | None
+
+
+class CreditPrice(BaseModel):
+    """The price of one credit in minor units of `currency`, and the limits of one purchase in whole credits."""
+
+    unit_amount_minor: int
+    currency: str
+    min_credits: int
+    max_credits: int
+    default_credits: int
+
+
+class RigRates(BaseModel):
+    """A rig episode costs `episode_units`, plus its duration at the hourly rate. The duration rounds up to
+    `duration_rounding_sec`."""
+
+    episode_units: CreditUnits
+    units_per_hour: CreditUnits
+    duration_rounding_sec: int
+
+
+class SimPrice(BaseModel):  # NOLINT(dup_struct): a published price; a Tariff has a version that binds its rates
+    """A simulator episode costs `episode_units`, plus its simulated time at the rate of a minute. The time rounds up to
+    `duration_rounding_sec`."""
+
+    episode_units: CreditUnits
+    minute_units: CreditUnits
+    duration_rounding_sec: int
+
+
+class SimPriceLine(BaseModel):
+    """The price on one simulator. `hosting` is `hosted` for a policy that the platform serves, and `own_server` for a
+    policy on the server of the caller."""
+
+    simulator: str
+    hosting: str
+    price: SimPrice
+
+
+class SimExample(BaseModel):
+    """The most that one full run of `eval` costs: each episode at its limit of simulated time."""
+
+    eval: EvalRef
+    simulator: str
+    hosting: str
+    episodes: int
+    sim_seconds: float
+    credit_units: CreditUnits
+
+
+class Pricing(BaseModel):
+    """`pricing.get` — each rate in credit units, of which one credit has `units_per_credit`. `credit_price` is None
+    while a personal organization can buy no credits. `rig` is None, and `sim` empty, while no price is published."""
+
+    units_per_credit: int
+    credit_price: CreditPrice | None
+    rig: RigRates | None
+    sim: list[SimPriceLine]
+    sim_examples: list[SimExample]

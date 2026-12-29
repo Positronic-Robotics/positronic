@@ -1,7 +1,6 @@
 import json
 import os
 import shutil
-import subprocess
 from pathlib import Path
 
 import configuronic as cfn
@@ -105,7 +104,7 @@ def main(
 
     env = os.environ.copy()
     print(f'Running command: {command}')
-    subprocess.run(command, check=True, cwd=str(groot_root), env=env)
+    utils.run_and_pass_sigterm(command, cwd=str(groot_root), env=env)
 
     if output_settings.exists():
         for checkpoint in output_dir.glob(f'{gr00t.CHECKPOINT_PREFIX}*'):

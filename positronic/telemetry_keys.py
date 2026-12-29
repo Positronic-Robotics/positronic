@@ -76,9 +76,8 @@ ATTR_PASS_FAILED = 'pass.failed'
 # durations and the instants `served.received_ns` and `served.sent_ns`, straight from the answer's own `timing` block.
 ATTR_SERVED_PREFIX = 'served.'
 
-# On `policy.submit`: the age in milliseconds of the newest frame of each camera that the harness reads, the oldest
-# of them, when the call starts. The history frames of a temporal stack do not count.
-ATTR_OBS_AGE_MS = 'obs.age_ms'
+# Time from observation selection to entry into the scheduled inference call, in episode milliseconds.
+ATTR_SAMPLE_AGE_MS = 'inference.sample_age_ms'
 # On `policy.submit`, in a sim that charges server time: the milliseconds of episode time that the call costs. It is the
 # server's own compute time, or the wall time from submission to completion for a call that reports none.
 ATTR_CHARGED_MS = 'charged_ms'
@@ -117,21 +116,22 @@ ATTR_STEP_RECORD_WAIT_MS = 'step.record_wait_ms'
 # The signal's name follows each prefix.
 ATTR_STEP_READ_MS_PREFIX = 'step.read_ms.'
 ATTR_STEP_CONVERT_MS_PREFIX = 'step.convert_ms.'
+ATTR_SIGNAL_AGE_MS_PREFIX = 'step.signal_age_ms.'
 # The two parts of a camera frame's age at the step's read: the wait from the driver's hand-off on the runtime clock,
 # and the driver's own time from capture to hand-off on the camera clock.
 ATTR_STEP_FRAME_WAIT_MS_PREFIX = 'step.frame_wait_ms.'
 ATTR_STEP_FRAME_DRIVER_MS_PREFIX = 'step.frame_driver_ms.'
 
-# One episode's waypoint account, totalled over its command channels. ``DROPPED`` counts a waypoint that
-# came due and went out on no round.
-ATTR_WAYPOINTS_SCHEDULED = 'episode.waypoints.scheduled'
-ATTR_WAYPOINTS_EMITTED = 'episode.waypoints.emitted'
-ATTR_WAYPOINTS_DROPPED = 'episode.waypoints.dropped'
-ATTR_WAYPOINTS_LATE_SUM_MS = 'episode.waypoints.late_sum_ms'
-ATTR_WAYPOINTS_LATE_MAX_MS = 'episode.waypoints.late_max_ms'
+# Legacy episode spans store the schedule under this prefix instead of the recorded policy field names.
+ATTR_WAYPOINTS_PREFIX = 'episode.waypoints.'
+ATTR_WAYPOINTS_SCHEDULED = f'{ATTR_WAYPOINTS_PREFIX}scheduled'
+ATTR_WAYPOINTS_EMITTED = f'{ATTR_WAYPOINTS_PREFIX}emitted'
+ATTR_WAYPOINTS_DROPPED = f'{ATTR_WAYPOINTS_PREFIX}dropped'
+ATTR_WAYPOINTS_LATE_SUM_MS = f'{ATTR_WAYPOINTS_PREFIX}late_sum_ms'
+ATTR_WAYPOINTS_LATE_MAX_MS = f'{ATTR_WAYPOINTS_PREFIX}late_max_ms'
 # The total and the longest time in milliseconds that the arm holds its last target between two chunks.
-ATTR_WAYPOINTS_HOLD_SUM_MS = 'episode.waypoints.hold_sum_ms'
-ATTR_WAYPOINTS_HOLD_MAX_MS = 'episode.waypoints.hold_max_ms'
+ATTR_WAYPOINTS_HOLD_SUM_MS = f'{ATTR_WAYPOINTS_PREFIX}hold_sum_ms'
+ATTR_WAYPOINTS_HOLD_MAX_MS = f'{ATTR_WAYPOINTS_PREFIX}hold_max_ms'
 
 # One command that a driver takes: from the tick that reads it to the moment the driver makes it the device's target.
 SPAN_DRIVER_COMMAND = 'driver.command'

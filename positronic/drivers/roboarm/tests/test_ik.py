@@ -514,7 +514,7 @@ def _inner_face_centroid(stl: bytes, side: int) -> np.ndarray:
 
 
 @pytest.mark.parametrize('q', ARX_X5_CONFIGS)
-def test_the_arx_x5_gripper_is_between_the_inner_faces_of_the_closed_fingers_with_z_along_the_approach(q):
+def test_the_arx_x5_gripper_is_between_the_inner_faces_of_the_closed_fingers_with_z_along_the_approach(q: np.ndarray):
     model = bundled_arx_x5_model()
     compiled = _prepare_spec(model[roboarm_keys.URDF], GRIPPER_SITE).compile()
     data = _posed(compiled, (*ARX_X5_JOINT_NAMES, *ARX_X5_FINGER_JOINTS), [*q, 0.0, 0.0])

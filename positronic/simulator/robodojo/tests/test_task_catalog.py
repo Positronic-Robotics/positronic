@@ -2,6 +2,7 @@
 
 import textwrap
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -84,7 +85,7 @@ def _names(records: list[dict]) -> list[str]:
     return [record[keys.RECORD_NAME] for record in records]
 
 
-def test_the_catalog_lists_each_task_file(root):
+def test_the_catalog_lists_each_task_file(root: Path):
     assert _names(task_catalog.tasks(root, {})) == [
         'make_coffee',
         'stack_blocks_by_language',
@@ -93,7 +94,9 @@ def test_the_catalog_lists_each_task_file(root):
     ]
 
 
-def test_a_record_holds_the_step_limit_the_episodes_the_action_period_the_layouts_and_the_first_text_of_its_task(root):
+def test_a_record_holds_the_step_limit_the_episodes_the_action_period_the_layouts_and_the_first_text_of_its_task(
+    root: Path,
+):
     (record,) = task_catalog.tasks(root, {keys.SELECT_TASK: 'stack_bowls'})
 
     assert record == {
@@ -107,45 +110,45 @@ def test_a_record_holds_the_step_limit_the_episodes_the_action_period_the_layout
     }
 
 
-def test_a_task_with_no_episode_count_of_its_own_takes_the_common_count(root):
+def test_a_task_with_no_episode_count_of_its_own_takes_the_common_count(root: Path):
     (record,) = task_catalog.tasks(root, {keys.SELECT_TASK: 'make_coffee'})
 
     assert record[keys.RECORD_EVAL_NUMS] == 50
     assert record[keys.RECORD_DIMENSION] is None
 
 
-def test_the_layouts_of_a_task_are_the_files_of_its_name_in_each_layout_set(root):
+def test_the_layouts_of_a_task_are_the_files_of_its_name_in_each_layout_set(root: Path):
     records = task_catalog.tasks(root, {keys.SELECT_TASK: ['stack_bowls', 'stack_bowls_random', 'make_coffee']})
 
     assert [record[keys.RECORD_LAYOUTS] for record in records] == [[3, 2], [1, 1], [0, 0]]
 
 
-def test_layout_sets_with_a_gap_in_their_numbers_are_refused(root):
+def test_layout_sets_with_a_gap_in_their_numbers_are_refused(root: Path):
     (root / 'Assets' / 'Eval_Layout' / 'RoboDojo' / 'arx_x5' / '3').mkdir()
 
     with pytest.raises(ValueError, match='layout sets'):
         task_catalog.tasks(root, {})
 
 
-def test_a_random_task_is_in_the_dimension_of_its_base_task(root):
+def test_a_random_task_is_in_the_dimension_of_its_base_task(root: Path):
     (record,) = task_catalog.tasks(root, {keys.SELECT_TASK: 'stack_bowls_random'})
 
     assert record[keys.RECORD_DIMENSION] == 'generalization'
 
 
-def test_a_task_that_builds_its_text_from_the_layout_lists_no_text(root):
+def test_a_task_that_builds_its_text_from_the_layout_lists_no_text(root: Path):
     (record,) = task_catalog.tasks(root, {keys.SELECT_TASK: 'stack_blocks_by_language'})
 
     assert record[protocol.TASK_INSTRUCTION] == ''
 
 
-def test_a_selection_names_tasks_in_its_own_order(root):
+def test_a_selection_names_tasks_in_its_own_order(root: Path):
     records = task_catalog.tasks(root, {keys.SELECT_TASK: ['stack_bowls_random', 'make_coffee']})
 
     assert _names(records) == ['stack_bowls_random', 'make_coffee']
 
 
-def test_a_selection_by_dimension_holds_the_tasks_of_that_dimension(root):
+def test_a_selection_by_dimension_holds_the_tasks_of_that_dimension(root: Path):
     records = task_catalog.tasks(root, {keys.SELECT_DIMENSION: 'generalization'})
 
     assert _names(records) == ['stack_bowls', 'stack_bowls_random']
@@ -159,12 +162,12 @@ def test_a_selection_by_dimension_holds_the_tasks_of_that_dimension(root):
         ({'robot': 'yam'}, 'no key'),
     ],
 )
-def test_an_unknown_selection_is_refused(root, spec, match):
+def test_an_unknown_selection_is_refused(root: Path, spec: dict[str, Any], match: str):
     with pytest.raises(ValueError, match=match):
         task_catalog.tasks(root, spec)
 
 
-def test_a_task_whose_step_limit_is_no_integer_is_refused(root):
+def test_a_task_whose_step_limit_is_no_integer_is_refused(root: Path):
     file = root / 'task' / 'RoboDojo' / 'tasks' / 'make_coffee.py'
     file.write_text(
         textwrap.dedent("""

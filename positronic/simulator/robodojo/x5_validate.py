@@ -23,11 +23,12 @@ import protocol
 from robodojo_env import RobodojoEnv
 from scipy.spatial.transform import Rotation
 
-_TOKEN = {keys.TOKEN_TASK: 'stack_bowls', keys.TOKEN_LAYOUT_SET: 0, keys.TOKEN_LAYOUT: 0}
+_TOKEN = {keys.TOKEN_TASK: 'stack_bowls', keys.TOKEN_LAYOUT_SET: 0}
+_DRAWS = {0: {keys.DRAW_LAYOUT: 0}}
 
 
 def _reset(env: RobodojoEnv) -> dict[str, Any]:
-    (slot,) = env.reset(_TOKEN)[protocol.SLOTS]
+    (slot,) = env.reset(_TOKEN, _DRAWS)[protocol.SLOTS]
     return slot[protocol.FRAME_OBS]
 
 
@@ -177,22 +178,21 @@ def _check_model(env: RobodojoEnv) -> None:
 
 def _check_mounts(env: RobodojoEnv) -> None:
     """The mount of each arm in the robot meta of a reset is the root link of the bundled X5 URDF in the env. With
-    ``_check_model``, this places each body of the model from the recording, but for the turn of the root."""
+    ``_check_model``, this places each body of the model from the recording."""
     position_tol = 1e-5  # m
-    mounts = env.reset(_TOKEN)[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
+    rotation_tol = 1e-4  # rad
+    mounts = env.reset(_TOKEN, _DRAWS)[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
     signals = {protocol.arm_channel(protocol.ROBOT_STATE, arm) + protocol.JOINTS_SUFFIX: arm for arm in keys.ARMS}
     assert mounts.keys() == signals.keys(), f'the reset gives the mounts {sorted(mounts)}'
     root = _root_link(ET.parse(_MODEL).getroot())
     for signal, arm in signals.items():
-        base = _bodies(env, arm)[0][root]
-        error = float(np.linalg.norm(np.asarray(mounts[signal]) - base[:3, 3]))
-        assert error < position_tol, f'the {arm} mount {mounts[signal]} is {error} m from its {root} {base[:3, 3]}'
-        turn = Rotation.from_matrix(base[:3, :3])
-        print(
-            f'  {arm} mount: OK ({np.round(mounts[signal], 4).tolist()} m, {error:.1e} m from its {root}; '
-            f'{root} turn {np.round(turn.as_euler("xyz", degrees=True), 2).tolist()} deg xyz, '
-            f'{np.degrees(turn.magnitude()):.2f} deg in all)'
+        mount = np.asarray(mounts[signal])
+        pose = _pose(mount[:3], Rotation.from_quat(mount[3:7], scalar_first=True).as_matrix())
+        position, rotation = _pose_error(pose, _bodies(env, arm)[0][root])
+        assert position < position_tol and rotation < rotation_tol, (
+            f'the {arm} mount {mounts[signal]} is {position} m, {rotation} rad from its {root}'
         )
+        print(f'  {arm} mount: OK ({np.round(mount, 4).tolist()}, {position:.1e} m and {rotation:.1e} rad off)')
 
 
 class _NativeActions:
