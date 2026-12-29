@@ -5,12 +5,16 @@ The cuRobo install builds no CUDA extension, so the host needs only the driver, 
 positronic-free ``env_server`` modules are on the server's ``PYTHONPATH``; positronic is not importable there.
 """
 
+import argparse
 import os
 import subprocess
+import sys
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from functools import partial
 from pathlib import Path
+
+from positronic_model_server import termination
 
 from positronic.simulator.env_server.launcher import (
     PYTHONPATH_ENV,
@@ -18,8 +22,10 @@ from positronic.simulator.env_server.launcher import (
     ensure_venv,
     serve_subprocess,
     setup_lock,
+    terminate,
     uv_pip_install,
 )
+from positronic.simulator.env_server.server import DEFAULT_JOIN_DEADLINE
 
 _ROBODOJO_CACHE = Path.home() / '.cache' / 'positronic' / 'robodojo'
 # The RoboDojo checkout. RoboDojo imports its packages from it, and its eval writes its run files under it.
@@ -138,11 +144,11 @@ def robodojo_process_env(pythonpath: Sequence[Path] = ()) -> dict[str, str]:
 _ENV_SCRIPT = Path(__file__).parent / 'serve.py'
 
 
-def _spawn(host: str, port: int, max_envs: int = 1) -> subprocess.Popen:
+def _spawn(host: str, port: int, max_envs: int = 1, join_deadline: float = DEFAULT_JOIN_DEADLINE) -> subprocess.Popen:
     env = robodojo_process_env()
     python = ensure_robodojo()
     command = [str(python), str(_ENV_SCRIPT), '--host', host, '--port', str(port)]
-    command += ['--max-envs', str(max_envs), '--headless']
+    command += ['--max-envs', str(max_envs), '--join-deadline', str(join_deadline), '--headless']
     return subprocess.Popen(command, cwd=str(ROBODOJO_SRC), env=env)
 
 
@@ -154,3 +160,29 @@ def serve_robodojo(host: str = 'localhost', max_envs: int = 1) -> AbstractContex
     RoboDojo limits the slots of a ``_random`` task, and the server refuses a larger batch.
     """
     return serve_subprocess(partial(_spawn, max_envs=max_envs), host)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description='Serve RoboDojo to several evals, one slot each, batch after batch until it is stopped.'
+    )
+    parser.add_argument('--max-envs', type=int, required=True, help='the most slots, one per eval of a batch')
+    parser.add_argument(
+        '--join-deadline',
+        type=float,
+        default=DEFAULT_JOIN_DEADLINE,
+        help='seconds the first reset of a batch waits for the slots whose evals have not asked for it',
+    )
+    parser.add_argument('--host', default='localhost')
+    parser.add_argument('--port', type=int, required=True)
+    args = parser.parse_args()
+    proc = _spawn(args.host, args.port, args.max_envs, args.join_deadline)
+    with termination.sigterm_calls(sys.exit):
+        try:
+            sys.exit(proc.wait())
+        finally:
+            terminate(proc)
+
+
+if __name__ == '__main__':
+    main()

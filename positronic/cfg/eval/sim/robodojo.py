@@ -51,7 +51,9 @@ def _robodojo_eval(
     and takes the pose of each arm at its ``gripper`` site. RoboDojo's own IK solves a pose command.
 
     ``env_server`` is the ``host:port`` of a RoboDojo env server that already runs, which this eval shares with other
-    evals: each drives one slot. Without it, the eval launches a server of its own, with one slot.
+    evals: each drives one slot. Start that server with
+    ``python -m positronic.simulator.robodojo.launcher --max-envs <n> --port <port>``: it serves batch after batch
+    until Ctrl-C stops it. Without ``env_server``, the eval launches a server of its own, with one slot.
     ``batch_size`` is how many evals start each batch on that server; the server builds that many slots for them.
     Without it, a batch waits for every slot of the server. One batch holds one task and one layout set: the server
     refuses a batch whose resets differ. Each eval runs all its own trials, so evals with the same arguments run the
