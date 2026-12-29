@@ -35,11 +35,11 @@ def _action(commands: dict[str, dict[str, Any]], grip: float) -> dict[str, Any]:
 
 
 def _joints(obs: dict[str, Any], arm: str) -> np.ndarray:
-    return np.asarray(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, arm)])
+    return protocol.ArmObs.decode(obs, arm).joint_pos
 
 
 def _grip(obs: dict[str, Any], arm: str) -> float:
-    return float(obs[protocol.arm_channel(protocol.OBS_GRIP, arm)])
+    return protocol.ArmObs.decode(obs, arm).grip
 
 
 def _check_task_list(conn: EnvConnection, task: str) -> int:

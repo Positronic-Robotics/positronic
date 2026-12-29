@@ -236,8 +236,8 @@ this release knows, such as `RigShape.franka`. The platform refuses a plan for a
 with `bad_request`, and `PlatformError.embodiments` holds the names that the plan can state. A platform that does not
 have the list answers 404, which raises `PlatformError` with `http_status` 404.
 
-The simulators are `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator, and `abc`, the ABC
-simulator.
+The simulators are `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator, `abc`, the ABC
+simulator, and `robodojo`, the RoboDojo simulator.
 
 A plan that names no `rig_shape` runs on a `franka`, a single-arm Franka. A station is one rig. Each station of that
 shape can take episodes of the plan, so one plan can run on more than one station. To name one station, see
