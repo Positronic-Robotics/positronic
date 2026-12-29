@@ -41,8 +41,8 @@ def _libero_eval(
 
     positronic launches a single task-agnostic env server in its own 3.10 interpreter; the proxy drives it over
     the socket and the whole scene spec — suite, task_id, camera_resolution, control_mode, settle_steps — rides
-    each trial's reset token, so one embodiment serves any mix of suites and tasks. The per-trial seed selects a
-    saved init-state and re-randomizes the scene.
+    each trial's reset token, so one embodiment serves any mix of suites and tasks. The per-trial seed is the reset
+    draw: it selects a saved init-state and re-randomizes the scene.
     LIBERO's full physics state is the privileged ground truth (recorded, never fed to the policy), so
     success is recomputable downstream; the live ``done`` flag also rides the trial's terminal.
     """

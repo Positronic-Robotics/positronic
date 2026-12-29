@@ -371,7 +371,7 @@ class MolmoSpacesEnv(EnvProtocol):
                     horizons[dt_ms] = steps * dt_ms / 1000.0
                 records.append({
                     **bench._asdict(),
-                    mapping.TOKEN_EPISODE_INDEX: i,
+                    mapping.DRAW_EPISODE_INDEX: i,
                     mapping.TASK_NAME: episodes[i].language.task_description,
                     protocol.TASK_INSTRUCTION: episodes[i].language.task_description,
                     mapping.TASK_HORIZON_SEC: horizons[dt_ms],
@@ -380,17 +380,18 @@ class MolmoSpacesEnv(EnvProtocol):
                 })
         return records
 
-    def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
+    def reset(self, token: dict[str, Any], draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         bench = mapping.BenchmarkPath(**{d: token[d] for d in mapping.BenchmarkPath._fields})
         profile = success_profile.SuccessProfile(
             token.get(mapping.TOKEN_SUCCESS_PROFILE, success_profile.SuccessProfile.MOLMO_NATIVE)
         )
         hook, hook_record = self._hooks.of(token)
+        draw = draws[0]
         self._control_dt = control_dt = self._build(
             hook,
             bench,
-            token[mapping.TOKEN_EPISODE_INDEX],
-            token.get(mapping.TOKEN_SEED),
+            draw[mapping.DRAW_EPISODE_INDEX],
+            draw[mapping.DRAW_SEED],
             token.get(mapping.TOKEN_HORIZON_SEC),
             token[mapping.WITH_RIGHT_SHOULDER],
             token.get(mapping.WITH_OBJECT_IMAGE_POINTS, True),

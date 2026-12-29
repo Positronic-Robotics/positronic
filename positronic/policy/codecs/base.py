@@ -9,13 +9,16 @@ from positronic import telemetry, telemetry_keys
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, ProcessorRun, Step
+from positronic.policy.base import Obs, ProcessorGenerator, ProcessorRun, Step
 from positronic.policy.needs import joined_needs_entry
 from positronic.utils import merge_compatible, merge_dicts
 
 
 class PolicyCommandError(ValueError):
     """The client cannot use what a policy declared or returned. The error that refused it is the cause."""
+
+
+LiveRun = ProcessorRun[Obs, Any] | cabc.Generator[Any, Obs, Any]
 
 
 class Codec:
@@ -61,15 +64,10 @@ class Codec:
     ) -> cabc.Callable[[Obs], Any]: ...
 
     @overload
-    def wrap(
-        self, function: ProcessorRun[Obs, Any], *, level: telemetry.Level = telemetry.Level.CALL
-    ) -> ProcessorRun[Obs, Any]: ...
+    def wrap(self, function: LiveRun, *, level: telemetry.Level = telemetry.Level.CALL) -> ProcessorRun[Obs, Any]: ...
 
     def wrap(
-        self,
-        function: cabc.Callable[[Obs], Any] | ProcessorRun[Obs, Any],
-        *,
-        level: telemetry.Level = telemetry.Level.CALL,
+        self, function: cabc.Callable[[Obs], Any] | LiveRun, *, level: telemetry.Level = telemetry.Level.CALL
     ) -> cabc.Callable[[Obs], Any] | ProcessorRun[Obs, Any]:
         """Encode inputs and decode outputs around a callable or a primed processor run.
 
@@ -79,10 +77,8 @@ class Codec:
         including closing it when it is a generator. The spans of a wrapped callable have ``level``, and those of a
         wrapped run, which the harness resumes at each step, have ``STEP``.
         """
-        if isinstance(function, cabc.Generator):
-            run = self._wrap_run(function)
-            next(run)
-            return run
+        if isinstance(function, (ProcessorRun, cabc.Generator)):
+            return ProcessorRun(self._wrap_run(function))
 
         encode = telemetry.traced(
             telemetry_keys.SPAN_POLICY_ENCODE, level, **{telemetry_keys.ATTR_CODEC: type(self).__name__}
@@ -105,7 +101,7 @@ class Codec:
 
         return call
 
-    def _wrap_run(self, inner: ProcessorRun[Obs, Any]) -> ProcessorRun[Obs, Any]:
+    def _wrap_run(self, inner: LiveRun) -> ProcessorGenerator[Obs, Any]:
         call = self.wrap(inner.send, level=telemetry.Level.STEP)
         obs = yield
         while True:

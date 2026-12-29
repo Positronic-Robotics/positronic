@@ -6,7 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import Executor as WorkerExecutor
 from contextlib import closing, contextmanager
-from typing import Any, ClassVar, Generic, ParamSpec, Self, cast
+from typing import Any, ClassVar, Final, Generic, ParamSpec, Self, cast
 
 from attr import dataclass, field
 from eval_vocabulary.episode import PolicyEnd
@@ -98,36 +98,72 @@ class Step:
     outputs: Mapping[str, Any] = field(factory=dict)
 
 
-SignatureRun = Generator[Signature | Step | None, Obs, PolicyEnd]
-
-
-@contextmanager
-def prepare(run: SignatureRun) -> Iterator[tuple[Signature | None, Generator[Step, Obs, PolicyEnd]]]:
-    """Read the first yield, return it with the same generator, and close the generator on exit.
-
-    A bare yield leaves inputs unspecified: the parent decides what to supply. ``Signature()`` declares no inputs.
-    After the first yield the child must yield only steps. Finish work using the run before leaving the context.
-    """
-    with closing(run):
-        try:
-            signature = next(run)
-        except StopIteration as end:
-            raise TypeError(f'A run returned {end.value!r} before its first yield') from None
-        if signature is not None and not isinstance(signature, Signature):
-            raise TypeError('Expected a Signature or None before the first observation')
-
-        # Generator has one yield type for both phases. Only the first yield can be a signature.
-        yield signature, cast(Generator[Step, Obs, PolicyEnd], run)
-
-
 P = ParamSpec('P')
 InputT = TypeVar('InputT')
 OutputT = TypeVar('OutputT')
 ReturnT = TypeVar('ReturnT', default=Any)
 
-ProcessorRun = TypeAliasType(
-    'ProcessorRun', Generator[OutputT | None, InputT, ReturnT], type_params=(InputT, OutputT, ReturnT)
+ProcessorGenerator = TypeAliasType(
+    'ProcessorGenerator', Generator[Signature | OutputT | None, InputT, ReturnT], type_params=(InputT, OutputT, ReturnT)
 )
+
+
+_Output = TypeVar('_Output', covariant=True)
+_Result = TypeVar('_Result', covariant=True, default=Any)
+
+
+class ProcessorRun(Generic[InputT, _Output, _Result]):
+    """A processor primed to receive inputs. The caller owns its closure; use ``prepare`` for a scoped run."""
+
+    def __init__(self, generator: ProcessorGenerator[InputT, _Output, _Result]):
+        try:
+            signature = next(generator)
+        except StopIteration as end:
+            raise TypeError(f'A run returned {end.value!r} before its first yield') from None
+        if signature is not None and not isinstance(signature, Signature):
+            generator.close()
+            raise TypeError('Expected a Signature or None before the first observation')
+
+        self.signature: Final[Signature | None] = signature
+        # Only the first yield can declare a signature. Keep the generator's own methods and termination semantics.
+        run = cast(Generator[_Output, InputT, _Result], generator)
+        self.send: Final = run.send
+        self.throw: Final = run.throw
+        self.close: Final = run.close
+
+    def delegate(self, value: InputT, /) -> Generator[_Output, InputT, tuple[_Result, InputT]]:
+        """Send the current input and forward outputs until the child returns its result.
+
+        ``result, value = yield from run.delegate(value)`` resumes the parent with the last input
+        sent to the child, even if it finished on the first input. No extra input is requested.
+        """
+        try:
+            output = self.send(value)
+            while True:
+                try:
+                    value = yield output
+                except GeneratorExit:
+                    self.close()
+                    raise
+                except BaseException as error:
+                    output = self.throw(error)
+                else:
+                    output = self.send(value)
+        except StopIteration as end:
+            return end.value, value
+
+
+@contextmanager
+def prepare(
+    generator: ProcessorGenerator[InputT, OutputT, ReturnT],
+) -> Iterator[ProcessorRun[InputT, OutputT, ReturnT]]:
+    """Read the first yield on entry and close the generator on exit.
+
+    A bare yield leaves inputs unspecified: the parent decides what to supply. ``Signature()`` declares no inputs.
+    Finish work using the run before leaving the context. To delegate unchanged, ``yield from`` the generator instead.
+    """
+    with closing(ProcessorRun(generator)) as run:
+        yield run
 
 
 class QueueFull(RuntimeError):
@@ -163,10 +199,9 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     """A reusable computation definition with typed inputs and outputs.
 
     Constructors hold configuration. Each ``run`` creates one episode's generator, keeping mutable
-    episode state in its locals. The caller advances it to its first yield with ``next(run)``.
-    After that, ``send(input)`` returns one output. Dependencies are supplied live and already
-    primed when they are generators. Whoever starts a generator owns its closure. A run ends when it returns. A policy
-    run returns a ``PolicyEnd``, and a run around another run returns what that run returned.
+    episode state in its locals. Delegate with ``yield from`` or enter ``prepare`` to get a run with
+    a signature and send it inputs. Dependencies arrive as live callables or prepared runs. A policy
+    returns a ``PolicyEnd``; a parent that delegates returns the child's result.
     """
 
     # A receiver resolves this name through its registry of installed processor classes.
@@ -174,7 +209,7 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     WIRE_VERSION: ClassVar[int] = 1
 
     @abstractmethod
-    def run(self, runtime: Runtime, *args: Any, **kwargs: Any) -> ProcessorRun[InputT, OutputT, ReturnT]: ...
+    def run(self, runtime: Runtime, *args: Any, **kwargs: Any) -> ProcessorGenerator[InputT, OutputT, ReturnT]: ...
 
     def meta(self) -> dict[str, Any]:
         """Model and configuration metadata shared across episodes.
@@ -199,4 +234,5 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
 
 
 Policy = Processor[Obs, Step, PolicyEnd]
+PolicyGenerator = ProcessorGenerator[Obs, Step, PolicyEnd]
 PolicyRun = ProcessorRun[Obs, Step, PolicyEnd]

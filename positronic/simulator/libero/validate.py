@@ -79,13 +79,12 @@ _FRAME_ISSUE = 'https://github.com/Positronic-Robotics/positronic/issues/557'
 
 
 def _token(args, control_mode: str) -> dict:
-    """The reset token for ``control_mode`` on the CLI's task (seed 0); the env builds + caches from its spec."""
+    """The reset token for ``control_mode`` on the CLI's task; the env builds + caches from its spec."""
     return {
         'suite': args.suite,
         'task_id': args.task_id,
         'camera_resolution': args.camera_resolution,
         'control_mode': control_mode,
-        'seed': 0,
     }
 
 
@@ -98,8 +97,8 @@ def _goal_qpos(c) -> np.ndarray:
 
 
 def _reset(env: LiberoEnv, token: dict) -> dict:
-    """Reset the env under validation and report its one slot's frame."""
-    return protocol.slot_frame(env.reset(token), 0)
+    """Reset the env under validation with seed 0 and report its one slot's frame."""
+    return protocol.slot_frame(env.reset(token, {0: {keys.DRAW_SEED: 0}}), 0)
 
 
 def _step(env: LiberoEnv, action: dict) -> dict:
