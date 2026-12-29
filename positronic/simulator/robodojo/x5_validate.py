@@ -65,9 +65,9 @@ def _pose(position: np.ndarray, rotation: np.ndarray) -> np.ndarray:
 
 def _flange(obs: dict[str, Any], arm: str) -> np.ndarray:
     """Link 6 of ``arm`` as the env reports it."""
-    position = obs[protocol.arm_channel(protocol.OBS_EEF_POS, arm)]
-    quat = obs[protocol.arm_channel(protocol.OBS_EEF_QUAT, arm)]
-    return _pose(np.asarray(position, dtype=np.float64), Rotation.from_quat(quat, scalar_first=True).as_matrix())
+    state = protocol.ArmObs.decode(obs, arm)
+    rotation = Rotation.from_quat(state.eef_quat, scalar_first=True).as_matrix()
+    return _pose(state.eef_pos.astype(np.float64), rotation)
 
 
 def _bodies(env: RobodojoEnv, arm: str) -> tuple[dict[str, np.ndarray], dict[str, float]]:
@@ -102,7 +102,7 @@ def _check_flange_pose(env: RobodojoEnv) -> None:
 
 
 def _joints(obs: dict[str, Any], arm: str) -> np.ndarray:
-    return np.asarray(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, arm)], dtype=np.float64)
+    return protocol.ArmObs.decode(obs, arm).joint_pos.astype(np.float64)
 
 
 _MODEL = Path(__file__).resolve().parents[2] / 'assets' / 'arx_x5' / 'X5A.urdf'
@@ -242,7 +242,7 @@ def _check_pose_command(env: RobodojoEnv, kept: _NativeActions) -> None:
     errors = {arm: _pose_error(_flange(obs, arm), targets[arm]) for arm in keys.ARMS}
     for arm, (position, rotation) in errors.items():
         assert position < _POSITION_TOL and rotation < _ROTATION_TOL, f'the {arm} arm stops {errors[arm]} off'
-        grip = float(obs[protocol.arm_channel(protocol.OBS_GRIP, arm)])
+        grip = protocol.ArmObs.decode(obs, arm).grip
         assert grip > 0.5, f'the {arm} gripper reads {grip} after a pose action that closes it'
     print(f'  pose: OK (RoboDojo pose action; link 6 within {errors} m, rad of its target; grippers closed)')
 
