@@ -13,9 +13,11 @@ logger = logging.getLogger(__name__)
 @dataclass(frozen=True)
 class SwingLimit:
     """When an arm swings: `reversals` steps in a row each go back on the step before, and each step is longer than
-    `step_rad` over the joints of the arm."""
+    `step_rad` over the joints of the arm. A step goes back on the step before when the cosine of the angle between them
+    is below `reversal_cos`."""
 
     step_rad: float
+    reversal_cos: float
     reversals: int
 
 
@@ -29,9 +31,6 @@ class SwingWatch:
 
     `arms` gives the joints of each arm, by its name, in the joint vector of the rig.
     """
-
-    # A step goes back on the step before when the cosine of the angle between them is below this.
-    _REVERSED_COS = -0.7
 
     def __init__(self, arms: Mapping[str, slice], limit: SwingLimit):
         self._arms = dict(arms)
@@ -50,7 +49,7 @@ class SwingWatch:
         length, length_before = np.linalg.norm(step), np.linalg.norm(before)
         if min(length, length_before) <= self._limit.step_rad:
             return False
-        return bool(step @ before < self._REVERSED_COS * length * length_before)
+        return bool(step @ before < self._limit.reversal_cos * length * length_before)
 
     def update(self, start: np.ndarray, end: np.ndarray) -> Swing:
         """Follow one step of the targets, from `start` to `end`."""

@@ -383,6 +383,7 @@ def _warm_request(rig: codecs.Rig) -> dict[str, Any]:
     base_speed_rad_s=1.57,
     base_speed_seconds=0.5,
     swing_step_rad=0.05,
+    swing_reversal_cos=-0.7,
     swing_reversals=6,
     swings_held=2,
 )
@@ -396,6 +397,7 @@ def ora_model(
     base_speed_rad_s: float,
     base_speed_seconds: float,
     swing_step_rad: float,
+    swing_reversal_cos: float,
     swing_reversals: int,
     swings_held: int,
 ) -> Model:
@@ -405,7 +407,8 @@ def ora_model(
     A real rig stops the run when an arm stays more than `stall_gap_rad` from its targets for `stall_seconds`, or
     when the targets turn the base of an arm faster than `base_speed_rad_s` over `base_speed_seconds`. It holds an arm
     for one chunk when `swing_reversals` chunks in a row each go back on the chunk before by more than
-    `swing_step_rad`. It does so `swings_held` times in a run, and stops the run at the next swing.
+    `swing_step_rad`. A chunk goes back when the cosine of its angle to the chunk before is below `swing_reversal_cos`.
+    The server holds `swings_held` swings of a run, and stops the run at the next one.
 
     The load waits for the model server and the kinematics, then warms one episode of each rig of `codecs.RIGS`, so
     the model server has seen the camera shapes of each rig.
@@ -442,7 +445,7 @@ def ora_model(
         raise
     meta = {policy_keys.TYPE: 'ora', policy_keys.CHECKPOINT_ID: hello[Field.CHECKPOINT_SHA256]}
     stall, base_speed = Stall(stall_gap_rad, stall_seconds), SpeedLimit(base_speed_rad_s, base_speed_seconds)
-    swing = SwingLimit(swing_step_rad, swing_reversals)
+    swing = SwingLimit(swing_step_rad, swing_reversal_cos, swing_reversals)
     model = OraModel(url, backend, backend_port, stall, base_speed, swing, swings_held, meta)
     try:
         for rig in codecs.RIGS.values():

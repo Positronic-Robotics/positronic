@@ -99,9 +99,10 @@ renders ABC's own cameras at 600x450. The `.sim.amazon_abc` eval renders a ZED X
   of both arms, with `end` set to `give_up`, and each later request gets the same row.
 - When an arm swings between two places on a real rig, the server holds both arms for one chunk. An arm swings when 6
   chunks in a row each go back on the chunk before, and each moves the joints of the arm by more than 0.05 rad.
-  `--model.swing_reversals` and `--model.swing_step_rad` set these limits. Ora plans a chunk from the pose at the start
-  of the chunk before it. In a swing it leaves out the motion of that chunk, so odd and even chunks go to two places.
-  After the hold, the pose that Ora saw is the last target. The server holds 2 swings in a run
+  A chunk goes back when the cosine of its angle to the chunk before is below -0.7. `--model.swing_reversals`,
+  `--model.swing_step_rad` and `--model.swing_reversal_cos` set these limits. Ora plans a chunk from the pose at the
+  start of the chunk before it. In a swing it leaves out the motion of that chunk, so odd and even chunks go to two
+  places. After the hold, the pose that Ora saw is the last target. The server holds 2 swings in a run
   (`--model.swings_held`). The next swing ends the run, as a fast base turn does.
 - The end of the session closes the Ora episode, if Ora has not closed it, and the kinematics session.
 
