@@ -27,6 +27,9 @@ def _write_assets(src: Path, names: tuple[str, ...] = _ASSETS, revision: str = l
         record.write_text(f'{revision}\netag\n0\n')
 
 
+_Spawn = Callable[..., SimpleNamespace]
+
+
 class _StubProcess:
     """Stands in for the spawned server, and ends at once."""
 
@@ -35,9 +38,6 @@ class _StubProcess:
 
     def wait(self, timeout: float | None = None) -> int:
         return 0
-
-
-_Spawn = Callable[..., SimpleNamespace]
 
 
 @pytest.fixture
