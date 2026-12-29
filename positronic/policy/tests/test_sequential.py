@@ -4,7 +4,7 @@ import json
 import subprocess
 import sys
 import threading
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 
 import numpy as np
 import pytest
@@ -13,7 +13,7 @@ from positronic import keys, telemetry, telemetry_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.eval import InferenceCharge
 from positronic.geom import Transform3D
-from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.base import Policy, PolicyEnd, Signature, Step, prepare
 from positronic.policy.codecs import ChangeEEFrame, Codec, Metadata, ResizeMode, TransformImages
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.needs import Needs, needs_entry, stated_needs
@@ -80,9 +80,7 @@ def test_codec_work_is_inside_submit(nested):
         Sequential(ThreadCodec(), TransformImages(640, 640, mode=ResizeMode.BOUND)) if nested else ThreadCodec()
     )
     stack = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10), conversion)
-    run = stack.run(runtime, lambda obs: [{'value': obs['encoded']}])
-    next(run)
-    try:
+    with prepare(stack.run(runtime, lambda obs: [{'value': obs['encoded']}])) as run, closing(runtime):
         first = run.send(runtime.start_tick())
         assert isinstance(first, Step)
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
@@ -92,9 +90,6 @@ def test_codec_work_is_inside_submit(nested):
         assert completed.resume_at_ns == 100_000_000
         assert len(threads) == 2
         assert all(thread != caller_thread for thread in threads)
-    finally:
-        runtime.close()
-        run.close()
 
 
 def test_sequential_combines_component_metadata():
@@ -139,17 +134,12 @@ def test_sequence_preserves_normal_processor_completion_and_its_return(with_code
     )
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.timings_to(lambda *_: None) if timed else nullcontext():
-        run = stack.run(runtime)
-        next(run)
-        try:
+        with prepare(stack.run(runtime)) as run, closing(runtime):
             assert run.send({}) == Step({'value': 1}, 123)
             with pytest.raises(StopIteration) as end:
                 run.send({})
             assert end.value.value is PolicyEnd.GIVE_UP
             assert closed == [True]
-        finally:
-            runtime.close()
-            run.close()
 
 
 @pytest.mark.parametrize('translation', [0.1, 0.2])
@@ -207,18 +197,13 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
     assert stack.meta() == {'codec.outer': 2, 'codec.inner': 3}
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'mixed-stack'):
-        run = stack.run(runtime, infer)
-        next(run)
-        try:
+        with prepare(stack.run(runtime, infer)) as run, closing(runtime):
             assert run.send({'value': 1}) == Step({'value': 11}, 123, outputs=outputs)
             assert events == ['outer.encode', 'processor', 'inner.encode', 'infer', 'inner.decode', 'outer.decode']
             with telemetry.span('between_calls'):
                 events.clear()
             assert run.send({'value': 1, 'skip': True}) == Step({}, 123, outputs=outputs)
             assert events == ['outer.encode', 'processor', 'outer.decode']
-        finally:
-            runtime.close()
-            run.close()
     assert events[-1] == 'processor.close'
     spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
     roots = sorted((s for s in spans if s.parent_id is None), key=lambda s: s.start_ns)
@@ -233,14 +218,16 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
 
 @pytest.mark.parametrize('finish', ['close', 'return', 'error'])
 @pytest.mark.parametrize('timed', [False, True])
-def test_generator_forwards_exceptions_and_closes(finish, timed):
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_generator_forwards_signature_exceptions_and_close(finish: str, timed: bool, wrapped: bool):
+    signature = Signature()
     closed = []
 
     class Recover(Policy):
         @telemetry.instrument(profile=telemetry.Level.STEP)
         def run(self, runtime):
             try:
-                yield
+                yield signature
                 try:
                     yield Step({}, 1)
                 except ValueError:
@@ -249,21 +236,19 @@ def test_generator_forwards_exceptions_and_closes(finish, timed):
             finally:
                 closed.append(True)
 
+    policy = Sequential(Recover()) if wrapped else Recover()
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.timings_to(lambda *_: None) if timed else nullcontext():
-        run = Recover().run(runtime)
-        next(run)
-        try:
+        with prepare(policy.run(runtime)) as run, closing(runtime):
+            assert run.signature is signature
             if finish != 'close':
                 assert run.send({}) == Step({}, 1)
                 assert run.throw(ValueError('recover')) == Step({}, 2)
                 if finish == 'return':
-                    with pytest.raises(StopIteration):
+                    with pytest.raises(StopIteration) as done:
                         run.send({})
+                    assert done.value.value is PolicyEnd.COMPLETE
                 else:
                     with pytest.raises(RuntimeError, match='failed'):
                         run.throw(RuntimeError('failed'))
-        finally:
-            runtime.close()
-            run.close()
     assert closed == [True]
