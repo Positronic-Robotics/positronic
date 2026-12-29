@@ -1,6 +1,5 @@
 """Sequential composition of processors and codecs."""
 
-from collections.abc import Generator
 from typing import Any
 
 from positronic_model_server.spec import SEQ
@@ -8,7 +7,7 @@ from positronic_model_server.spec import SEQ
 from positronic import telemetry
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import InputT, OutputT, Processor, ProcessorRun, ReturnT, Runtime
+from positronic.policy.base import InputT, OutputT, Processor, ProcessorGenerator, ProcessorRun, ReturnT, Runtime
 from positronic.policy.codecs import Codec
 from positronic.policy.needs import joined_needs_entry
 from positronic.utils import flatten_dict
@@ -35,20 +34,23 @@ class Sequential(Processor[InputT, OutputT, ReturnT]):
         )
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, *dependencies: Any) -> ProcessorRun[InputT, OutputT, ReturnT]:
+    def run(self, runtime: Runtime, *dependencies: Any) -> ProcessorGenerator[InputT, OutputT, ReturnT]:
         runs: list[ProcessorRun[Any, Any, Any]] = []
         try:
-            for component in reversed(self._components):
+            for index in reversed(range(len(self._components))):
+                component = self._components[index]
                 if isinstance(component, Processor):
-                    inner = component.run(runtime, *dependencies)
-                    next(inner)
+                    generator = component.run(runtime, *dependencies)
+                    if index == 0:
+                        return (yield from generator)
+                    inner = ProcessorRun(generator)
                 else:
                     inner = component.wrap(*dependencies)
-                if isinstance(inner, Generator):
+                if isinstance(inner, ProcessorRun):
                     runs.append(inner)
                 dependencies = (inner,)
             call = dependencies[0]
-            if isinstance(call, Generator):
+            if isinstance(call, ProcessorRun):
                 call = call.send
             value = yield
             while True:

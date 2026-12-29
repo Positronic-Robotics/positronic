@@ -157,8 +157,8 @@ One algorithm may drive several robots at once.
   together with the time it wants to be called next.
 - Several runs of the same definition can exist independently, each remembering
   its own episode.
-- The caller primes a run to receive its first input. Each resumption
-  supplies an input and gets an output back.
+- A parent can delegate to the generator with `yield from` or prepare it
+  to send inputs and receive outputs itself.
 - The framework receives a complete policy definition, creates one runtime per
   episode, and starts the policy. The definition resolves its own dependencies;
   inner runs share the runtime and receive their dependencies explicitly.
@@ -425,18 +425,14 @@ class PolicyEnd(StrEnum):
     GIVE_UP = 'give_up'
 
 
-# Keep input first in both Processor and ProcessorRun.
-ReturnT = TypeVar('ReturnT', default=Any)
-ProcessorRun = TypeAliasType(
-    'ProcessorRun', Generator[OutputT | None, InputT, ReturnT],
-    type_params=(InputT, OutputT, ReturnT),
-)
+# Input, output and final result, in that order.
+PolicyGenerator = ProcessorGenerator[Obs, Step, PolicyEnd]
 PolicyRun = ProcessorRun[Obs, Step, PolicyEnd]
 ```
 
-The caller primes a generator with `next(run)`.
-After that, sending an input returns its next output. A policy run must yield
-a step for each observation, or return its `PolicyEnd`.
+`policy.run(runtime)` returns a native `PolicyGenerator`. Its first yield is a `Signature` or `None`.
+Each observation then produces a `Step` or ends the run with a `PolicyEnd`. Delegate the entire exchange
+with `return (yield from child.run(runtime))`.
 
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
@@ -450,16 +446,22 @@ preserving outputs and the requested wake-up time.
 
 ### Preparing a child from its signature
 
-`with prepare(child()) as (signature, run):` reads the first yield of a [`SignatureRun`](base.py).
-A bare `yield` gives `None`: the child leaves its inputs unspecified and the parent decides what to supply.
-`yield Signature()` explicitly selects no inputs. `run` is the same generator, now typed as
-`Generator[Step, Obs, PolicyEnd]`. Each `run.send(obs)` must yield a `Step` or raise `StopIteration`
-with the child's `PolicyEnd` as its `value`. `prepare` checks only the first yield and closes the run on exit.
+To drive a child, enter `with prepare(child.run(runtime)) as run:`. Entry reads the first yield into
+`run.signature`. A bare `obs = yield` leaves input selection to the parent; `obs = yield Signature()`
+selects nothing. `run.signature.resolve(offered)` rejects missing required names and selects the requested
+names the parent offers, without reading values. The parent chooses which optional inputs to supply and
+how to produce them. The harness checks [declared needs](docs/needs.md) independently.
 
-For an explicit signature, `signature.resolve(offered)` checks names without reading values. It rejects
-missing required names and selects only requested names that the parent offers. The parent chooses
-which optional inputs to supply and how to produce them. This is a contract between parent and child. The harness still starts a `PolicyRun`
-and checks [declared needs](docs/needs.md).
+The prepared `PolicyRun` exposes the generator's `send`, `throw` and `close` methods. `run.send(obs)`
+returns a `Step` or raises `StopIteration` with the final `PolicyEnd` in `value`.
+
+To delegate after preparation, use `result, obs = yield from run.delegate(obs)`. This sends the current
+observation first, forwards steps, exceptions and closure, and returns the child's result together with the
+last observation sent to it. The next child can act on that same observation without an extra decision.
+A prepared run itself is not iterable: `yield from run` cannot accidentally send `None` to a primed child.
+
+Finish submitted work that uses the run before closing it. `prepare` closes the run on exit. A caller that
+manages cleanup separately can construct `PolicyRun(generator)` directly and must close it.
 
 ### Selectors
 
@@ -542,7 +544,7 @@ class Answer(ABC, Generic[T]):
 ### The runtime
 
 The harness scopes the rollout's discard signal to the call that starts the policy. Direct callers can
-wrap `next(run)` in `with cancel_opening_if(discarded):` from `positronic.utils.opening`.
+wrap `PolicyRun(generator)` in `with cancel_opening_if(discarded):` from `positronic.utils.opening`.
 During startup, nested policies share that recording's signal. A startup wait can obtain it with
 `opening_cancellation()`. The signal expires when the policy first yields or startup raises.
 
@@ -564,7 +566,7 @@ class Runtime(ABC):
 
 ```python
 class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
-    def run(self, runtime: Runtime, *args: Any, **kwargs: Any) -> ProcessorRun[InputT, OutputT, ReturnT]: ...
+    def run(self, runtime: Runtime, *args: Any, **kwargs: Any) -> ProcessorGenerator[InputT, OutputT, ReturnT]: ...
 
     def meta(self) -> dict[str, Any]: ...
 
@@ -581,12 +583,12 @@ name, version, and plain-data constructor arguments; compositions contain nested
 A minimal policy yields no commands and asks to be called in 100 ms:
 
 ```python
-from positronic.policy.base import Policy, PolicyRun, Runtime, Step
+from positronic.policy.base import Policy, PolicyGenerator, Runtime, Step
 from positronic.policy.keys import OBS
 
 
 class Hold(Policy):
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         obs = yield
         while True:
             obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)

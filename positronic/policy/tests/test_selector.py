@@ -14,7 +14,7 @@ from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.eval import InferenceCharge
 from positronic.policy import control
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.base import Policy, PolicyEnd, PolicyGenerator, Runtime, Step
 from positronic.policy.control import step_sources
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
@@ -72,14 +72,14 @@ def test_helper_work_does_not_advance_the_decision_clock_of_the_driver():
     now = [0]
 
     class Helper(Policy):
-        def run(self, runtime: Runtime) -> PolicyRun:
+        def run(self, runtime: Runtime) -> PolicyGenerator:
             obs = yield
             now[0] += 30_000_000
             yield Step({}, obs[OBS.TIME_NS] + 1_000_000_000)
             return PolicyEnd.COMPLETE
 
     class Driver(Policy):
-        def run(self, runtime: Runtime) -> PolicyRun:
+        def run(self, runtime: Runtime) -> PolicyGenerator:
             poll = HoldLatestCommands(fps=10, synchronous=True)
             return (yield from poll.run(runtime, lambda request: [{'joint': 1}]))
 
