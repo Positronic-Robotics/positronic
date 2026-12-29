@@ -464,6 +464,29 @@ def test_a_hold_command_holds_the_measured_joints(make_env: _MakeEnv):
     np.testing.assert_allclose(built[0].actions[0]['left_arm_joint_state'], np.zeros(_JOINTS))
 
 
+@pytest.mark.parametrize('grip', [np.nan, np.inf, -np.inf])
+def test_an_arm_keeps_its_last_grip_on_a_grip_that_is_not_finite(make_env: _MakeEnv, grip: float):
+    env, built = make_env()
+    env.reset(_token(), _draws())
+
+    env.step({0: _joint_action(np.zeros(_JOINTS), 0.25)})
+    env.step({0: _joint_action(np.zeros(_JOINTS), grip)})
+
+    np.testing.assert_allclose(built[0].actions[-1]['left_ee_joint_state'], [0.75])
+    np.testing.assert_allclose(built[0].actions[-1]['right_ee_joint_state'], [0.75])
+
+
+def test_a_new_episode_starts_with_open_grippers(make_env: _MakeEnv):
+    env, built = make_env()
+    env.reset(_token(), _draws())
+    env.step({0: _joint_action(np.zeros(_JOINTS), 1.0)})
+
+    env.reset(_token(), _draws(1))
+    env.step({0: _joint_action(np.zeros(_JOINTS), np.nan)})
+
+    np.testing.assert_allclose(built[0].actions[-1]['left_ee_joint_state'], [1.0])
+
+
 @pytest.mark.parametrize('sign', [1, -1])
 @pytest.mark.parametrize(('grip', 'closure'), [(0.0, 0.0), (1.0, 1.0), (0.25, 0.25)])
 def test_the_grip_is_the_measured_closure_of_the_gripper(make_env: _MakeEnv, sign: int, grip: float, closure: float):

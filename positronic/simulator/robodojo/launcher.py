@@ -44,14 +44,19 @@ _ASSETS_FOLDER = 'Assets'
 _ASSETS_FILES = 15018
 _FETCH_SCRIPT = Path(__file__).parent / 'fetch_assets.py'
 
+# Where huggingface_hub keeps its record of each file, in the directory that it downloads to. A record has the path of
+# its file in the repository, and this suffix.
+_HF_RECORDS_DIR = Path('.cache') / 'huggingface' / 'download'
+_HF_RECORD_SUFFIX = '.metadata'
+
 
 def _fetched_assets(src: Path) -> int:
     """The number of files of the asset folder at the revision that a finished download put in ``src``."""
     # huggingface_hub writes the record of a file, with the revision on its first line, after the file is in place.
-    records = src / '.cache' / 'huggingface' / 'download' / _ASSETS_FOLDER
+    records = src / _HF_RECORDS_DIR / _ASSETS_FOLDER
     return sum(
         1
-        for record in records.rglob('*.metadata')
+        for record in records.rglob(f'*{_HF_RECORD_SUFFIX}')
         if record.read_text().split('\n', 1)[0] == _ASSETS_REVISION
         and (src / _ASSETS_FOLDER / record.relative_to(records).with_suffix('')).is_file()
     )
