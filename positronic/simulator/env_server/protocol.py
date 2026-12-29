@@ -20,7 +20,10 @@ CMD = 'cmd'
 OK = 'ok'
 TASKS = 'tasks'
 SPEC = 'spec'
+# In a reset: the scene, a function of the eval's config and its arguments. Every slot of a batch sends the same one.
 TOKEN = 'token'
+# In a reset: what this slot alone draws in the scene, such as its seed. Absent for an env with no draw.
+DRAW = 'draw'
 ACTION = 'action'
 ERROR = 'error'
 # How many slots the batch has, in the reset that starts a batch.

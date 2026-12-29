@@ -54,7 +54,7 @@ TIMEOUT = 'eval.timeout'
 RIG_CONFIG = 'rig.config'
 
 # A trial's place in its eval's sweep, stamped into every trial's params and recorded in its episode's
-# statics. ``SEED`` also rides an env's reset token, where absent means the env draws its own.
+# statics. ``SEED`` also rides an env's reset draw, where absent means the env draws its own.
 SEED = vocabulary.SEED
 TRIAL_INDEX = 'eval.trial_index'
 TRIAL_COUNT = 'eval.trial_count'

@@ -371,7 +371,7 @@ def _first_clone(state: Any) -> Any:
 def _check_a_recorded_state_reaches_every_clone(env: DroidEnv) -> None:
     """A reset with a one-scene recorded state restores that state into every clone."""
     recorded = _first_clone(env._env.scene.get_state(is_relative=True))
-    out = env.reset({**_TOKEN, keys.TOKEN_STATE: recorded})
+    out = env.reset({**_TOKEN, keys.TOKEN_STATE: recorded}, {})
     for frame in out[protocol.SLOTS]:
         validate.check_gt_state(env, frame[protocol.FRAME_OBS], reset=True)
     joints = env._env.scene.get_state(is_relative=True)['articulation']['robot']['joint_position'].cpu().numpy()
@@ -384,9 +384,9 @@ def _check_an_episode_length_replaces_the_budget(env: DroidEnv) -> None:
     """A token's episode length rebuilds the scene with only that length changed, and a token without one rebuilds
     the scene with RoboLab's budget."""
     length_s = 240.0
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, {})
     budget, named = env._env.max_episode_length, env._env_cfg.to_dict()
-    env.reset({**_TOKEN, keys.TOKEN_EPISODE_LENGTH_S: length_s})
+    env.reset({**_TOKEN, keys.TOKEN_EPISODE_LENGTH_S: length_s}, {})
     assert env._control_dt is not None  # the reset above built the env
     expected = math.ceil(length_s / env._control_dt)
     assert env._env.max_episode_length == expected, f'{env._env.max_episode_length} steps, {expected} asked for'
@@ -394,7 +394,7 @@ def _check_an_episode_length_replaces_the_budget(env: DroidEnv) -> None:
     # A cfg holds ``functools.partial`` terms, which compare by identity even between two builds of one scene.
     changed = sorted(key for key in named.keys() | parsed.keys() if repr(named.get(key)) != repr(parsed.get(key)))
     assert changed == ['episode_length_s'], f'the parsed scene differs from the named scene in {changed}'
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, {})
     assert env._env.max_episode_length == budget, f'{env._env.max_episode_length} steps after a reset to the budget'
     print(f'  episode length: OK ({budget} steps by budget, {expected} by token, back to {budget})')
 
@@ -445,7 +445,7 @@ def _check_a_clone_that_faults(env: DroidEnv) -> None:
     with ``fault``. The other clones go on with finite state through a stretch of pose solves that include the faulted
     clone. After a reset, the faulted clone steps again with no fault.
     """
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, {})
     holds = dict.fromkeys(range(env.num_slots), _HOLD)
     # past RoboLab's first two steps, where a termination resets a clone in place
     for _ in range(validate.SETTLE_STEPS):
@@ -478,7 +478,7 @@ def _check_a_clone_that_faults(env: DroidEnv) -> None:
         ended = [slot for slot in others if frames[slot][protocol.FRAME_DONE] or protocol.FRAME_FAULT in frames[slot]]
         assert not ended, f'clones {ended} ended, but only clone {faulted} faulted'
         assert torch.isfinite(env._measured_q()[others]).all(), 'a clone that did not fault lost its finite joints'
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, {})
     frames = env.step(holds)[protocol.SLOTS]
     assert torch.isfinite(env._measured_q()[faulted]).all(), f'clone {faulted} kept joints that are not finite'
     assert not frames[faulted][protocol.FRAME_DONE], f'clone {faulted} ended in the first step after a reset'
@@ -495,7 +495,7 @@ def _check_batch(num_envs: int) -> None:
     so this cannot share the single-clone env the checks above drive.
     """
     env = DroidEnv(num_envs)
-    out = env.reset(_TOKEN)
+    out = env.reset(_TOKEN, {})
     assert len(out[protocol.SLOTS]) == num_envs, f'{num_envs} clones asked for, {len(out[protocol.SLOTS])} answered'
     held = num_envs - 1
     start = env._measured_q().cpu().numpy()
@@ -540,7 +540,7 @@ def _check_batch(num_envs: int) -> None:
 def _check_a_command_that_is_not_finite_holds(env: DroidEnv) -> None:
     """A NaN joint target, a NaN pose and a NaN grip hold, as the rig's driver does. No fault, and the joints stay
     finite."""
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, {})
     # past RoboLab's first two steps, where a termination resets a clone in place
     for _ in range(validate.SETTLE_STEPS):
         validate.step(env, _HOLD)

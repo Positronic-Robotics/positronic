@@ -302,6 +302,7 @@ class _MolmoObservationEnv(EnvProtocol):
         self._done_after = done_after
         self.selections = []
         self.tokens = []
+        self.draws = []
         self.actions = []
         self.observation = {
             **build_payload(),
@@ -318,7 +319,7 @@ class _MolmoObservationEnv(EnvProtocol):
         return [
             {
                 **self.BENCHMARK._asdict(),
-                mapping.TOKEN_EPISODE_INDEX: 3,
+                mapping.DRAW_EPISODE_INDEX: 3,
                 mapping.TASK_NAME: self.INSTRUCTION,
                 protocol.TASK_INSTRUCTION: self.INSTRUCTION,
                 mapping.TASK_HORIZON_SEC: self.HORIZON_STEPS * self.CONTROL_DT,
@@ -326,8 +327,9 @@ class _MolmoObservationEnv(EnvProtocol):
             }
         ]
 
-    def reset(self, token, slots=None):
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         self.tokens.append(token)
+        self.draws.append(draws)
         self.actions.clear()
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: self.observation}],
@@ -375,13 +377,12 @@ def test_molmo_eval_carries_observations_commands_and_trial_results(monkeypatch,
     assert env.tokens == [
         {
             **env.BENCHMARK._asdict(),
-            mapping.TOKEN_EPISODE_INDEX: 3,
-            mapping.TOKEN_SEED: seed,
             mapping.WITH_RIGHT_SHOULDER: True,
             mapping.WITH_OBJECT_IMAGE_POINTS: True,
             mapping.TOKEN_SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value,
         }
     ]
+    assert env.draws == [{0: {mapping.DRAW_EPISODE_INDEX: 3, mapping.DRAW_SEED: seed}}]
     assert policy.observations
     last_obs = policy.observations[-1]
     assert last_obs[keys.TASK] == env.INSTRUCTION

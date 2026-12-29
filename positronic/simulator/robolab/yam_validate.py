@@ -243,7 +243,7 @@ def _check_yam_batch(num_envs: int) -> None:
     ``create_env``.
     """
     env = _ENV_CLASS(num_envs)
-    out = env.reset(_TOKEN)
+    out = env.reset(_TOKEN, {})
     assert len(out[protocol.SLOTS]) == num_envs, f'{num_envs} clones asked for, {len(out[protocol.SLOTS])} answered'
     arms = len(yam_spec.SIDES)
     held = num_envs - 1
