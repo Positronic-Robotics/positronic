@@ -260,8 +260,7 @@ class Conversation:
             if named
             else '',
             f'{self._policy.rig_notes} ' if self._policy.rig_notes else '',
-            f'Motion limits: {json.dumps(asdict(self._policy.motion))}. '
-            f'API call budget, including corrections and pictures: {self._policy.max_calls}.',
+            f'Motion limits: {json.dumps(asdict(self._policy.motion))}.',
         ])
         self._record({
             'event': 'instructions',
@@ -626,9 +625,7 @@ class LLMPolicy(Policy):
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime) -> PolicyRun:
-        with self.endpoint.open() as client:
-            if client.api_key_fingerprint is not None:
-                telemetry.set_static(policy_keys.API_KEY_FINGERPRINT, client.api_key_fingerprint)
+        with self.endpoint.open() as request:
             conversation = Conversation(self)
             unpack = UnpackSamples()
             obs = yield
@@ -636,7 +633,7 @@ class LLMPolicy(Policy):
                 messages = conversation.request(unpack.encode(obs), obs[OBS.TIME_NS])
                 if isinstance(messages, PolicyEnd):
                     return messages
-                answer = runtime.submit(client.request, messages, self.tools)
+                answer = runtime.submit(request, messages, self.tools)
                 obs = yield Step({}, obs[OBS.TIME_NS])
                 while not answer.done():
                     obs = yield Step({}, obs[OBS.TIME_NS])

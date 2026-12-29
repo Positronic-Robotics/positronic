@@ -62,7 +62,19 @@ from positronic.policy import dagger as dagger_module
 from positronic.policy import executor as executor_module
 from positronic.policy import harness as harness_module
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, Policy, PolicyEnd, PolicyRun, Processor, Runtime, Sample, Step
+from positronic.policy.base import (
+    Obs,
+    Policy,
+    PolicyEnd,
+    PolicyRun,
+    Processor,
+    Runtime,
+    Sample,
+    Signature,
+    SignatureRun,
+    Step,
+    prepare,
+)
 from positronic.policy.codecs import ChangeEEFrame, Metadata, PolicyCommandError, SelectObservationFields, UnpackSamples
 from positronic.policy.dagger import MANAGER, Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
@@ -616,6 +628,36 @@ def _until_answered(h, answer) -> dict[str, Any]:
         next(h.loop)
         h.world.clock.advance_to_ns(h.world.clock.now_ns() + round(POLL_PERIOD_SEC * 1e9))
     return answer.result()
+
+
+def test_a_parent_can_rename_an_observation_requested_by_a_child(episode_harness: SimpleNamespace):
+    h = episode_harness
+    seen = []
+
+    def child() -> SignatureRun:
+        obs = yield Signature(required=(keys.JOINTS,), optional=(keys.GRIP,))
+        seen.append(obs)
+        yield Step({MOTOR: obs[keys.JOINTS].value}, 10)
+        return PolicyEnd.COMPLETE
+
+    class Parent(Policy):
+        def run(self, runtime: Runtime) -> PolicyRun:
+            sources = {keys.JOINTS: POSITION}
+            with prepare(child()) as (signature, run):
+                inputs = sources.keys() if signature is None else signature.resolve(sources)
+                obs = yield
+                while True:
+                    try:
+                        step = run.send({name: obs[sources[name]] for name in inputs})
+                    except StopIteration as end:
+                        return end.value
+                    obs = yield step
+
+    h.observation.emit(7)
+    answer = h.caller(Rollout(Task('move', None), Parent(), None))
+    assert _until_answered(h, answer)[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    assert h.commands.values == [(0, 7)]
+    assert set(seen[0]) == {keys.JOINTS}
 
 
 @pytest.mark.parametrize('end', list(PolicyEnd))
