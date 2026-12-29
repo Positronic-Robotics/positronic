@@ -117,6 +117,9 @@ class MolmoAdapter(WireCommandAdapter):
             **(self._hook_files[hook].request() if hook is not None else {}),
         }
 
+    def reset_draw(self, params: dict[str, Any]) -> Any:
+        return None
+
     def check_reset(self, params: dict[str, Any], frame: dict[str, Any]) -> None:
         meta = frame[protocol.FRAME_META]
         asked = params[molmo_keys.SUCCESS_PROFILE]

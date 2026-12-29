@@ -120,7 +120,7 @@ class MujocoEnv(EnvProtocol):
         # the first action (Gym-style).
         if self._gen is not None:
             self._gen.close()
-        self._sim.reset(token)
+        self._sim.reset(draws[0])  # the seed
         self._gen = self._sim.run(_NeverStop(), self._clock)
         next(self._gen)  # loop setup + first control-period sleep
         robot_meta = self._robot_meta_recv.read()
@@ -189,6 +189,9 @@ class StackCubesAdapter(WireCommandAdapter):
         return [{eval_keys.TASK: record['name']} for record in records]
 
     def _reset_token(self, params: dict[str, Any]) -> Any:
+        return SCENE_NAME
+
+    def reset_draw(self, params: dict[str, Any]) -> Any:
         return params.get(eval_keys.SEED)
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:

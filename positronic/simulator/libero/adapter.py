@@ -47,6 +47,9 @@ class LiberoAdapter(WireCommandAdapter):
             'settle_steps': params[libero_keys.SETTLE_STEPS],
         }
 
+    def reset_draw(self, params: dict[str, Any]) -> Any:
+        return None
+
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
         # The env reports the eef pose in the grip-site frame it controls; ``eef_quat`` is scalar-last (xyzw,
         # from ``mat2quat``), so ``from_quat_xyzw`` is the matching decode.

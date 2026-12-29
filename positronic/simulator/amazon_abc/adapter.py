@@ -40,6 +40,9 @@ class AbcAdapter(WireCommandAdapter):
             mapping.TOKEN_EPISODE_STEPS: params[abc_keys.EPISODE_STEPS],
         }
 
+    def reset_draw(self, params: dict[str, Any]) -> Any:
+        return None
+
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
         obs = arm_observations(raw_obs, self.arms, self.grip_arms, self._measure)
         for logical, camera in self._camera_dict.items():

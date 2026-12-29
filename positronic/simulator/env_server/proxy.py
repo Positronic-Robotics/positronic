@@ -116,7 +116,12 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
         conn = self._connect()
         for _, receiver in self.commands.items():
             receiver.read()
-        self._frame = conn.reset(self._adapter.reset_token(params), batch_size=self._batch_size, refill=self._refill)
+        self._frame = conn.reset(
+            self._adapter.reset_token(params),
+            self._adapter.reset_draw(params),
+            batch_size=self._batch_size,
+            refill=self._refill,
+        )
         self._adapter.check_reset(params, self._frame)
         self._active = True
         self.robot_meta.emit(self._frame[protocol.FRAME_ROBOT_META])

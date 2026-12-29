@@ -725,6 +725,9 @@ class _GripAdapter(EnvAdapter):
     def reset_token(self, params: dict[str, Any]) -> Any:
         return None
 
+    def reset_draw(self, params: dict[str, Any]) -> Any:
+        return params.get(eval_keys.SEED)
+
     def action(self, commands: dict[str, pimm.Message | None]) -> dict[str, Any]:
         return _action(self._grip)
 
@@ -739,7 +742,13 @@ class _GripAdapter(EnvAdapter):
 
 
 def _drive_one_proxy(
-    host: str, port: int, grip: float, started: threading.Barrier, batch_size: int | None = None, refill: bool = False
+    host: str,
+    port: int,
+    grip: float,
+    started: threading.Barrier,
+    batch_size: int | None = None,
+    refill: bool = False,
+    params: dict[str, Any] | None = None,
 ) -> float:
     """Run one proxy in a World of its own through a reset and a few steps; return the grip it observed."""
     with pimm.World(virtual_time=True) as world:
@@ -747,7 +756,7 @@ def _drive_one_proxy(
         grip_rx = world.pair(proxy.observations[_GRIP])
         scheduler = world.start([proxy])
         started.wait(timeout=10.0)
-        proxy.reset({})
+        proxy.reset(params or {})
         drive_scheduler(scheduler, steps=4)
         return grip_rx.value
 
@@ -773,6 +782,18 @@ def test_two_proxies_start_a_batch_of_two_on_an_env_of_four_clones():
             lambda: _drive_one_proxy(host, port, 0.75, started, batch_size=2),
         )
     assert grips == [0.25, 0.75] and env.built == [2]
+
+
+@pytest.mark.timeout(60.0)
+def test_two_proxies_whose_trials_differ_in_the_seed_alone_reset_one_batch():
+    env = _ClonedScene(ends_at=[99, 99])
+    with serve_env(env) as (host, port):
+        started = threading.Barrier(2)
+        _together(*[
+            partial(_drive_one_proxy, host, port, 0.5, started, params={eval_keys.SEED: seed}) for seed in (3, 4)
+        ])
+    assert env.resets == [None]
+    assert sorted(env.draws[0].values()) == [3, 4]
 
 
 @pytest.mark.timeout(60.0)

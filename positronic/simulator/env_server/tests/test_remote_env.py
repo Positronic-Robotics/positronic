@@ -214,7 +214,7 @@ def test_transport_is_transparent(env_server):
     seed = 7
 
     direct = make_mujoco_env(list(CAMERAS.values()))
-    direct_reset = protocol.slot_frame(direct.reset(seed, {}), 0)
+    direct_reset = protocol.slot_frame(direct.reset(SCENE_NAME, {0: seed}), 0)
     base = np.asarray(direct_reset[protocol.FRAME_OBS]['q'])
     actions = [
         protocol.single_arm_action(
@@ -226,7 +226,7 @@ def test_transport_is_transparent(env_server):
     direct.close()
 
     conn = EnvConnection(host, port)
-    socket_reset = conn.reset(seed)
+    socket_reset = conn.reset(SCENE_NAME, seed)
     socket_steps = [conn.step(action) for action in actions]
     conn.close()
 
@@ -405,6 +405,9 @@ class _CommandOnlyAdapter(WireCommandAdapter):
     """A ``WireCommandAdapter`` with only the command side."""
 
     def _reset_token(self, params: dict) -> None:
+        return None
+
+    def reset_draw(self, params: dict) -> None:
         return None
 
     def task_params(self, records):
@@ -750,7 +753,7 @@ def test_cartesian_delta_matches_absolute_target():
     lift = np.array([0.0, 0.0, 0.04])
 
     abs_env = make_mujoco_env(list(CAMERAS.values()))
-    reset = protocol.slot_frame(abs_env.reset(seed, {}), 0)
+    reset = protocol.slot_frame(abs_env.reset(SCENE_NAME, {0: seed}), 0)
     ee0 = np.asarray(reset[protocol.FRAME_OBS]['ee_pos'])
     target = geom.Transform3D(ee0 + lift, geom.Rotation.from_quat(reset[protocol.FRAME_OBS]['ee_quat']))
     absolute = protocol.single_arm_action(
@@ -760,7 +763,7 @@ def test_cartesian_delta_matches_absolute_target():
     abs_env.close()
 
     delta_env = make_mujoco_env(list(CAMERAS.values()))
-    delta_env.reset(seed, {})
+    delta_env.reset(SCENE_NAME, {0: seed})
     delta = geom.Transform3D(lift, geom.Rotation.identity)
     delta_action = protocol.single_arm_action(
         {protocol.COMMAND_TYPE: protocol.CARTESIAN_DELTA, protocol.COMMAND_DELTA: delta.as_vector(rotmat)}, 0.0
@@ -828,7 +831,10 @@ class _CountdownAdapter(EnvAdapter):
     def task_params(self, records):
         return [{eval_keys.TASK: record['name']} for record in records]
 
-    def reset_token(self, params):
+    def reset_token(self, params: dict[str, Any]) -> str:
+        return _COUNTDOWN
+
+    def reset_draw(self, params: dict[str, Any]) -> int | None:
         return params.get(eval_keys.SEED)
 
     def action(self, commands):
@@ -1150,7 +1156,7 @@ def test_server_failure_crosses_as_error_frame(env_server, message):
     """Rejected commands must reach the client as errors while leaving the connection usable."""
     host, port = env_server
     conn = EnvConnection(host, port)
-    conn.reset(7)
+    conn.reset(SCENE_NAME, 7)
     with pytest.raises(RuntimeError, match='bogus'):
         conn._request(message)
     joints = {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: np.zeros(7)}
