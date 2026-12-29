@@ -11,8 +11,8 @@ this file states those, and each is a claim to check against the running env.
   signal holds a scalar, a 1-D vector or a 2-D uint16 image (such as depth) per step, so flatten a value with more
   dimensions.
 - **Seeded scenes.** The trial seed reaches the simulator's reset as its [draw](#the-token-and-the-draw-of-a-reset) and
-  draws the whole scene. The task, the
-  seed and the pinned simulator version then rebuild an episode, so the scene is not recorded apart.
+  draws the whole scene. The task, the seed and the pinned simulator version then rebuild an episode, so the scene is
+  not recorded apart.
 - **Independent episodes.** Each reset starts the robot from its initial pose. Some simulators carry the
   robot's state into the next reset unless told not to.
 - **The simulator's own budget.** The trial timeout covers the simulator's own episode budget, so a trial is
@@ -76,7 +76,7 @@ The slots that reset together are one batch. The server refuses a batch whose sl
 sends its own draw, so trials that differ only in their draw can share a batch. An env that reads no draw, such as
 RoboLab, has the draw `None`, and its client sends none.
 
-For each adapter, write a test that two trials of one scene give one token and two draws.
+For each adapter, write a test that two trials of one scene give the same token.
 
 | Integration | Draw |
 | --- | --- |
