@@ -98,6 +98,15 @@ def load(path: Path | None, sha256: str | None = None) -> LoadedHook:
     return LoadedHook(hook, mapping.HookFile(path, digest).record)
 
 
+def under_root(root: Path | None, path: Path) -> Path:
+    """``path``, which a server with the hook root ``root`` can load; None refuses every hook file."""
+    if root is None:
+        raise ValueError(f'the server has no hook root, so it loads no hook file and refuses {path}')
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f'{path} is not under the hook root {root} of the server')
+    return path
+
+
 class Hooks:
     """The hooks of a server's episodes: each hook file loads once for each path and digest, and the server keeps it.
 
@@ -110,17 +119,10 @@ class Hooks:
         self._default = load(None)
         self._loaded: dict[mapping.HookFile, LoadedHook] = {}
 
-    def _under_root(self, path: Path) -> Path:
-        if self._root is None:
-            raise ValueError(f'the server has no hook root, so it loads no hook file and refuses {path}')
-        if not path.resolve().is_relative_to(self._root):
-            raise ValueError(f'{path} is not under the hook root {self._root} of the server')
-        return path
-
     def of(self, request: dict[str, Any]) -> LoadedHook:
         hook_file = mapping.HookFile.of(request)
         if hook_file is None:
             return self._default
         if hook_file not in self._loaded:
-            self._loaded[hook_file] = load(self._under_root(hook_file.env_hook), hook_file.env_hook_sha256)
+            self._loaded[hook_file] = load(under_root(self._root, hook_file.env_hook), hook_file.env_hook_sha256)
         return self._loaded[hook_file]

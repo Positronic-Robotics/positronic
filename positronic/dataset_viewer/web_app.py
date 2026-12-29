@@ -1258,9 +1258,10 @@ def main(
     The initial timeline is `harness.world`, `received.world`, `recorded`, another known clock, or the first available
     name. A signal on `recorded` alone is also put on the initial timeline.
 
-    Episode viewer URL params (require a known nanosecond clock):
+    Episode viewer URL params (`t` and `ts_ns` require a known nanosecond clock):
         /episode/<id>?t=<seconds>      — open paused at seconds from episode start
         /episode/<id>?ts_ns=<nanos>    — open paused at a nanosecond timestamp of the clock as recorded
+        /episode/<id>?embed            — for a frame in another page: no site menu, dataset title or episode navigation
 
     Args:
         dataset: Dataset to visualize

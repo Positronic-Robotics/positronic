@@ -42,8 +42,10 @@ class RobodojoAdapter(WireCommandAdapter):
         return {
             robodojo_keys.TOKEN_TASK: params[eval_keys.TASK],
             robodojo_keys.TOKEN_LAYOUT_SET: params[robodojo_keys.LAYOUT_SET],
-            robodojo_keys.TOKEN_LAYOUT: params[robodojo_keys.LAYOUT],
         }
+
+    def reset_draw(self, params: dict[str, Any]) -> Any:
+        return {robodojo_keys.DRAW_LAYOUT: params[robodojo_keys.LAYOUT]}
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
         obs = arm_observations(raw_obs, self.arms, self.grip_arms, self._measure)

@@ -13,6 +13,7 @@ from positronic.dataset.signal import Signal
 from positronic.dataset.transforms.episode import Derive, Group, Identity
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.ik import ik_joints_from_episode
+from positronic.policy.base import Obs
 from positronic.policy.keys import RESERVED_FIELDS
 
 from .base import Codec, CommandsPathCodec
@@ -32,7 +33,7 @@ class SplitActionChunk(Codec):
 
     WIRE_NAME = 'split_action_chunk'
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
         return data
 
     def decode(self, data: Any) -> list[dict[str, Any]]:
@@ -82,6 +83,12 @@ def _with_grip(vector: np.ndarray, values: Mapping[str, Any], grip_key: str) -> 
     return np.concatenate([np.asarray(vector, dtype=np.float32), np.asarray([values[grip_key]], dtype=np.float32)])
 
 
+def _finite(values: np.ndarray, what: str) -> np.ndarray:
+    if not np.isfinite(values).all():
+        raise ValueError(f'{what} must be finite, got {values}')
+    return values
+
+
 class JointPositionAction(CommandsPathCodec):
     """Convert named joint and grip predictions to and from absolute robot commands."""
 
@@ -114,12 +121,9 @@ class JointPositionAction(CommandsPathCodec):
     def _decode_single(self, data: dict) -> dict:
         if not data or _channel_absent(data, self._channel_suffix, self._joints_key, self._grip_key):
             return {}
-        return {
-            self._command: command.JointPosition(
-                positions=np.asarray(data[self._joints_key]).reshape(self._num_joints)
-            ),
-            self._grip: np.asarray(data[self._grip_key]).item(),
-        }
+        positions = _finite(np.asarray(data[self._joints_key]).reshape(self._num_joints), self._joints_key)
+        grip = _finite(np.asarray(data[self._grip_key]).reshape(1), self._grip_key)
+        return {self._command: command.JointPosition(positions=positions), self._grip: grip.item()}
 
     def to_spec(self):
         args = {
@@ -279,11 +283,12 @@ class AbsoluteJointsAction(CommandsPathCodec):
         return {self._action: _with_grip(_joint_targets(values, self._command, self.num_joints), values, self._grip)}
 
     def _decode_single(self, data: dict) -> dict:
-        if not data or _channel_absent(data, self._channel_suffix, self._action):
+        if data.keys() <= RESERVED_FIELDS or _channel_absent(data, self._channel_suffix, self._action):
             return {}
         action_vector = np.asarray(data[self._action])
         if action_vector.shape != (self.num_joints + 1,):
             raise ValueError(f'Expected action vector of size {self.num_joints + 1}, got shape {action_vector.shape}')
+        _finite(action_vector, self._action)
 
         joint_positions = action_vector[: self.num_joints]
         target_grip = action_vector[-1].item()

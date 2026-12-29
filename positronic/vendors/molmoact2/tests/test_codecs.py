@@ -4,7 +4,10 @@ import pytest
 from positronic import keys
 from positronic.drivers.roboarm import command
 from positronic.policy.codecs import ACTION
+from positronic.policy.codecs.tests.stated_cameras import check_presets
+from positronic.policy.needs import stated_needs
 from positronic.vendors import molmoact2
+from positronic.vendors.molmoact2 import codecs
 from positronic.vendors.molmoact2.codecs import droid, droid_3cam, yam_bimanual
 
 TOP, LEFT, RIGHT = keys.EXTERIOR_IMAGE, 'image.wrist_left', 'image.wrist_right'
@@ -39,6 +42,18 @@ def test_droid_3cam_refuses_an_observation_without_a_second_exterior_view():
 
     with pytest.raises(KeyError, match=keys.EXTERIOR_IMAGE_2):
         droid_3cam.instantiate().encode(obs)
+
+
+@pytest.mark.parametrize(
+    'codec, cameras',
+    [
+        (droid, (keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE)),
+        (droid_3cam, (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2, keys.WRIST_IMAGE)),
+    ],
+    ids=['droid', 'droid_3cam'],
+)
+def test_a_droid_codec_states_the_cameras_that_it_reads_as_needs(codec, cameras):
+    assert stated_needs(codec.instantiate().meta).observations == cameras
 
 
 def _obs() -> dict:
@@ -77,3 +92,7 @@ def test_action_splits_into_per_arm_joint_commands_and_positronic_grips():
     np.testing.assert_array_equal(right.positions, np.arange(6, 12))
     assert decoded['target_grip.left'] == pytest.approx(0.0)
     assert decoded['target_grip.right'] == pytest.approx(0.75)
+
+
+def test_each_preset_states_each_camera_that_its_encoding_reads():
+    check_presets(codecs)

@@ -53,6 +53,18 @@ def test_the_adapter_names_a_task_the_way_the_reset_token_does():
     assert (token['suite'], token['task_id']) == ('libero_goal', 4)
 
 
+def test_the_trials_of_one_task_share_a_token_and_draw_their_own_seeds(asked: list[Any]):
+    trials = libero_cfg.spatial.override(trial_count=2, seed=7).instantiate().tasks()
+    adapter = LiberoAdapter({})
+    scenes = [trial.prepare_args[eval_keys.SCENE] for trial in trials]
+
+    first, second, other, _ = [adapter.reset_token(scene) for scene in scenes]
+    assert first == second != other
+    assert adapter.reset_token({k: v for k, v in scenes[0].items() if k != eval_keys.SEED}) == first
+    draws = [adapter.reset_draw(scene) for scene in scenes[:2]]
+    assert draws == [{libero_keys.DRAW_SEED: 7}, {libero_keys.DRAW_SEED: 8}]
+
+
 def test_the_env_answers_which_tasks_the_sweep_runs(asked):
     """The sweep is asked for when the run starts, and the config's render and control settings join each task
     the env names."""

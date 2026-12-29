@@ -44,7 +44,6 @@ class RobolabAdapter(WireCommandAdapter):
         ]
 
     def _reset_token(self, params: dict[str, Any]) -> Any:
-        # No seed rides the token: RoboLab's eval path has no seed hook, so a recorded seed would only mislead.
         return {
             robolab_keys.TOKEN_TASK: params[eval_keys.TASK],
             robolab_keys.TOKEN_INSTRUCTION_TYPE: params[robolab_keys.INSTRUCTION_TYPE],
@@ -55,6 +54,10 @@ class RobolabAdapter(WireCommandAdapter):
                 else {}
             ),
         }
+
+    def reset_draw(self, params: dict[str, Any]) -> None:
+        """None: RoboLab's eval path has no seed hook, so a recorded seed would only mislead."""
+        return None
 
     @abstractmethod
     def _arm_observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
@@ -99,13 +102,12 @@ class RobolabDroidAdapter(RobolabAdapter):
     def _arm_observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
         # The env reports the eef pose in the control frame IK drives; ``eef_quat`` is scalar-first (wxyz),
         # so ``from_quat`` is the matching decode.
-        eef_pose = geom.Transform3D(
-            raw_obs[protocol.OBS_EEF_POS], geom.Rotation.from_quat(raw_obs[protocol.OBS_EEF_QUAT])
-        )
-        ee_pose = self._measure(eef_pose, raw_obs[protocol.OBS_JOINT_POS])
+        observed = protocol.ArmObs.decode(raw_obs)
+        eef_pose = geom.Transform3D(observed.eef_pos, geom.Rotation.from_quat(observed.eef_quat))
+        ee_pose = self._measure(eef_pose, observed.joint_pos)
         state = MujocoFrankaState()
-        state.encode(raw_obs[protocol.OBS_JOINT_POS], raw_obs[protocol.OBS_JOINT_VEL], ee_pose)
-        return {keys.ROBOT_STATE: state, keys.GRIP: float(raw_obs[protocol.OBS_GRIP])}
+        state.encode(observed.joint_pos, observed.joint_vel, ee_pose)
+        return {keys.ROBOT_STATE: state, keys.GRIP: observed.grip}
 
 
 class RobolabYamAdapter(RobolabAdapter):

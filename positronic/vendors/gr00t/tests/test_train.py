@@ -1,5 +1,5 @@
 import json
-from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import MagicMock, Mock
 
 import numpy as np
@@ -15,6 +15,7 @@ from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_e
 from positronic.policy.codecs import ACTION, GR00T_MODALITY, GR00T_MODALITY_PATH, LEROBOT_FEATURES, Codec
 from positronic.policy.codecs.metadata import MODEL_SETTINGS, MODEL_SETTINGS_PATH
 from positronic.policy.keys import ACTION_FPS
+from positronic.tests.testing_sigterm import check_sigterm_ends_the_child, install_sleep
 from positronic.vendors.gr00t import recipes, train
 from positronic.vendors.gr00t import serving as gr00t
 from positronic.vendors.gr00t.serving import recipe
@@ -131,7 +132,7 @@ def test_finetuning_forwards_dataset_cameras_resume_and_statistics_to_gr00t(
     monkeypatch.setattr(train.pos3, 'download', lambda _: dataset)
     monkeypatch.setattr(train.pos3, 'sync', sync)
     monkeypatch.setattr(train.utils, 'save_run_metadata', Mock())
-    monkeypatch.setattr(train, 'subprocess', SimpleNamespace(run=run))
+    monkeypatch.setattr(train.utils, 'run_and_pass_sigterm', run)
     train.main(
         input_path=str(dataset),
         output_path=str(output),
@@ -149,7 +150,6 @@ def test_finetuning_forwards_dataset_cameras_resume_and_statistics_to_gr00t(
     assert ('--no-override-pretraining-statistics' in arguments) == (not override)
     assert sync.call_args.kwargs['delete_remote'] == (not resume)
     assert json.loads((output / train.NORMALIZATION_PATH).read_text()) == normalization
-    assert run.call_args.kwargs['check'] is True
     assert (output / MODEL_SETTINGS_PATH).exists() == has_settings
     assert (output / 'checkpoint-2' / MODEL_SETTINGS_PATH).exists() == has_settings
     if has_settings:
@@ -178,7 +178,7 @@ def test_resume_rejects_different_or_missing_settings(
     save_metadata = Mock()
     monkeypatch.setattr(train.pos3, 'download', lambda _: dataset)
     monkeypatch.setattr(train.pos3, 'sync', lambda *args, **kwargs: output)
-    monkeypatch.setattr(train, 'subprocess', SimpleNamespace(run=run))
+    monkeypatch.setattr(train.utils, 'run_and_pass_sigterm', run)
     monkeypatch.setattr(train.utils, 'save_run_metadata', save_metadata)
     with pytest.raises(ValueError, match='resumed training run'):
         train.main(input_path=str(dataset), output_path=str(output), exp_name='droid', resume=True)
@@ -199,7 +199,7 @@ def _resume(tmp_path, monkeypatch, prepared_dataset, recorded, **kwargs):
     run = Mock()
     monkeypatch.setattr(train.pos3, 'download', lambda _: dataset)
     monkeypatch.setattr(train.pos3, 'sync', lambda *args, **kwargs: output)
-    monkeypatch.setattr(train, 'subprocess', SimpleNamespace(run=run))
+    monkeypatch.setattr(train.utils, 'run_and_pass_sigterm', run)
     monkeypatch.setattr(train.utils, 'save_run_metadata', Mock())
     train.main(input_path=str(dataset), output_path=str(output), exp_name='droid', resume=True, **kwargs)
     return output, run
@@ -230,3 +230,20 @@ def test_resume_of_a_run_with_no_recorded_normalization_keeps_the_dataset_statis
     output, run = _resume(tmp_path, monkeypatch, prepared_dataset, None, override_pretraining_statistics=True)
     assert '--override-pretraining-statistics' in run.call_args.args[0]
     assert json.loads((output / train.NORMALIZATION_PATH).read_text())['override_pretraining_statistics'] is True
+
+
+def _train(root: Path) -> None:
+    """Train in a GR00T checkout under ``root``, with a ``python`` that runs until it is stopped."""
+    (root / 'gr00t').mkdir()
+    train.__file__ = str(root / 'positronic' / 'positronic' / 'vendors' / 'gr00t' / 'train.py')
+    install_sleep(root / 'venv' / 'bin' / 'python')
+    train.utils.save_run_metadata = lambda *args, **kwargs: None
+    (root / GR00T_MODALITY_PATH).parent.mkdir()
+    (root / GR00T_MODALITY_PATH).write_text(json.dumps({gr00t.VIDEO: {}}))
+    train.main(
+        input_path=str(root), output_path=str(root / 'output'), exp_name='run', groot_venv_path=str(root / 'venv')
+    )
+
+
+def test_sigterm_ends_the_gr00t_command_with_the_script(tmp_path):
+    check_sigterm_ends_the_child(_train, tmp_path)

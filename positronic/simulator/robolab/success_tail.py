@@ -9,6 +9,7 @@ This module must work in RoboLab's isolated interpreter without Positronic insta
 """
 
 import math
+from typing import Any
 
 import numpy as np
 
@@ -62,3 +63,26 @@ class SuccessTail:
     def succeeded(self) -> np.ndarray:
         """Per clone, whether a success term fired in this episode so far."""
         return self._succeeded.copy()
+
+
+def step_success_gate(
+    credit: Any,
+    tail: SuccessTail,
+    fired: np.ndarray,
+    timed_out: np.ndarray,
+    faulted: np.ndarray,
+    episode_steps: np.ndarray,
+) -> np.ndarray:
+    """Compose ``SuccessCredit`` and ``SuccessTail`` for one RoboLab termination step.
+
+    ``SuccessCredit`` runs first so a pre-satisfied step-1 scene is blocked immediately instead of looping
+    in-place resets. If a clone that started non-satisfied fires a physics-artifact termination within
+    ``RESET_IN_PLACE_STEPS``, ``SuccessTail`` lets RoboLab reset it in place and this helper clears its credit
+    so the fresh attempt is guarded from its own first step.
+    """
+    gated = credit.apply(fired)
+    ended = tail.step(gated, timed_out, faulted, episode_steps)
+    in_place = gated & (np.asarray(episode_steps) <= RESET_IN_PLACE_STEPS)
+    if in_place.any():
+        credit.reset(np.flatnonzero(in_place).tolist())
+    return ended

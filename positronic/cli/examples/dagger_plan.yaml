@@ -1,0 +1,13 @@
+# Replace the example address with a model that uses the gripper frame.
+rig_shape: franka
+dagger: true
+tasks:
+  - red-dice-onto-the-plate
+endpoints:
+  - name: model
+    wire: websocket_tls
+    address: {host: model.example, port: 443, path: /api/v1/session}
+episodes_per_endpoint: 1
+cap_per_episode_sec: 180
+policy_preset: production
+clutter: {count_min: 0, count_max: 0}

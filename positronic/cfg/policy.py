@@ -81,10 +81,14 @@ teleop_yam_query = teleop_query.override(
 )
 teleop_yam = teleop.override(**{'address.query': teleop_yam_query})
 
-# A person on the Trossen WidowX AI, behind the arm: it reaches away from them over the table. The filter at 5 Hz takes
-# out the shake of the hand, which the arm follows at its control rate.
-teleop_trossen_query = teleop_query.override(operator_position=OperatorPosition.BACK.name, hand_cutoff_hz=5.0)
+# A person on the Trossen WidowX AI, as on the YAM. The filter at 5 Hz takes out the shake of the hand, which the arms
+# follow at their control rate.
+teleop_trossen_query = teleop_yam_query.override(hand_cutoff_hz=5.0)
 teleop_trossen = teleop.override(**{'address.query': teleop_trossen_query})
+# As `teleop_trossen`, with tool rotation: in the wrist view of an arm, a turn of the hand turns its gripper about its
+# own axes.
+teleop_trossen_tool_query = teleop_trossen_query.override(tool_rotation=True)
+teleop_trossen_tool = teleop.override(**{'address.query': teleop_trossen_tool_query})
 
 
 @cfn.config()

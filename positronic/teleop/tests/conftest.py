@@ -1,12 +1,30 @@
+import asyncio
 import tempfile
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
+import uvicorn.server
 from positronic_wire import registry
 from positronic_wire.wire import SESSION_PATH, UnixSocketAddress
 
+from positronic.eval import InferenceCharge
 from positronic.offboard.client import InferenceClient, InferenceSession
+from positronic.policy.executor import Executor
+from positronic.policy.tests.conftest import statics as statics
+
+
+@pytest.fixture(autouse=True)
+def _prompt_server_stop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stop each service at once: cut the sleeps of uvicorn's server to 20 ms. It polls its stop flag every 0.1 s, and
+    sleeps 0.1 s more in its shutdown."""
+
+    async def short_sleep(seconds: float) -> None:
+        await asyncio.sleep(min(seconds, 0.02))
+
+    monkeypatch.setattr(uvicorn.server, 'asyncio', SimpleNamespace(**(vars(asyncio) | {'sleep': short_sleep})))
 
 
 @pytest.fixture
@@ -14,6 +32,13 @@ def socket_path():
     # A Unix socket path has a short length limit, so it does not go under the long pytest directory.
     with tempfile.TemporaryDirectory(prefix='teleop-') as directory:
         yield Path(directory) / 'teleop.sock'
+
+
+@pytest.fixture
+def runtime():
+    executor = Executor(time.monotonic_ns, simulated=False, charge=InferenceCharge.NONE)
+    yield executor
+    executor.close()
 
 
 class TeleopConnection:

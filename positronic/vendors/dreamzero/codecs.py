@@ -13,8 +13,8 @@ from positronic.dataset import Signal, transforms
 from positronic.dataset.episode import Episode
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.episode import Derive, Get
-from positronic.drivers.roboarm import command
-from positronic.drivers.roboarm.ik import DLSIKSolver, DLSIKSolverWithLimits, LMIKSolver
+from positronic.drivers.roboarm.ik import SOLVERS
+from positronic.policy.base import Obs
 from positronic.policy.codecs import (
     ACTION,
     GR00T_MODALITY,
@@ -24,7 +24,8 @@ from positronic.policy.codecs import (
     lerobot_image,
     lerobot_vector,
 )
-from positronic.policy.codecs.action import IKJointsAction
+from positronic.policy.codecs.action import AbsoluteJointsAction, IKJointsAction
+from positronic.policy.needs import observations_entry
 from positronic.vendors.dreamzero import roboarena
 
 IMAGE_WIDTH = 320
@@ -41,7 +42,7 @@ class DreamZeroObservationCodec(Codec):
     For training (training_encoder): outputs flat LeRobot keys (state.joint_position,
     state.gripper_position, video columns).
     For inference (encode): outputs roboarena keys (observation/joint_position, etc.)
-    with images resized to 320x176.
+    with images resized to 320x176. ``meta`` states the cameras as needs.
     """
 
     def __init__(
@@ -102,7 +103,7 @@ class DreamZeroObservationCodec(Codec):
         w, h = self._image_size
         return image.resize_with_pad(w, h, signal=episode[input_key])
 
-    def _encode_image(self, input_key: str, inputs: dict[str, Any]) -> np.ndarray:
+    def _encode_image(self, input_key: str, inputs: Obs) -> np.ndarray:
         w, h = self._image_size
         frame = inputs.get(input_key)
         if frame is None:
@@ -112,7 +113,7 @@ class DreamZeroObservationCodec(Codec):
             return np.stack([image.resize_with_pad_per_frame(w, h, image.Resample.BILINEAR, f) for f in frame])
         return image.resize_with_pad_per_frame(w, h, image.Resample.BILINEAR, frame)
 
-    def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
+    def encode(self, inputs: Obs) -> dict[str, Any]:
         joint_pos = np.asarray(inputs[keys.JOINTS], dtype=np.float32).reshape(-1)
         grip = np.asarray(inputs[keys.GRIP], dtype=np.float32).reshape(-1)
 
@@ -128,6 +129,10 @@ class DreamZeroObservationCodec(Codec):
             obs[roboarena.PROMPT] = inputs[keys.TASK]
 
         return obs
+
+    @property
+    def meta(self) -> dict[str, Any]:
+        return observations_entry((self._wrist_camera, self._exterior_camera_1, self._exterior_camera_2))
 
     @property
     def training_encoder(self):
@@ -148,6 +153,7 @@ class DreamZeroActionCodec(Codec):
         self._tgt_joints_key = tgt_joints_key
         self._tgt_grip_key = tgt_grip_key
         self._num_joints = num_joints
+        self._decoder = AbsoluteJointsAction(tgt_joints_key, tgt_grip_key, num_joints)
 
         self._training_meta = {
             LEROBOT_FEATURES: {
@@ -175,10 +181,7 @@ class DreamZeroActionCodec(Codec):
         return transforms.concat(joints, grip, timelines=(timeline,), dtype=np.float32)
 
     def _decode_single(self, data: dict) -> dict:
-        action = data[ACTION]
-        joints = action[: self._num_joints]
-        grip = action[self._num_joints].item()
-        return {keys.ROBOT_COMMAND: command.JointPosition(positions=joints), keys.TARGET_GRIP: grip}
+        return self._decoder.decode(data)
 
     @property
     def training_encoder(self):
@@ -238,8 +241,7 @@ joints_traj = codecs.compose.override(obs=dreamzero_obs, action=_traj_action, tr
 @cfn.config(solver='dls_limits')
 def _ik_dreamzero_action(solver: str):
     """IK signal derivation composed with DreamZero action codec."""
-    solver_map = {'lm': LMIKSolver, 'dls': DLSIKSolver, 'dls_limits': DLSIKSolverWithLimits}
-    ik = IKJointsAction(solver_cls=solver_map[solver])
+    ik = IKJointsAction(solver_cls=SOLVERS[solver])
     return ik | DreamZeroActionCodec(tgt_joints_key=keys.TARGET_JOINTS, tgt_grip_key=keys.TARGET_GRIP)
 
 

@@ -8,7 +8,9 @@ from positronic_model_server.spec import PAR, SEQ
 from positronic import telemetry, telemetry_keys
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs, ProcessorRun, Step
+from positronic.policy.needs import joined_needs_entry
 from positronic.utils import merge_compatible, merge_dicts
 
 
@@ -27,7 +29,8 @@ class Codec:
     WIRE_NAME: ClassVar[str]
     WIRE_VERSION: ClassVar[int] = 1
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
+        """Treat the input as read-only. The result may share fields with it or compute them on access."""
         return {}
 
     def decode(self, data: Any) -> Any:
@@ -47,9 +50,14 @@ class Codec:
     def meta(self) -> dict:
         return {}
 
+    @property
+    def _encode_depends_on_previous(self) -> bool:
+        """Each encode reads the state that the previous encode left, so calls through this codec run one at a time."""
+        return False
+
     @overload
     def wrap(
-        self, function: cabc.Callable[[dict], Any], *, level: telemetry.Level = telemetry.Level.CALL
+        self, function: cabc.Callable[[Obs], Any], *, level: telemetry.Level = telemetry.Level.CALL
     ) -> cabc.Callable[[Obs], Any]: ...
 
     @overload
@@ -59,12 +67,13 @@ class Codec:
 
     def wrap(
         self,
-        function: cabc.Callable[[dict], Any] | ProcessorRun[Obs, Any],
+        function: cabc.Callable[[Obs], Any] | ProcessorRun[Obs, Any],
         *,
         level: telemetry.Level = telemetry.Level.CALL,
     ) -> cabc.Callable[[Obs], Any] | ProcessorRun[Obs, Any]:
         """Encode inputs and decode outputs around a callable or a primed processor run.
 
+        Neither the codec nor the wrapped function owns the observation. Copy it before making changes.
         Steps retain their wake-up time and auxiliary outputs; commands are decoded even when empty.
         A decode error becomes a ``PolicyCommandError``. The caller owns the wrapped dependency,
         including closing it when it is a generator. The spans of a wrapped callable have ``level``, and those of a
@@ -81,7 +90,7 @@ class Codec:
 
         @telemetry.traced(telemetry.component_name(self), level)
         def call(obs: Obs) -> Any:
-            encoded = encode(dict(obs))
+            encoded = encode(obs)
             result = function(encoded)
             if result is None:
                 return result
@@ -148,10 +157,11 @@ class CommandsPathCodec(Codec):
     def _encode_command(self, values: cabc.Mapping[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
 
-    def encode(self, data: dict) -> dict:
+    def encode(self, data: Obs) -> Obs:
         if self._commands_path is None or self._commands_path[0] not in data:
             return {}
         name, rest = self._commands_path[0], self._commands_path[1:]
+        assert isinstance(name, str)  # Validated in the constructor.
         return {name: tree.update_at(data[name], rest, lambda commands: [self._encode_command(c) for c in commands])}
 
     def _commands_path_args(self) -> dict[str, Any]:
@@ -178,18 +188,20 @@ def _meta_conflicts(left: dict, right: dict, prefix: str = '') -> list[str]:
 
 
 def _merged_meta(left: dict, right: dict) -> dict:
-    """Two codecs' metadata as one dict.
+    """Two codecs' metadata as one dict, with the ``NEEDS`` of both joined as a ``Sequential`` joins them.
 
-    A leaf both declare differently has no merged answer, so it raises rather than keeping one: the survivor
-    would describe a pipeline neither codec implements. Declare the composition as a single value instead.
+    Another leaf that both declare differently has no merged answer, so it raises: the survivor would describe a
+    pipeline that neither codec implements. Declare the composition as a single value instead.
     """
+    needs = joined_needs_entry(left, right)
+    left, right = ({key: value for key, value in meta.items() if key != policy_keys.NEEDS} for meta in (left, right))
     conflicts = _meta_conflicts(left, right)
     if conflicts:
         raise ValueError(f'composed codecs disagree on metadata — {"; ".join(sorted(conflicts))}')
     result: dict[str, Any] = {}
     merge_dicts(result, left)
     merge_dicts(result, right)
-    return result
+    return result | needs
 
 
 class _ComposedCodec(Codec):
@@ -221,6 +233,10 @@ class _ComposedCodec(Codec):
             )
         return _merged_meta(left, right)
 
+    @property
+    def _encode_depends_on_previous(self):
+        return self._left._encode_depends_on_previous or self._right._encode_depends_on_previous
+
     def to_spec(self):
         return {SEQ: [self._left.to_spec(), self._right.to_spec()]}
 
@@ -245,6 +261,10 @@ class _ParallelCodec(Codec):
     @property
     def meta(self):
         return _merged_meta(self._left.meta, self._right.meta)
+
+    @property
+    def _encode_depends_on_previous(self):
+        return self._left._encode_depends_on_previous or self._right._encode_depends_on_previous
 
     def to_spec(self):
         return {PAR: [self._left.to_spec(), self._right.to_spec()]}

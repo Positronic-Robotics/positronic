@@ -51,10 +51,11 @@ def _check_task_list(conn: EnvConnection, task: str) -> int:
     return params[robodojo_keys.STEP_LIMIT]
 
 
-def _check_reset(conn: EnvConnection, token: dict[str, Any]) -> dict[str, Any]:
-    """Reset to ``token`` and assert the frame: three camera frames, six joints and a grip per arm, and the goal."""
+def _check_reset(conn: EnvConnection, token: dict[str, Any], draw: dict[str, Any]) -> dict[str, Any]:
+    """Reset to ``draw`` in the scene ``token`` and assert the frame: three camera frames, six joints and a grip per
+    arm, and the goal."""
     frame_shape, arm_joints = (480, 640, 3), 6
-    frame = conn.reset(token)
+    frame = conn.reset(token, draw)
     obs = frame[protocol.FRAME_OBS]
     for camera in CAMERAS.values():
         shape = np.asarray(obs[camera]).shape
@@ -75,9 +76,9 @@ def _hold() -> dict[str, dict[str, Any]]:
     return {arm: {protocol.COMMAND_TYPE: protocol.HOLD} for arm in robodojo_keys.ARMS}
 
 
-def _check_episode_end(conn: EnvConnection, token: dict[str, Any], step_limit: int) -> None:
+def _check_episode_end(conn: EnvConnection, token: dict[str, Any], draw: dict[str, Any], step_limit: int) -> None:
     """Hold both arms with open grippers: the episode ends at the step limit, with no success and no fault."""
-    _check_reset(conn, token)
+    _check_reset(conn, token, draw)
     start = time.monotonic()
     steps, result = 0, {protocol.FRAME_DONE: False}
     while not result[protocol.FRAME_DONE] and steps < step_limit:
@@ -101,14 +102,14 @@ def _settle(conn: EnvConnection, commands: dict[str, dict[str, Any]], grip: floa
     return result[protocol.FRAME_OBS]
 
 
-def _check_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
+def _check_commands(conn: EnvConnection, token: dict[str, Any], draw: dict[str, Any]) -> None:
     """Move the first joint of each arm, and close and open both grippers: the measured state follows each command."""
     # The offset of the first joint of each arm in the joint pass, and how close the joint must come to its target.
     joint_offset = 0.1  # rad
     joint_tol = 0.02  # rad
     # How much more closed the gripper of each arm must measure after a close command than after an open command.
     grip_travel = 0.5
-    start = _check_reset(conn, token)
+    start = _check_reset(conn, token, draw)
     targets = {}
     for arm in robodojo_keys.ARMS:
         targets[arm] = _joints(start, arm).copy()
@@ -129,22 +130,15 @@ def _check_commands(conn: EnvConnection, token: dict[str, Any]) -> None:
         assert travel > grip_travel, f'the {arm} gripper closes by {travel:.2f} of its range, not by {grip_travel}'
 
 
-def _token(task: str, layout_set: int, layout: int) -> dict[str, Any]:
-    return {
-        robodojo_keys.TOKEN_TASK: task,
-        robodojo_keys.TOKEN_LAYOUT_SET: layout_set,
-        robodojo_keys.TOKEN_LAYOUT: layout,
-    }
-
-
 def run(task: str, layout_set: int, layout: int) -> None:
-    token = _token(task, layout_set, layout)
+    token = {robodojo_keys.TOKEN_TASK: task, robodojo_keys.TOKEN_LAYOUT_SET: layout_set}
+    draw = {robodojo_keys.DRAW_LAYOUT: layout}
     with serve_robodojo() as (host, port):
         conn = EnvConnection(host, port)
         try:
             step_limit = _check_task_list(conn, task)
-            _check_episode_end(conn, token, step_limit)
-            _check_commands(conn, token)
+            _check_episode_end(conn, token, draw, step_limit)
+            _check_commands(conn, token, draw)
         finally:
             conn.close()
 

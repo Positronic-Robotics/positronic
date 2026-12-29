@@ -17,8 +17,8 @@ merge base with `main` as git data, and parses the Python files with `ast`. It d
   subclass in the same file at the merge base is not new. A subclass that moves to another file with the same
   name and the same root is not new either, unless it moves out of an exempt path. A base that is not a name,
   such as a call, is not followed.
-- **A guarded file changes.** The path matches a glob in `guarded_paths`, such as `pimm/*`. The check's own
-  files are in this list, so a change that weakens the check needs an approval too.
+- **A guarded file changes.** `guarded_paths` covers `pimm/*` and all of `positronic/policy/base.py`, including
+  type aliases, private helpers and documentation. The check's own files are guarded too.
 - **A file is added under `positronic/policy/` or `pimm/`.** This includes nested directories, examples, docs
   and files moved to a new path. Test exemptions apply to both directories.
 - **A Python file does not parse.** The check cannot read it, so an API owner must.

@@ -4,6 +4,7 @@ import os
 import platform
 import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -18,6 +19,7 @@ import numpy as np
 import pos3
 import psutil
 import yaml
+from positronic_model_server import termination
 from positronic_model_server.store_profile import write_store_profile
 
 from positronic import __file__ as pkg_init_file
@@ -175,6 +177,18 @@ def package_assets_path(relative_path: str) -> str:
     return str(pdg_dir / relative_path)
 
 
+def run_and_pass_sigterm(command: Sequence[str], timeout: float | None = None, **popen_args: Any) -> None:
+    """``subprocess.run`` with ``check=True``, where SIGTERM ends the command first and then this process."""
+    with subprocess.Popen(command, **popen_args) as proc, termination.sigterm_calls(proc.terminate):
+        try:
+            status = proc.wait(timeout)
+        except BaseException:  # As ``subprocess.run`` does on Ctrl-C and at the timeout.
+            proc.kill()
+            raise
+    if status:
+        raise subprocess.CalledProcessError(status, command)
+
+
 def find_uv_lock(start_dir: Path) -> Path | None:
     """Find uv.lock file in the given directory or its parent directories.
 
@@ -268,12 +282,24 @@ def _environment(add_uv_lock: bool) -> dict:
 
 # Run metadata blanks the value of a command-line flag, or of a quoted literal in a diff line, when the name holds
 # one of these words: `--policy.headers.Modal-Key=...`, `--policy.api_key ...`, `API_TOKEN = "..."`.
+# `redact_secrets` blanks the value of a dict key in the same way.
 _SECRET_WORDS = frozenset({'headers', 'token', 'key', 'password'})
 REDACTED = '<redacted>'
 
 
 def _names_a_secret(name: str) -> bool:
     return not _SECRET_WORDS.isdisjoint(re.split(r'[._-]', name.lower()))
+
+
+def redact_secrets(data: Any) -> Any:
+    """``data`` with `REDACTED` as the value of each key that names a secret, in each dict and list at any depth."""
+    if isinstance(data, dict):
+        return {
+            k: REDACTED if isinstance(k, str) and _names_a_secret(k) else redact_secrets(v) for k, v in data.items()
+        }
+    if isinstance(data, list):
+        return [redact_secrets(v) for v in data]
+    return data
 
 
 def _redact_command(argv: Sequence[str]) -> list[str]:

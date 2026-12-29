@@ -10,6 +10,9 @@ from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.policy.codecs import ACTION
+from positronic.policy.codecs.tests.stated_cameras import check_presets
+from positronic.policy.needs import stated_needs
+from positronic.vendors.dreamzero import codecs, roboarena
 from positronic.vendors.dreamzero.codecs import DreamZeroActionCodec, DreamZeroObservationCodec
 
 
@@ -23,6 +26,25 @@ def test_training_actions_align_on_the_recording_clock(timeline):
     action = codec.training_encoder(episode)[ACTION]
     assert list(action.timestamps(timeline)) == [100, 200, 300]
     np.testing.assert_array_equal(action.values(), [[1, 2, 0], [1, 2, 1], [3, 4, 1]])
+
+
+def test_an_action_decodes_to_a_joint_target_and_a_grip():
+    codec = DreamZeroActionCodec(keys.TARGET_JOINTS, keys.TARGET_GRIP, num_joints=2)
+
+    decoded = codec.decode({ACTION: np.array([0.1, -0.2, 1.0], dtype=np.float32)})
+
+    np.testing.assert_allclose(decoded[keys.ROBOT_COMMAND].positions, [0.1, -0.2])
+    assert decoded[keys.TARGET_GRIP] == 1.0
+
+
+@pytest.mark.parametrize(
+    'action', [[0.1, -0.2], [0.1, -0.2, 1.0, 0.5], [np.nan, -0.2, 1.0]], ids=['short', 'long', 'not finite']
+)
+def test_an_action_that_is_not_two_finite_joints_and_a_grip_is_refused(action: list[float]):
+    codec = DreamZeroActionCodec(keys.TARGET_JOINTS, keys.TARGET_GRIP, num_joints=2)
+
+    with pytest.raises(ValueError):
+        codec.decode({ACTION: np.array(action, dtype=np.float32)})
 
 
 class TestDreamZeroObservationCodec:
@@ -76,8 +98,18 @@ class TestDreamZeroObservationCodec:
             result['observation/exterior_image_1_left'], result['observation/exterior_image_0_left']
         )
 
-    def test_meta(self):
-        assert DreamZeroObservationCodec().meta == {}
+    def test_meta_states_each_camera_once_as_needs(self):
+        codec = DreamZeroObservationCodec(exterior_camera_2=keys.EXTERIOR_IMAGE_2)
+
+        assert stated_needs(DreamZeroObservationCodec().meta).observations == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
+        assert stated_needs(codec.meta).observations == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
+
+    def test_a_missing_camera_still_encodes_as_a_black_frame(self, sample_inputs):
+        del sample_inputs[keys.WRIST_IMAGE]
+
+        result = DreamZeroObservationCodec().encode(sample_inputs)
+
+        assert not result[roboarena.WRIST_IMAGE].any()
 
     def test_custom_camera_keys(self, sample_inputs):
         sample_inputs['cam1'] = sample_inputs.pop(keys.WRIST_IMAGE)
@@ -98,3 +130,7 @@ class TestDreamZeroObservationCodec:
         result = codec.encode(sample_inputs)
 
         assert result['observation/wrist_image_left'].shape == (176, 320, 3)
+
+
+def test_each_preset_states_each_camera_that_its_encoding_reads():
+    check_presets(codecs)

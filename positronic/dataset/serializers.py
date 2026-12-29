@@ -5,6 +5,7 @@ import numpy as np
 
 import pimm
 from positronic import geom, keys
+from positronic.drivers.camera import CameraFrame
 from positronic.drivers.roboarm import BoxSide, RobotStatus, Setpoint, State
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
@@ -45,8 +46,8 @@ class Serializers:
         return x.as_vector(geom.Rotation.Representation.QUAT)
 
     @staticmethod
-    def robot_state(state: State) -> dict[str, np.ndarray | RobotStatus | int | None]:
-        entries: dict[str, np.ndarray | RobotStatus | int | None] = {
+    def robot_state(state: State) -> dict[str, np.ndarray | RobotStatus | int | float | None]:
+        entries: dict[str, np.ndarray | RobotStatus | int | float | None] = {
             keys.STATUS_SUFFIX: state.status,
             keys.JOINTS_SUFFIX: state.q,
             keys.JOINT_VEL_SUFFIX: state.dq,
@@ -60,13 +61,27 @@ class Serializers:
                 keys.GUARD_DEEPEST_SUFFIX: np.array([guard.deepest[side] for side in BoxSide]),
                 keys.GUARD_COMMITTED_TARGET_SUFFIX: guard.committed_target,
             }
+        if (brake := state.joint_brake) is not None:
+            entries |= {
+                keys.JOINT_BRAKE_TICKS_SUFFIX: brake.braked_ticks,
+                keys.JOINT_BRAKE_CLAMPS_SUFFIX: brake.clamps,
+                keys.JOINT_BRAKE_MARGIN_SUFFIX: brake.margin,
+            }
+        if (counts := state.fault_counts) is not None:
+            entries[keys.FAULT_COUNTS_SUFFIX] = counts
         if (temperatures := state.motor_temperatures) is not None:
             entries |= {keys.MOTOR_TEMP_MOS_SUFFIX: temperatures.mos, keys.MOTOR_TEMP_ROTOR_SUFFIX: temperatures.rotor}
+        if (effort := state.gripper_effort) is not None:
+            entries[keys.GRIPPER_EFFORT_SUFFIX] = effort
         return entries
 
     @staticmethod
-    def setpoint(setpoint: Setpoint) -> dict[str, np.ndarray | float]:
-        return {keys.JOINTS_SUFFIX: setpoint.q, keys.GRIP_SUFFIX: setpoint.grip}
+    def setpoint(setpoint: Setpoint) -> dict[str, np.ndarray | float | bool]:
+        return {
+            keys.JOINTS_SUFFIX: setpoint.q,
+            keys.GRIP_SUFFIX: setpoint.grip,
+            keys.FROM_SERVO_SUFFIX: setpoint.from_servo,
+        }
 
     @staticmethod
     def _mode_entries(mode: ControlModeType) -> dict[str, np.ndarray | int]:
@@ -114,8 +129,11 @@ class Serializers:
         return Serializers.robot_command(value) if isinstance(value, CommandType) else value
 
     @staticmethod
-    def camera_images(data: pimm.shared_memory.NumpySMAdapter) -> np.ndarray:
-        """Extract array from NumpySMAdapter for storage."""
+    def camera_images(data: pimm.shared_memory.NumpySMAdapter) -> np.ndarray | dict[str, np.ndarray]:
+        """The image of a camera. A ``CameraFrame`` gives its primary output under the signal name, and each other
+        output under the key of that output."""
+        if isinstance(data, CameraFrame):
+            return {'': data.array, **{keys.output_suffix(name): output for name, output in data.outputs.items()}}
         return data.array
 
 

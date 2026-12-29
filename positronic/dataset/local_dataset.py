@@ -22,6 +22,7 @@ import numpy as np
 import pos3
 from eval_vocabulary.episode import META_FILE, SIGNAL_FILE_SUFFIX, STATIC_FILE
 
+from positronic.keys import FRAMES_INDEX_SUFFIX
 from positronic.utils.git import get_package_git_state
 from positronic.utils.lazy import LazyDict
 
@@ -180,7 +181,7 @@ class DiskEpisodeWriter(EpisodeWriter):
 
     def _video_writer(self, signal_name: str) -> VideoSignalWriter:
         video_path = self._path / f'{signal_name}.mp4'
-        frames_index = self._path / f'{signal_name}.frames{SIGNAL_FILE_SUFFIX}'
+        frames_index = self._path / f'{signal_name}{FRAMES_INDEX_SUFFIX}{SIGNAL_FILE_SUFFIX}'
         return VideoSignalWriter(video_path, frames_index, self._video_encoder)
 
     def append(self, signal_name: str, data: Any, timestamps: Time) -> None:
@@ -201,6 +202,9 @@ class DiskEpisodeWriter(EpisodeWriter):
         if signal_name in self._writers:
             self._writers[signal_name].append(data, timestamps)
             return
+        # Each signal is a file of the episode directory.
+        if Path(signal_name).name != signal_name:
+            raise ValueError(f"Signal name '{signal_name}' is not a file name")
 
         writer = self._waiting.pop(signal_name, None)
         if writer is not None and not (self._is_video_frame(data) and data.shape[:2] == writer.frame_size):
@@ -347,7 +351,7 @@ class DiskEpisode(Episode):
         used_names: set[str] = set()
         for video_file in self._dir.glob('*.mp4'):
             name = video_file.stem
-            frames_idx = self._dir / f'{name}.frames{SIGNAL_FILE_SUFFIX}'
+            frames_idx = self._dir / f'{name}{FRAMES_INDEX_SUFFIX}{SIGNAL_FILE_SUFFIX}'
             if not frames_idx.exists():
                 raise ValueError(f'Video file {video_file} has no frames index {frames_idx}')
             self._signal_factories[name] = partial(VideoSignal, video_file, frames_idx)
@@ -355,7 +359,7 @@ class DiskEpisode(Episode):
 
         for file in self._dir.glob(f'*{SIGNAL_FILE_SUFFIX}'):
             fname = file.name
-            if fname.endswith(f'.frames{SIGNAL_FILE_SUFFIX}'):
+            if fname.endswith(f'{FRAMES_INDEX_SUFFIX}{SIGNAL_FILE_SUFFIX}'):
                 continue
             key = fname[: -len(SIGNAL_FILE_SUFFIX)]
             if key in used_names:
