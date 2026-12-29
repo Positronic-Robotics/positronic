@@ -11,6 +11,13 @@ from typing import Any
 import configuronic as cfn
 import numpy as np
 import pytest
+from eval_vocabulary.episode import (
+    ROBODOJO_CHECKS_SIGNAL,
+    ROBODOJO_COMMANDED_GRIP_SIGNAL,
+    ROBODOJO_OBJECT_POSE_SIGNAL,
+    ROBODOJO_PROCESS_SCORE_SIGNAL,
+    ROBODOJO_UNSTABLE_LAYOUT_FAULT,
+)
 
 import pimm
 from positronic import keys
@@ -269,6 +276,15 @@ def test_the_privileged_signals_reach_the_eval_from_the_served_env(served: None)
         assert privileged[robodojo_keys.CHECKS].value == {f'.{robodojo_keys.CHECKS_LEFT}': 2}
         assert privileged[robodojo_keys.PROCESS_SCORE].value == 15.0
         assert privileged[robodojo_keys.COMMANDED_GRIP].value == {'.left': 1.0, '.right': 0.25}
+
+
+def test_an_episode_records_the_names_that_a_scorer_reads():
+    signals = {ROBODOJO_PROCESS_SCORE_SIGNAL, ROBODOJO_CHECKS_SIGNAL, ROBODOJO_OBJECT_POSE_SIGNAL}
+
+    privileged = robodojo_cfg.benchmark.instantiate().privileged
+
+    assert privileged.keys() == signals | {ROBODOJO_COMMANDED_GRIP_SIGNAL}
+    assert robodojo_keys.FAULT_UNSTABLE_LAYOUT == ROBODOJO_UNSTABLE_LAYOUT_FAULT
 
 
 def test_the_embodiment_drives_both_arms_with_a_grip_each_and_reads_the_three_cameras():
