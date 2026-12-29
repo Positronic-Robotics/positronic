@@ -1,7 +1,7 @@
 import io
 import json
 import threading
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from itertools import pairwise
@@ -30,7 +30,7 @@ from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
 from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import InferenceCharge
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, PolicyEnd, Sample, Step
+from positronic.policy.base import Obs, PolicyEnd, PolicyRun, Sample, Step
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.tests.fakes import start_policy
@@ -83,7 +83,7 @@ def model(monkeypatch):
 
 @dataclass
 class _Episode:
-    run: Generator[Step, Obs, PolicyEnd]
+    run: PolicyRun
     runtime: Executor
     clock: VirtualClock
     statics: dict[str, Any]

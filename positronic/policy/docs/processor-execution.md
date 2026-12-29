@@ -20,9 +20,14 @@ nothing when called inline. The choice to keep acting belongs to the policy. Acc
 
 ### One run owns one history
 
-A processor defines a computation. Its generator holds the state of one run. A policy is a processor with a
-particular contract: it receives observations, yields a step or a wait condition and returns a `PolicyEnd`.
-A server can serve a processor without knowing what a robot command or a policy step is.
+A `Processor` defines a reusable computation. Each `ProcessorRun` has its own signature and history. A policy
+is a processor with a particular contract: it receives observations, yields a step or a wait condition and
+returns a `PolicyEnd`. A server can serve a processor without knowing what a robot command or a policy step is.
+
+`Processor.run()` returns a native generator. A parent can delegate the whole computation, including its
+signature, exceptions, cleanup and final result, with `return (yield from child.run(...))`. A parent that
+controls its child's inputs or timing [prepares](../base.py) the generator instead. Python starts `yield from`
+with `next()`, which would send `None` to a primed generator. `run.delegate(obs)` supplies the actual input.
 
 > The only way to observe or change a run's private state is to resume it. Two resumptions of the same run
 > must never overlap.
@@ -60,18 +65,23 @@ The harness prepares one policy. It does not walk the policy tree to collect req
 Avoid reading signals no consumer needs. Recording and device safety can require signals independently of
 what the policy selects.
 
-A Python generator has one yield type for both phases. [Preparing a child](../base.py) lets the
-parent handle an optional `Signature` once and get a `Step` on each subsequent call, without splitting the child's
-locals across two methods. This parent offers all its mapped inputs to a child with no signature:
+The first yield declares the signature and receives the first observation in the same lexical scope. A
+parent can inspect a signature and exit without sending an observation. Preparation can itself require
+opening a remote session. Initialization after the first yield can delay the first decision but does not
+change the observation snapshot.
+
+This parent offers all its mapped inputs to a child with no signature. It catches `StopIteration` only at
+the child resumption: if it escaped the parent generator, Python would turn it into a `RuntimeError`.
 
 ```python
 sources = {keys.JOINTS: position_signal}
-with prepare(child()) as (signature, run):
-    inputs = sources.keys() if signature is None else signature.resolve(sources)
+with prepare(child.run(runtime)) as run:
+    inputs = sources.keys() if run.signature is None else run.signature.resolve(sources)
     obs = yield
     while True:
+        child_obs = {name: obs[sources[name]] for name in inputs}
         try:
-            step = run.send({name: obs[sources[name]] for name in inputs})
+            step = run.send(child_obs)
         except StopIteration as end:
             return end.value
         obs = yield step
@@ -294,8 +304,19 @@ def wait_for(answer, obs):
 
 `result, obs = yield from wait_for(model.send(obs), obs)` with an asynchronous model suspends the caller,
 not the whole stack. A parent can still play a trajectory.
-Delegating to a child that emits commands until it returns has the same shape: forward its steps and return
-its result with the observation it ended on. The next computation can use that observation immediately.
+Delegation has the same shape. A parent can prepare both children and check their requirements before
+either acts, then decide when to switch using ordinary Python control flow:
+
+```python
+result, obs = yield from approach.delegate(obs)
+if result is not PolicyEnd.COMPLETE:
+    return result
+result, obs = yield from grasp.delegate(obs)
+return result
+```
+
+The observation on which `approach` finishes is the first input to `grasp`, even if `approach` finished
+without emitting a step. Each child receives its own first input, not a second priming request.
 
 > A child says when it can make progress. Its parent decides what to do until then.
 
@@ -322,7 +343,7 @@ This case is different from asking for a **new observation**, a deadline on the 
 or an unsolicited command after a reply. A local wake supplies none of those.
 
 **Open experiment:** does a wake resume a continuation with no input, or deliver a new observation? A server
-can keep the request in its generator locals and resume with `next(run)` after the answer becomes visible.
+can keep the request in its generator locals and resume with `next(generator)` after the answer becomes visible.
 For a policy, compare that with the fresh observation in `wait_for` above. A player may need to know which
 waypoint is due now even when a child only needs its answer. Do not make the cause of a wake implicitly
 select the input type: a deadline and an answer can coincide.
@@ -412,7 +433,7 @@ removing the `Runtime` argument. Keep the public signature change separate from 
 6. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
    charge the whole outer call. Test overlap, missed deadlines and environment termination with controlled clocks.
 7. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Replace global
-   `has_ready_answers()` checks with each child's declared interests. Add waiting and delegation helpers.
+   `has_ready_answers()` checks with each child's declared interests. Add waiting helpers and test waits through delegated runs.
 8. **Execution.** Bind workers to `Async`, move submission out of ordinary processors and test ordering,
    admission, cancellation and draining. Remove the remaining `Runtime` arguments separately.
    Simplify telemetry: let `Async` own worker execution and `Remote` own the round trip. Rename

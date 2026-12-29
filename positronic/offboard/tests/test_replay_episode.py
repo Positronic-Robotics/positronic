@@ -21,7 +21,7 @@ from positronic.offboard.replay_episode import NOT_RECORDED, play
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Policy, PolicyCommandError, RemotePolicy, Sample
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Obs, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
+from positronic.policy.base import Answer, Obs, PolicyEnd, PolicyGenerator, QueueFull, Runtime, Step
 from positronic.policy.keys import OBS
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
@@ -126,7 +126,7 @@ class _Local(Policy):
     def meta(self) -> dict[str, Any]:
         return ee_frames_entry(self._frames) if self._frames else {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         self._open = True
         try:
             obs = yield
@@ -243,7 +243,7 @@ class _Prefetches(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         answer: Answer[None] | None = None
         obs = yield
         while True:
@@ -286,7 +286,7 @@ class _SubmitsAsItStarts(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         for _ in range(self._calls):
             runtime.submit(lambda: None)
             self.submitted += 1
@@ -328,7 +328,7 @@ class _FailsToStart(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         runtime.submit(self._call)
         assert self._call_started.wait(5)
         raise RuntimeError('the policy fails to start')
@@ -358,7 +358,7 @@ class _AsksToResumeLate(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         obs = yield
         while True:
             self.seen_joints.append(float(obs[keys.JOINTS][0]))
@@ -379,7 +379,7 @@ class _ReturnsNone(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         obs = yield
         obs = yield Step({}, obs[OBS.TIME_NS] + round(1e9 / FPS))
         not_an_end: Any = None
@@ -401,7 +401,7 @@ class _KeepsEachStep(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime) -> PolicyGenerator:
         obs = yield
         while True:
             self.seen.append((float(obs[keys.JOINTS][0]), float(obs[keys.GRIP])))
