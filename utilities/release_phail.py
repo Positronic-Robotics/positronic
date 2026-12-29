@@ -28,7 +28,6 @@ import configuronic as cfn
 import numpy as np
 import pos3
 from eval_vocabulary.outcome import SUCCESSFUL_ITEMS
-from eval_vocabulary.timeline import recording_timeline
 
 from pimm.logging import init_logging
 from positronic.cfg import analysis as analysis_cfg
@@ -108,9 +107,7 @@ def _check_dest_empty(dest: str, profile=None):
 def _duration(ep: Episode) -> float:
     if duration := ep.get(eval_keys.DURATION):
         return duration
-    timeline = recording_timeline(ep.timelines)
-    first, last = ep.bounds(timeline)
-    return (last - first) / 1e9
+    return analysis_cfg.recording_duration_s(ep)
 
 
 @cfn.config(dataset=analysis_cfg.phail_inference_prod_v1_0, force=False)

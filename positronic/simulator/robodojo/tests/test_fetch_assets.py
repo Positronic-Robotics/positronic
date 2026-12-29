@@ -55,7 +55,7 @@ def test_a_limit_under_another_error_waits_too():
 
 
 @pytest.mark.parametrize('error', [_HubError(404), ValueError('no response')])
-def test_any_other_error_fails_at_once(error):
+def test_any_other_error_fails_at_once(error: Exception):
     waits = []
 
     def call():
@@ -80,7 +80,7 @@ def test_a_limit_that_never_lifts_fails_after_the_last_attempt():
 def test_each_file_downloads_once_after_its_limit_lifts():
     downloaded, limited = [], {'Assets/b.usd'}
 
-    def download(name):
+    def download(name: str):
         if name in limited:
             limited.discard(name)
             raise _HubError(429, {'Retry-After': '0'})

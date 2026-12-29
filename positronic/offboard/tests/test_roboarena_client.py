@@ -10,7 +10,7 @@ from positronic_wire import wire
 from websockets.exceptions import ConnectionClosedError
 
 from positronic.offboard import roboarena
-from positronic.offboard.client import ConnectRetries
+from positronic.offboard.client import ConnectRetries, Reply
 from positronic.offboard.tests.conftest import FakeClock
 
 
@@ -194,6 +194,13 @@ def test_an_inference_with_no_connection_dials_one_and_keeps_it():
     connection.close.assert_not_called()
 
 
+def test_infer_reply_gives_the_answer_and_the_bytes_that_carried_it():
+    answer = serialize({'actions': [0.0] * 8})
+    connection = MagicMock(**{'recv.return_value': answer})
+
+    assert _client(connection).infer_reply({}) == Reply({'actions': [0.0] * 8}, answer)
+
+
 def test_a_reset_with_no_connection_dials_one_and_sends_the_keyed_reset():
     connection = MagicMock(**{'recv.side_effect': [_ANNOUNCEMENT, serialize({'ok': True})]})
     client = roboarena.RoboarenaClient('a-partner-host', 8000)
@@ -284,7 +291,7 @@ def test_readiness_raises_the_text_a_server_answers_in():
     """A backend that reports a failure is not a backend still starting, so a readiness poll does not retry it."""
     client = roboarena.RoboarenaClient('a-partner-host', 8000)
 
-    with patch('positronic_wire.roboarena.connected_socket'), patch('positronic_wire.roboarena.connect') as connect:
+    with patch('positronic_wire.roboarena.connected_socket_to'), patch('positronic_wire.roboarena.connect') as connect:
         connect.return_value.recv.return_value = 'CUDA out of memory'
         with pytest.raises(roboarena_wire.TextAnswer, match='CUDA out of memory'):
             client.probe()
@@ -293,7 +300,7 @@ def test_readiness_raises_the_text_a_server_answers_in():
 def test_a_peer_that_closes_before_announcing_is_not_ready():
     client = roboarena.RoboarenaClient('a-partner-host', 8000)
 
-    with patch('positronic_wire.roboarena.connected_socket'), patch('positronic_wire.roboarena.connect') as connect:
+    with patch('positronic_wire.roboarena.connected_socket_to'), patch('positronic_wire.roboarena.connect') as connect:
         connect.return_value.recv.side_effect = ConnectionClosedError(None, None)
         assert client.probe() is wire.Refusal.COLD
 

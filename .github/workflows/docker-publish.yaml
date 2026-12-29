@@ -23,13 +23,13 @@ jobs:
 
       - name: Free disk space
         run: |
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /opt/ghc
-          sudo rm -rf "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}/CodeQL"
-          sudo rm -rf "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}/node"
-          sudo rm -rf "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}/go"
-          sudo rm -rf /usr/lib/jvm
+          printf '%s\0' \
+            /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}/CodeQL" \
+            "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}/node" \
+            "${AGENT_TOOLSDIRECTORY:-/opt/hostedtoolcache}/go" \
+            /usr/lib/jvm \
+            | sudo xargs -0 -P 4 -n 1 rm -rf --
           sudo docker system prune -af || true
           df -h
 

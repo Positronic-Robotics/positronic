@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+
 import mujoco as mj
 import numpy as np
 import pyarrow.parquet as pq
@@ -30,6 +33,7 @@ from positronic.dataset.local_dataset import DiskEpisode, DiskEpisodeWriter
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.dataset.video import VideoSignal
 from positronic.drivers.recording import HARNESS_WALL, HARNESS_WORLD
+from positronic.tests.testing_sigterm import check_sigterm_ends_the_child, install_sleep
 
 
 @pytest.fixture(params=[RECORDED_TIME, RECEIVED_WORLD, HARNESS_WORLD])
@@ -264,3 +268,13 @@ def test_identical_trace_passes():
 def test_reference_capture_refuses_to_overwrite(tmp_path):
     with pytest.raises(FileExistsError):
         capture(reference_dir=str(tmp_path), output_dir='unused')
+
+
+def _run_an_episode(root: Path) -> None:
+    install_sleep(root / 'bin' / 'positronic')
+    sys.executable = str(root / 'bin' / 'python')
+    act_stack.run_episode('websocket', 'localhost', 8000, root / 'seed_4', seed=4, wall_timeout=3600.0)
+
+
+def test_sigterm_ends_the_eval_with_the_script(tmp_path):
+    check_sigterm_ends_the_child(_run_an_episode, tmp_path)

@@ -161,7 +161,7 @@ def test_a_move_to_joints_that_are_no_target_is_refused_rather_than_applied():
 
         answer = move(roboarm_command.JointPosition(np.full(7, float('nan'))))
 
-        with pytest.raises(ValueError, match='not a joint target'):
+        with pytest.raises(ValueError, match='not a finite position of 7 joints'):
             _answered(scheduler, answer, _turns(sim, 1.0)).result()
         drive_scheduler(scheduler, steps=_turns(sim, 0.5))
         np.testing.assert_allclose(state.value.q, home, atol=sim._MOVE_TOL)
@@ -383,6 +383,25 @@ def test_mujoco_grip_one_is_closed():
     assert snapshots['closed_grip'] > 0.9
     assert snapshots['opened'] > 0.035
     assert snapshots['opened_grip'] < 0.1
+
+
+def test_the_gripper_actuator_follows_a_streamed_grip_in_proportion():
+    sim = MujocoSim(MODEL, loaders=())
+    actuator = sim._gripper_actuator
+    closed, opened = sim.model.actuator(actuator).ctrlrange
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+    commanded = []
+
+    with pimm.World(virtual_time=True) as world:
+        target_grip = world.pair(sim.target_grip)
+        scheduler = world.start([sim])
+        for grip in sweep:
+            target_grip.emit(float(grip))
+            drive_scheduler(scheduler, steps=5)
+            commanded.append(sim.data.actuator(actuator).ctrl.item())
+
+    np.testing.assert_allclose(commanded, closed + (1.0 - sweep) * (opened - closed), rtol=0, atol=1e-6)
 
 
 # The return into reach after targets out of reach

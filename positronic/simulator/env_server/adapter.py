@@ -16,6 +16,7 @@ import numpy as np
 import pimm
 from positronic import geom, keys
 from positronic.drivers.roboarm import command as roboarm_command
+from positronic.drivers.roboarm import ik
 from positronic.simulator.env_server import protocol
 
 
@@ -28,14 +29,21 @@ class EnvAdapter(ABC):
 
     @abstractmethod
     def task_params(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """The env's own task records -> one trial params dict per task; the mirror of ``reset_token``."""
+        """The env's own task records -> one trial params dict per task; the mirror of the reset."""
 
     @abstractmethod
     def reset_token(self, params: dict[str, Any]) -> Any:
-        """The environment's reset token for the trial parameters.
+        """The scene of the trial parameters, as the environment's reset token.
 
+        It is a function of the eval's config and its arguments, so the trials of one scene give one token and their
+        slots can share a batch. What differs between those trials belongs in ``reset_draw``.
         Called at each trial start; clear any per-trial command state here.
         """
+
+    @abstractmethod
+    def reset_draw(self, params: dict[str, Any]) -> Any:
+        """What the trial alone draws in its scene, such as its episode index and its seed. ``None`` for an env that
+        reads no draw."""
 
     @property
     @abstractmethod
@@ -88,21 +96,16 @@ def _in_env_control_frame(cmd: Any, env_control_frame: geom.Transform3D, measure
 
     ``measured`` is the env's last measured pose in that frame, or None before the first observation.
     """
-    match cmd:
-        case roboarm_command.CartesianPosition(pose, mode):
-            return roboarm_command.CartesianPosition(pose=pose * env_control_frame, mode=mode)
-        case roboarm_command.CartesianDelta(delta, frame, mode):
-            env_frame = env_control_frame.inv * frame
-            if np.allclose(env_frame.as_matrix, np.eye(4)):
-                return roboarm_command.CartesianDelta(delta, env_frame, mode)
-            # The wire carries a delta only at the env frame, so compose it here at the pose the env measured.
-            # The env moves only when stepped, so that pose is where the arm is when the command applies.
-            if measured is None:
-                raise ValueError('a CartesianDelta outside the env control frame needs a measured pose first')
-            target = cmd.apply(measured * env_control_frame.inv)
-            return roboarm_command.CartesianPosition(pose=target * env_control_frame, mode=mode)
-        case _:
-            return cmd
+    if not isinstance(cmd, roboarm_command.CommandType):
+        return cmd
+    moved = ik.change_frame(cmd, env_control_frame)
+    if not isinstance(moved, roboarm_command.CartesianDelta) or np.allclose(moved.frame.as_matrix, np.eye(4)):
+        return moved
+    # The wire carries a delta only at the env frame, so compose it here at the pose the env measured.
+    # The env moves only when stepped, so that pose is where the arm is when the command applies.
+    if measured is None:
+        raise ValueError('a CartesianDelta outside the env control frame needs a measured pose first')
+    return roboarm_command.CartesianPosition(pose=moved.apply(measured), mode=moved.mode)
 
 
 def _wire_command(cmd: Any) -> dict[str, Any]:
@@ -148,8 +151,8 @@ class WireCommandAdapter(EnvAdapter):
     arrives. A joint delta becomes the absolute target ``q + delta`` at the measured joints and is held the same
     way, as the arm's driver holds it. A Cartesian delta fires once. All action *encoding* — how the tagged
     command becomes the env's native action — stays server-side with the env's own model. Subclasses implement
-    ``_reset_token`` (the base clears the per-trial command state around it) and keep the task, observation and
-    terminal mappings to themselves.
+    ``_reset_token`` (the base clears the per-trial command state around it) and keep the draw and the task, observation
+    and terminal mappings to themselves.
     """
 
     def __init__(

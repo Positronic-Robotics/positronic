@@ -3,7 +3,7 @@
 This module must work in RoboDojo's own interpreter without Positronic installed. It imports no RoboDojo module:
 ``serve.py`` builds RoboDojo's ``EvalEnv`` and gives this env a builder.
 
-The env drives the ``EvalEnv`` as RoboDojo's own eval client does. A reset runs ``EvalEnv.reset`` on the token's
+The env drives the ``EvalEnv`` as RoboDojo's own eval client does. A reset runs ``EvalEnv.reset`` on the draw's
 layout, and then the hooks that RoboDojo's ``run_eval`` runs before the first action. A step is one
 ``take_action_batch``: RoboDojo moves each arm to its joint target over one control period and checks the task. The
 episode ends at RoboDojo's own verdict: the task succeeds, the episode reaches the task's step limit, or RoboDojo marks
@@ -131,7 +131,7 @@ class RobodojoEnv(EnvProtocol):
         return float(self._native.obs_manager.collect_interval * self._native.dt)
 
     @telemetry.traced(telemetry.SPAN_ENV_RESET)
-    def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
+    def reset(self, token: dict[str, Any], draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         # The key of the text that the layout draws, in a RoboDojo observation.
         instruction = 'instruction'
         native = self._native_env(token[keys.TOKEN_TASK], int(token[keys.TOKEN_LAYOUT_SET]))
@@ -140,7 +140,7 @@ class RobodojoEnv(EnvProtocol):
             native.close()
         self._fault = None
         try:
-            native.reset(seed=[int(token[keys.TOKEN_LAYOUT])])
+            native.reset(seed=[int(draws[self._ENV][keys.DRAW_LAYOUT])])
         except self._unstable_layout:
             self._fault = keys.FAULT_UNSTABLE_LAYOUT
         else:

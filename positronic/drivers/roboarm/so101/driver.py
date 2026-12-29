@@ -104,9 +104,10 @@ class _Arm(DriverRun[roboarm_command.CommandType]):
         return self.kinematic.forward(self._norm_to_rad(q_norm)), q_norm[-1]
 
     def _ik(self, pose: geom.Transform3D) -> np.ndarray:
+        """The five arm joints, in radians, that put the tool at ``pose``."""
         q = self._norm_to_rad(self.q_norm).tolist()
         q[-1] = 0.0  # ignore gripper in ik
-        return self._rad_to_norm(self.kinematic.inverse(q, pose, n_iter=10))[:-1]
+        return self.kinematic.inverse(q, pose, n_iter=10)[:-1]
 
     def _arm_rad_to_norm(self, q_rad: np.ndarray) -> np.ndarray:
         """Normalize the five arm joints. ``_rad_to_norm`` spans the bus, whose last entry is the gripper."""
@@ -118,16 +119,14 @@ class _Arm(DriverRun[roboarm_command.CommandType]):
         # are position control, so `PositionControl` names the rule already running, and a named stiffness is
         # their gain registers.
         roboarm_command.require_native_mode(cmd, 'SO101')
-        match cmd:
-            case roboarm_command.CartesianPosition(pose):
-                return self._ik(pose)
-            case roboarm_command.CartesianDelta() as delta_cmd:
-                ee_pose, _ = self._forward_kinematics(self.q_norm)
-                return self._ik(delta_cmd.apply(ee_pose))
-            case roboarm_command.JointPosition(qpos):
-                return self._arm_rad_to_norm(np.asarray(qpos, dtype=np.float32))
-            case other:
-                raise ValueError(f'Unknown command: {other}')
+        q_rad = roboarm_command.joint_target(
+            cmd,
+            len(self._joint_limits) - 1,  # the bus's last entry is the gripper
+            start_q=None,
+            start_pose=lambda: self._forward_kinematics(self.q_norm)[0],
+            ik=self._ik,
+        )
+        return self._arm_rad_to_norm(q_rad)
 
     def _target_qpos(self, cmd: roboarm_command.CommandType) -> np.ndarray:
         """The setpoint ``cmd`` asks the arm to hold, clipped to the calibrated range the bus reports from."""

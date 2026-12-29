@@ -22,6 +22,17 @@ vs the index) — under pre-commit the rename is staged but not yet in HEAD, so 
 carries it. Rename detection fails open (empty map, every file compared under its own path) if the
 git calls fail.
 
+A change that turns a rule on in `[tool.basedpyright]` of `pyproject.toml` records every existing hit of
+that rule at once (CODE_RULES.md, grandfathered-violation: a gate landing on a codebase that already
+breaks it). Such a rule is exempt from the ratchet in that change only: the base config leaves it unset
+or off, the working config turns it on, and the base baseline holds no entry of its code. The exemption
+covers only files that exist at the base and that the change leaves unchanged, so a file the change adds
+or edits lands clean. From the next change on, the base config names the rule, so its count can only
+shrink.
+
+Residual: a change that names a rule the type-check mode already reports, with no base entries, also
+gains the exemption. The `pyproject.toml` diff shows that rule to the reviewer.
+
 Residual: a swap WITHIN the same code — resolving one `reportReturnType` while introducing a different
 `reportReturnType` in the same file — leaves the multiset identical and cannot be caught by a static
 baseline diff (entries re-anchor by column, so there is no stable position identity). Distinguishing
@@ -40,10 +51,14 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from collections import Counter
+from collections.abc import Mapping
 from typing import Any
 
 BASELINE_PATH = '.basedpyright/baseline.json'
+PYPROJECT_PATH = 'pyproject.toml'
+_OFF_LEVELS = (False, 'none')
 
 
 def _norm(path: str) -> str:
@@ -73,6 +88,21 @@ def grown_files(base: Any, current: Any, rename_map: dict[str, str] | None = Non
             if cur_n > base_codes[code]:
                 grown.append((path, code, base_codes[code], cur_n))
     return grown
+
+
+def newly_enabled_codes(
+    base_settings: Mapping[str, object], current_settings: Mapping[str, object], base: Any
+) -> set[str]:
+    """Return the rules that the working config turns on and that have no entry in the base baseline."""
+    base_codes = {code for counts in _code_counts(base).values() for code in counts}
+    return {
+        rule
+        for rule, level in current_settings.items()
+        if rule.startswith('report')
+        and level not in _OFF_LEVELS
+        and base_settings.get(rule, False) in _OFF_LEVELS
+        and rule not in base_codes
+    }
 
 
 def resolve_base_ref(arg: str | None, env: str | None) -> str:
@@ -110,6 +140,15 @@ def build_rename_map(base: str) -> dict[str, str]:
     return {**committed, **staged}
 
 
+def unchanged_paths(base: str) -> set[str]:
+    """Return the files at `base` that the working tree still holds unchanged; empty if git fails."""
+    base_files = _run_git('ls-tree', '-r', '--name-only', base)
+    changed = _run_git('diff', '--name-only', '--no-renames', base)
+    if base_files is None or changed is None:
+        return set()
+    return set(base_files.splitlines()) - set(changed.splitlines())
+
+
 def _run_git(*args: str) -> str | None:
     try:
         r = subprocess.run(['git', *args], capture_output=True, text=True, timeout=10)
@@ -144,6 +183,20 @@ def _load_working_baseline() -> Any | None:
         return None
 
 
+def _basedpyright_settings(raw: str) -> dict[str, object]:
+    return tomllib.loads(raw).get('tool', {}).get('basedpyright', {})
+
+
+def _load_base_settings(base: str) -> dict[str, object] | None:
+    raw = _run_git('show', f'{base}:{PYPROJECT_PATH}')
+    return None if raw is None else _basedpyright_settings(raw)
+
+
+def _load_working_settings() -> dict[str, object]:
+    with open(PYPROJECT_PATH, encoding='utf-8') as f:
+        return _basedpyright_settings(f.read())
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description='Fail if any basedpyright baseline file grew vs the base ref.')
     parser.add_argument('--base', default=None, help='base ref to diff against (else $RATCHET_BASE, else origin/main)')
@@ -169,7 +222,23 @@ def main(argv: list[str]) -> int:
         print(f'{base} — the ratchet cannot run; restore or fix the baseline instead of removing it.', file=sys.stderr)
         return 1
 
-    grown = grown_files(base_baseline, current_baseline, build_rename_map(base))
+    base_settings = _load_base_settings(base)
+    if base_settings is None:
+        print(f'baseline-ratchet: could not read {PYPROJECT_PATH} at {base}; no rule is exempt', file=sys.stderr)
+        exempt = set()
+    else:
+        exempt = newly_enabled_codes(base_settings, _load_working_settings(), base_baseline)
+    if exempt:
+        print(
+            f'baseline-ratchet: this change turns on {sorted(exempt)}; their entries in unchanged files are exempt',
+            file=sys.stderr,
+        )
+    unchanged = unchanged_paths(base) if exempt else set()
+    grown = [
+        (path, code, base_n, cur_n)
+        for path, code, base_n, cur_n in grown_files(base_baseline, current_baseline, build_rename_map(base))
+        if code not in exempt or path not in unchanged
+    ]
     if not grown:
         return 0
 

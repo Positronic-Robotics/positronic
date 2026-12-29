@@ -15,6 +15,7 @@ from positronic.eval import InferenceCharge
 from positronic.policy import spec
 from positronic.policy.codecs import Codec
 from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.tests.fakes import start_policy
 from positronic.vendors.dreamzero.serving import recipe, server
 from positronic.vendors.dreamzero.serving.keys import (
     ACTION_GRIP,
@@ -29,15 +30,16 @@ from positronic.vendors.dreamzero.serving.server import DreamZeroModel
 
 
 class NativePolicy:
-    def __init__(self):
+    def __init__(self, grip: float = 1.0):
         self.observations = []
         self.resets = 0
+        self.grip = grip
 
     def predict(self, observation):
         self.observations.append(observation)
         return {
             ACTION_JOINTS: np.full((24, 7), len(self.observations) - 1, np.float32),
-            ACTION_GRIP: np.ones((24, 1), np.float32),
+            ACTION_GRIP: np.full((24, 1), self.grip, np.float32),
         }
 
     def reset(self):
@@ -145,27 +147,44 @@ def test_sessions_are_exclusive_and_restart_native_history():
     second.close()
 
 
-@pytest.mark.parametrize('mode', list(recipe.Mode))
-def test_client_recipe_builds_and_native_arrays_decode_to_commands(mode):
-    native = NativePolicy()
-    model = DreamZeroModel(native, width=3, height=2)
-    session = model.prepare_session({**model.parameters, 'mode': mode.value})
-    spec.from_spec(session.client_stack)
-    codec = spec.from_spec(recipe.inference(recipe.droid_cameras(), 3, 2, 90))
-    assert isinstance(codec, Codec)
-    raw = {
+def rig_observation():
+    """One observation as the rig hands it to the client stack."""
+    return {
         keys.JOINTS: np.arange(7),
         keys.GRIP: 0.5,
         keys.TASK: 'Put banana in bowl.',
         OBS_TIME_NS: 0,
         **{source: np.zeros((2, 3, 3), np.uint8) for source in recipe.droid_cameras().values()},
     }
-    encoded = serialization.deserialise(serialization.serialise(codec.encode(raw)))
-    decoded = codec.decode(session.infer(encoded))
+
+
+def decoded_commands(session):
+    """The commands that the declared codec decodes from `session`'s answer to `rig_observation`."""
+    codec = spec.from_spec(recipe.inference(recipe.droid_cameras(), 3, 2, 90))
+    assert isinstance(codec, Codec)
+    encoded = serialization.deserialise(serialization.serialise(codec.encode(rig_observation())))
+    return codec.decode(session.infer(encoded))
+
+
+@pytest.mark.parametrize('mode', list(recipe.Mode))
+def test_client_recipe_builds_and_native_arrays_decode_to_commands(mode):
+    native = NativePolicy()
+    model = DreamZeroModel(native, width=3, height=2)
+    session = model.prepare_session({**model.parameters, 'mode': mode.value})
+    spec.from_spec(session.client_stack)
+    decoded = decoded_commands(session)
     assert len(decoded) == 24
     np.testing.assert_array_equal(decoded[0][keys.ROBOT_COMMAND].positions, np.zeros(7))
     assert decoded[0][keys.TARGET_GRIP] == 1.0
     np.testing.assert_array_equal(native.observations[-1][JOINTS], np.arange(7).reshape(1, 7))
+
+
+@pytest.mark.parametrize(('grip', 'target'), [(0.7, 1.0), (0.5, 0.0), (0.2, 0.0)])
+def test_the_gripper_closes_above_half_and_opens_at_or_below_it(grip, target):
+    model = DreamZeroModel(NativePolicy(grip), width=3, height=2)
+    session = model.prepare_session(model.parameters)
+    assert {command[keys.TARGET_GRIP] for command in decoded_commands(session)} == {target}
+    session.close()
 
 
 @pytest.mark.parametrize(
@@ -239,7 +258,7 @@ def test_periodic_recipe_plays_commands_while_history_calls_return_none(mode):
     def round_trip(obs):
         return session.infer(serialization.deserialise(serialization.serialise(obs)))
 
-    run = runtime.start(spec.from_spec(session.client_stack), round_trip)
+    run = start_policy(runtime, spec.from_spec(session.client_stack), round_trip)
     obs = {
         keys.JOINTS: np.zeros(7),
         keys.GRIP: 0.0,

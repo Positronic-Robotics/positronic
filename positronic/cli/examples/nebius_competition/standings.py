@@ -9,7 +9,7 @@ ranks. With a slug, it prints every row of that leaderboard: place, display name
 leaderboard ranks by, and submission id.
 
 The platform is `--platform-url`, else POSITRONIC_PLATFORM_URL, else the one that
-`positronic account register` saved, as in `submit_sample.py`.
+`positronic account register` saved.
 
 The platform owns the set of leaderboards and evals. Read the names here; do not copy them from a document.
 """

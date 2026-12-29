@@ -1,4 +1,4 @@
-.PHONY: all build tag push clean prune help build-molmospaces tag-molmospaces push-molmospaces build-training tag-training push-training build-openpi-base push-openpi-base build-openpi tag-openpi push-openpi build-groot tag-groot push-groot build-dreamzero-base push-dreamzero-base build-dreamzero tag-dreamzero push-dreamzero build-robolab tag-robolab push-robolab nebius-login push-robolab-cr
+.PHONY: all build tag push clean prune help build-molmospaces tag-molmospaces push-molmospaces build-training tag-training push-training check-openpi-base-published build-openpi-base push-openpi-base build-openpi tag-openpi push-openpi build-groot tag-groot push-groot build-dreamzero-base push-dreamzero-base build-dreamzero tag-dreamzero push-dreamzero build-robolab tag-robolab push-robolab nebius-login push-robolab-cr
 
 IMAGE_NAME_TRAINING := positro/positronic
 IMAGE_NAME_OPENPI := positro/openpi
@@ -11,7 +11,7 @@ IMAGE_NAME_ROBOLAB := positro/robolab
 IMAGE_NAME_MOLMOSPACES := positro/molmospaces
 # One serving image per checkpoint, including weights and starting offline: positro/<name>.
 # Dockerfile.serve-<name> is the default path; vendor-local files override it. Not in `build` or `push`.
-SERVE_IMAGES := pi05-droid gr00t-n17-droid gr00t-n17-droid-rtc molmoact2-droid flux3-action cosmos3-nano dreamzero-droid
+SERVE_IMAGES := pi05-droid gr00t-n17-droid gr00t-n17-droid-rtc molmoact2-droid flux3-action cosmos3-nano dreamzero-droid spirit-v18-droid
 SERVE_DOCKERFILE_dreamzero-droid := ../positronic/vendors/dreamzero/Dockerfile.serve-droid
 
 VERSION := $(shell sed -n 's/^version = "\([^"]*\)"/\1/p' ../pyproject.toml | head -n 1)
@@ -59,6 +59,7 @@ help:
 	@echo "  make build-serve-<name>  Build a serving image: $(SERVE_IMAGES)"
 	@echo "  make build-serve-galaxea  Build the private Galaxea serving image (needs HF_TOKEN)"
 	@echo "  make build-serve-abc-dit  Build the private ABC-DiT serving image for yambox"
+	@echo "  make build-serve-ora  Build the private Ora serving image for two YAM arms"
 	@echo "  make build-openpi-base  Build positro/openpi-base from the openpi fork at OPENPI_REF"
 	@echo "  make build-molmospaces  Build the public MolmoSpaces eval image"
 	@echo "  make build           Build training, openpi and groot images"
@@ -92,6 +93,9 @@ OPENPI_BASE_BUILD = src="$$(mktemp -d)" && trap 'rm -rf "$$src"' EXIT && \
 	git -C "$$src" checkout -q FETCH_HEAD && \
 	docker buildx build --platform linux/amd64 --provenance=false --sbom=false -t $(TAG_OPENPI_BASE) $(1) \
 		-f "$$src/docker/Dockerfile.training.cloud" "$$src"
+
+check-openpi-base-published:
+	$(OPENPI_BASE_PUBLISHED)
 
 build-openpi-base:
 	$(OPENPI_BASE_PUBLISHED) || { $(call OPENPI_BASE_BUILD,--load); }
@@ -180,6 +184,13 @@ push-serve-galaxea: $(if $(filter $(NEBIUS_REGISTRY_HOST)/%,$(GALAXEA_REPO)),neb
 ABC_DIT_REPO ?= $(NEBIUS_REGISTRY)/abc-dit-yam
 $(eval $(call SERVE_IMAGE,abc-dit,$(ABC_DIT_REPO)))
 push-serve-abc-dit: $(if $(filter $(NEBIUS_REGISTRY_HOST)/%,$(ABC_DIT_REPO)),nebius-login)
+
+# Ora goes to the private registry, built and pushed by hand. It is not in SERVE_IMAGES. ORA_KERNELS is a directory of
+# the GPU kernels that an earlier start compiled (Dockerfile.serve-ora).
+ORA_REPO ?= $(NEBIUS_REGISTRY)/ora-yam
+SERVE_BUILD_FLAGS_ora := $(if $(ORA_KERNELS),--build-context kernels=$(ORA_KERNELS))
+$(eval $(call SERVE_IMAGE,ora,$(ORA_REPO)))
+push-serve-ora: $(if $(filter $(NEBIUS_REGISTRY_HOST)/%,$(ORA_REPO)),nebius-login)
 
 build: build-training build-openpi build-groot build-dreamzero build-robolab
 
