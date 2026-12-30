@@ -516,7 +516,6 @@ class _IdentityCodec(Codec):
     def _decode_single(self, data):
         return data
 
-    @property
     def meta(self):
         return {'codec': 'identity'}
 
@@ -1152,7 +1151,6 @@ class _Shift(Codec):
     def _decode_single(self, data: dict[str, Any]) -> dict[str, Any]:
         return {'x': data['x'] - self._by}
 
-    @property
     def meta(self) -> dict[str, Any]:
         return {self._name: self._by}
 

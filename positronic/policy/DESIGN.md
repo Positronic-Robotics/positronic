@@ -264,9 +264,9 @@ A neural policy is never just the model. Data transforms surround it —
 normalize, change frames, encode actions — the pre- and post-processing
 every ML pipeline has. Physical AI adds a second kind of part, one that
 works in time: decide when to call the model, execute the actions it
-returned, blend a late plan into the motion underway. The API gives each
-kind its own shape. A codec transforms data and does not see time. A
-processor can keep state in its run and use the episode clock.
+returned, blend a late plan into the motion underway. A codec is a processor
+that transforms observations and commands. The scheduler decides when to
+call the model and the player decides when to issue each command.
 
 Keeping these responsibilities separate lets a data transform serve different
 scheduling algorithms through the same interface. Their composition makes
@@ -429,8 +429,8 @@ PolicyRun = ProcessorRun[Obs, Step, PolicyEnd]
 ```
 
 At the start of an episode, `capabilities.observations` tells the policy which
-observations the rig can supply. The policy can choose a camera before the
-first frame arrives.
+observations the rig can supply. The policy can choose a camera and name it
+in its `Signature` before the first frame arrives.
 
 `policy.run(runtime, capabilities)` returns a native `PolicyGenerator`. Its first yield is a `Signature` or `None`.
 Each observation then produces a `Step` or ends the run with a `PolicyEnd`. Delegate the entire exchange
@@ -448,14 +448,16 @@ preserving outputs and the requested wake-up time.
 
 ### Preparing a child from its signature
 
-To drive a child, enter `with prepare(child.run(runtime, capabilities)) as run:`. Entry reads the first yield into
-`run.signature`. A bare `obs = yield` leaves input selection to the parent; `obs = yield Signature()`
-selects nothing. `run.signature.resolve(capabilities.observations)` selects the requested names the
-parent offers, without reading values. It raises if a required name is missing. The parent chooses
-which optional inputs to supply and how to produce them. The harness checks [declared needs](docs/needs.md) independently.
+To drive a child, enter `with prepare(child.run(runtime, capabilities)) as run:`.
+The child's first yield sets `run.signature` to its [input requirements](docs/needs.md).
+The parent must supply the required inputs and may withhold optional ones.
+A bare `obs = yield` leaves the choice to the parent. `obs = yield Signature()` asks for nothing.
+Use `Signature.remap` to translate a child’s inputs into the parent’s names and `Signature.merge`
+to combine the requirements of runs that share an observation.
 
-The prepared `PolicyRun` exposes the generator's `send`, `throw` and `close` methods. `run.send(obs)`
-returns a `Step` or raises `StopIteration` with the final `PolicyEnd` in `value`.
+The prepared `PolicyRun` exposes the generator's `send`, `throw` and `close` methods. The parent calls
+`run.send(select(obs, run.signature))` to pass only the requested inputs. The call returns a `Step` or
+raises `StopIteration` with the final `PolicyEnd` in `value`.
 
 To delegate after preparation, use `result, obs = yield from run.delegate(obs)`. This sends the current
 observation first, forwards steps, exceptions and closure, and returns the child's result together with the
@@ -601,18 +603,30 @@ class Hold(Policy):
 ### Composition and codecs
 
 ```python
-class Codec:
+class Codec(Processor[Obs, Any]):
     def capabilities(self, parent: Capabilities) -> Capabilities: ...
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None: ...
 
     def encode(self, data: Obs) -> Obs: ...
 
     # `data` may be a list of commands; the codec decodes each one.
     def decode(self, data: Any) -> Any: ...
 
-    def wrap(
-        self, function: Callable[[Obs], Any] | ProcessorRun[Obs, Any]
-    ) -> Callable[[Obs], Any] | ProcessorRun[Obs, Any]: ...
+    def run(
+        self, runtime: Runtime, capabilities: Capabilities, child: Processor[Obs, Any]
+    ) -> ProcessorGenerator[Obs, Any]: ...
+
+    def wrap(self, function: Callable[[Obs], Any]) -> Callable[[Obs], Any]: ...
 ```
+
+A codec translates names in both directions. `capabilities(parent)` tells the
+child which fields it can receive. `signature(parent, child)` tells the parent which
+fields the codec needs to produce them. If a codec renames `q` to `position`,
+the child can ask for `position` and the codec asks its parent for `q`.
+
+`Codec.run` checks the child’s requirements during preparation, then encodes observations and decodes commands.
+`Codec.wrap` does the same conversion around an ordinary function, wherever
+the caller runs it. Functions have no run signature.
 
 `encode` and the wrapped function receive read-only mappings, not private dictionaries. A codec can return
 its input or a lazy view of it. Materialize a dictionary only where needed, for example at serialization.
@@ -622,13 +636,11 @@ For example, in `Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20))`,
 `TrajectoryPlayer` starts the scheduler. The scheduler receives the inference
 function, with any codecs around it, as an ordinary callable.
 
-`Codec.capabilities` describes the observations the child can receive after
-encoding. Codecs compose with `|` for sequential conversion and `&` for parallel conversion.
+Codecs compose with `|` for sequential conversion and `&` for parallel conversion.
 `Sequential.meta()` flattens and combines component metadata, with later
 components winning on shared keys.
 
-Sequential closes the runs it creates. External dependencies remain owned by
-their caller. `Codec.wrap` does not take ownership of the inner run or callable it wraps.
+Each parent closes the runs it starts. External dependencies remain owned by their caller.
 
 ## Deferred, not to decide now
 
@@ -640,9 +652,6 @@ their caller. `Codec.wrap` does not take ownership of the inner run or callable 
 - Blended DAgger, a selector beside `Dagger` that mixes the commands of its children by a weight;
   [docs/blended-dagger.md](docs/blended-dagger.md) states the design and its open choices.
 - The shape of the robot description, and a server's ability to refuse one.
-- Source times for observations — whether the framework passes the
-  timestamp of each sensor value to the run. The pimm signals
-  already carry these timestamps.
 - The wall-time timeline across machines — the rig clock and the server
   clock differ, and the records from both must align. #528 tracks the
   clock problem in pimm.

@@ -14,7 +14,7 @@ from positronic import keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms.image import CropBox
 from positronic.drivers.roboarm.models import YAM_JOINTS
-from positronic.policy.base import Capabilities, Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import (
     Codec,
     FlipGrip,
@@ -98,6 +98,9 @@ class AbcModelInput(Codec):
             names.update((abc_dit.PREFIX_LENGTH, abc_dit.EXECUTED_ACTIONS))
         return Capabilities(frozenset(names))
 
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(required=(abc_dit.STATE, *CAMERAS), optional=(keys.TASK,))
+
     def encode(self, data: Obs) -> dict[str, Any]:
         task = data.get(keys.TASK, '')
         if task not in self._prompts:
@@ -115,7 +118,6 @@ class AbcModelInput(Codec):
     def decode(self, data: Any) -> Any:
         return data
 
-    @property
     def meta(self) -> dict[str, Any]:
         return {
             PROMPT_PREFIX_META: self._prompt_prefix,

@@ -169,9 +169,9 @@ def test_a_model_input_with_an_action_prefix_tells_the_server_the_prefix_and_the
 
     assert request[abc_dit.PREFIX_LENGTH] == 4
     assert request[abc_dit.EXECUTED_ACTIONS] == 16
-    assert codecs.AbcModelInput({}, action_prefix=prefix).meta[codecs.PREFIX_LENGTH_META] == 4
+    assert codecs.AbcModelInput({}, action_prefix=prefix).meta()[codecs.PREFIX_LENGTH_META] == 4
     assert abc_dit.PREFIX_LENGTH not in _encode(_obs())
-    assert codecs.AbcModelInput({}).meta[codecs.PREFIX_LENGTH_META] == 0
+    assert codecs.AbcModelInput({}).meta()[codecs.PREFIX_LENGTH_META] == 0
 
 
 @pytest.mark.parametrize(('length', 'executed'), [(0, 16), (8, 16), (4, 3), (7, 24), (True, 16), (4.0, 16), (4, 16.0)])
@@ -181,8 +181,8 @@ def test_an_action_prefix_the_checkpoint_did_not_train_on_or_that_overflows_a_ch
 
 
 def test_the_metadata_names_the_crop_boxes_the_prompt_prefix_and_the_prompts():
-    crops = codecs.multitask_200k(crops=codecs.YAMBOX_CROPS).meta[codecs.CROPS_META]
-    meta = codecs.AbcModelInput(codecs.MULTITASK_200K_PROMPTS).meta
+    crops = codecs.multitask_200k(crops=codecs.YAMBOX_CROPS).meta()[codecs.CROPS_META]
+    meta = codecs.AbcModelInput(codecs.MULTITASK_200K_PROMPTS).meta()
 
     assert crops[keys.EXTERIOR_IMAGE] == pytest.approx([4 / 15, 0.32, 5 / 6, 1.0])
     assert meta[codecs.PROMPT_PREFIX_META] == ''

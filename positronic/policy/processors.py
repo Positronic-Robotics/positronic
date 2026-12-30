@@ -5,12 +5,12 @@ locals hold its state. Control processors yield a ``Step`` with commands and the
 
 Describe a local stack without creating episode state::
 
-    from positronic.policy.base import prepare
+    from positronic.policy.base import prepare, select
     from positronic.policy.sequential import Sequential
 
     definition = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=20))
     with prepare(definition.run(runtime, capabilities, infer)) as run:
-        step = run.send(obs)
+        step = run.send(select(obs, run.signature))
 """
 
 from abc import ABC, abstractmethod
@@ -45,8 +45,10 @@ from positronic.policy.base import (
     PolicyGenerator,
     QueueFull,
     Runtime,
+    Signature,
     Step,
     prepare,
+    select,
 )
 from positronic.policy.codecs import UnpackSamples
 from positronic.policy.episode_log import ARRAY_KINDS
@@ -70,10 +72,10 @@ class EndOnField(Policy):
     @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, capabilities: Capabilities, child: Policy) -> PolicyGenerator:
         with prepare(child.run(runtime, capabilities)) as inner:
-            obs = yield inner.signature
+            obs = yield Signature.merge(capabilities, Signature(required=(OBS.TIME_NS,)), inner.signature)
             while True:
                 try:
-                    step = inner.send(obs)
+                    step = inner.send(select(obs, inner.signature))
                 except StopIteration as stop:
                     return stop.value
                 if step is not None and END in step.commands:
@@ -134,7 +136,7 @@ class HoldLatestCommands(Policy):
         span_name = telemetry.component_name(self) if self._synchronous else telemetry_keys.SPAN_POLICY_SUBMIT
         latest: Commands = {}
         pending: Answer[Sequence[Commands]] | None = None
-        obs = yield
+        obs = yield Signature(required=(OBS.TIME_NS,), optional=capabilities.observations)
         next_poll_ns = obs[OBS.TIME_NS]
         try:
             while True:
@@ -497,7 +499,12 @@ class TrajectoryPlayer(Policy):
             inner_resume_at_ns = 0
             recovering = False
             stats = self._Stats() if self._record_stats else None
-            obs = yield
+            optional = {policy_keys.REPLAN_NOW}
+            if self._replan_on_error:
+                optional.update(filter(keys.is_robot_status, capabilities.observations))
+            own = Signature(required=(OBS.TIME_NS,), optional=optional)
+            supplied = {} if self._plan_key is None else {self._plan_key: None}
+            obs = yield Signature.merge(capabilities, own, Signature.remap(inner.signature, supplied))
             while True:
                 now_ns = obs[OBS.TIME_NS]
                 planned = None
@@ -517,7 +524,8 @@ class TrajectoryPlayer(Policy):
                     or runtime.has_ready_answers()
                 ):
                     try:
-                        step = inner.send(self._with_plan(obs, plan, current_wp, now_ns))
+                        offered = self._with_plan(obs, plan, current_wp, now_ns)
+                        step = inner.send(select(offered, inner.signature))
                     except StopIteration as end:
                         return end.value
                     if step is None:
@@ -577,7 +585,9 @@ class Periodic(Policy):
     def run(self, runtime: Runtime, capabilities: Capabilities, child: Policy) -> PolicyGenerator:
         offered = Capabilities(capabilities.observations | {policy_keys.SAMPLE_INDEX, self._obs_time_key})
         with prepare(child.run(runtime, offered)) as inner:
-            obs = yield
+            own = Signature(required=OBS.TIME_KEYS, optional=(policy_keys.REPLAN_NOW,))
+            inputs = Signature.remap(inner.signature, {policy_keys.SAMPLE_INDEX: None, self._obs_time_key: None})
+            obs = yield Signature.merge(capabilities, own, inputs)
             origin_ns = next_sample_ns = obs[OBS.TIME_NS]
             period_ns = (1 / self._fps) * 1e9
             next_index = 0
@@ -598,7 +608,7 @@ class Periodic(Policy):
                         current[policy_keys.REPLAN_NOW] = obs[policy_keys.REPLAN_NOW]
                     inner_obs = OverlayMapping(sample, add=current)
                     try:
-                        result = inner.send(inner_obs)
+                        result = inner.send(select(inner_obs, inner.signature))
                     except StopIteration as end:
                         return end.value
                     if result is None:
@@ -925,7 +935,7 @@ class InferenceSchedule(Policy):
         previous: Trajectory | None = None
         skipped = 0
         replan = False
-        obs = yield
+        obs = yield Signature(required=(OBS.TIME_NS,), optional=capabilities.observations)
         try:
             while True:
                 now_ns = obs[OBS.TIME_NS]

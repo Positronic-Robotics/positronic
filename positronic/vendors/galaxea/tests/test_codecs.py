@@ -96,9 +96,9 @@ def test_camera_keys_are_configurable(observation):
 
 
 def test_the_droid_codec_states_the_cameras_that_it_reads_as_needs():
-    assert stated_needs(codecs.droid().meta).observations == (keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE)
+    assert stated_needs(codecs.droid().meta()).observations == (keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE)
     configured = codecs.droid(settings=codecs.DroidSettings(exterior_camera='front', wrist_camera='hand'))
-    assert stated_needs(configured.meta).observations == ('front', 'hand')
+    assert stated_needs(configured.meta()).observations == ('front', 'hand')
 
 
 @pytest.mark.parametrize('image', [np.zeros((2, 2), dtype=np.uint8), np.zeros((2, 2, 3)), np.zeros((0, 2, 3))])

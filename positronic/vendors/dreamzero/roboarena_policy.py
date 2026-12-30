@@ -110,7 +110,7 @@ def local_stack(config: Mapping[str, Any], binarize_grip: bool) -> Sequential:
         binarize_grip=(obs_keys.GRIP,) if binarize_grip else None, **{IMAGE_SIZE_OVERRIDE: image_size(config)}
     ).instantiate()
     return Sequential(
-        TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=codec.meta[ACTION_FPS]), UnpackSamples(), codec
+        TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=codec.meta()[ACTION_FPS]), UnpackSamples(), codec
     )
 
 

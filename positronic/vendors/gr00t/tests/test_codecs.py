@@ -43,7 +43,7 @@ def test_pose_conversion_preserves_droid_convention_and_tool_frame_metadata(conf
         encoded = codec.encode(inputs)[gr00t.STATE][gr00t.EE_POSE][0, 0]
         np.testing.assert_allclose(encoded, expected, atol=2e-7)
 
-    for meta in (codec.meta, recipes.droid(settings=settings).meta):
+    for meta in (codec.meta(), recipes.droid(settings=settings).meta):
         frame = models.parse_ee_frames(meta[roboarm_keys.EE_FRAMES])[keys.EE_POSE]
         assert frame.site == models.GRIPPER_SITE
         np.testing.assert_allclose(frame.offset.as_matrix, models.DROID_EE_FRAME.as_matrix, atol=1e-9)

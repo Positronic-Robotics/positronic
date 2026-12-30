@@ -27,19 +27,27 @@ CONTROL_DT = 'robodojo.control_dt'
 # The trial params that the eval config owns: the layout set (0, 1 or 2) and the layout in that set.
 LAYOUT_SET = 'robodojo.layout_set'
 LAYOUT = 'robodojo.layout'
+# The attempt that an episode of the trial starts with (``DRAW_ATTEMPT``).
+LAYOUT_ATTEMPT = 'robodojo.layout_attempt'
 
 # The fields of a reset token.
 TOKEN_TASK = 'task'
 TOKEN_LAYOUT_SET = 'layout_set'
-# The field of a reset draw.
+# The fields of a reset draw: the layout in the layout set, and the seed of RoboDojo's random choices in the episode.
 DRAW_LAYOUT = 'layout'
+DRAW_SEED = 'seed'
+# The number of the attempt that the reset starts with, from 1. A trial that runs a layout again counts on.
+DRAW_ATTEMPT = 'attempt'
 
 # The fault of an episode that RoboDojo finds unstable: at reset, the layout fails RoboDojo's stability check in each
 # attempt; after a step, the task marks the episode unstable. RoboDojo's own eval leaves such a layout out of its count.
 FAULT_UNSTABLE_LAYOUT = 'unstable_layout'
-# The field of a step result that counts the attempts of the reset: 1 for a layout that passes RoboDojo's stability
-# check at once.
+# The field of a step result that counts the attempts of the layout so far: 1 for a layout that passes RoboDojo's
+# stability check at once in the first episode of its trial.
 LAYOUT_ATTEMPTS = 'layout_attempts'
+# The most attempts of a layout in one trial. A reset that fails the stability check and an episode that the task marks
+# unstable use one attempt each. The env resets again, and the eval runs the episode again, up to this limit.
+MAX_LAYOUT_ATTEMPTS = 3
 
 # The privileged fields of an observation. The eval records each one, and the policy never gets them.
 # The pose of each object as RoboDojo's checks read it: ``.<object>`` -> [x, y, z, qw, qx, qy, qz] in the env frame.
@@ -61,8 +69,10 @@ CHECKS_TRIGGER_QUERY_TARGETS = 'trigger_query_targets'
 # RoboDojo's process score after the last step, from 0 to 100. At the end of an episode that RoboDojo ends, it is the
 # score of RoboDojo's own eval, which scores a failed episode as this score / 100.
 PROCESS_SCORE = 'process_score'
-# The last gripper command of each arm as RoboDojo reports it, 1 for open: ``.<arm>`` -> the value. The wire grip is
-# the measured closure.
+
+# The gripper command that RoboDojo last applied to each arm, 1 for open: ``.<arm>`` -> the value. RoboDojo limits a
+# command to a part of the range around the measured opening, and gives its policies the limited command as the state of
+# the gripper. The wire grip is the measured closure.
 COMMANDED_GRIP = 'commanded_grip'
 
 # RoboDojo's eval config of the dual ARX X5 robot, in its ``env_cfg`` directory.

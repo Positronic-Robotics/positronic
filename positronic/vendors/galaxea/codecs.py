@@ -8,7 +8,7 @@ import numpy as np
 
 from positronic import keys
 from positronic.cfg import codecs
-from positronic.policy.base import Capabilities, Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import (
     BinarizeGripInference,
     Codec,
@@ -89,6 +89,9 @@ class GalaxeaModelInput(Codec):
         return Capabilities(
             frozenset({protocol.IMAGES, protocol.STATE, protocol.TASK, protocol.FREQUENCY, protocol.EMBODIMENT_TYPE})
         )
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(required=(protocol.EXTERIOR_IMAGE, protocol.WRIST_IMAGE, JOINTS, GRIP, protocol.TASK))
 
     def encode(self, data: Obs) -> dict[str, Any]:
         grip = self._vector(data[GRIP], 1, GRIP)

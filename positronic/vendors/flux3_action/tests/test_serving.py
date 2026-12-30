@@ -344,8 +344,8 @@ def test_rtc_schedule_keeps_playing_during_next_prediction(rtc):
             assert release.wait(5)
         return session.infer(obs)
 
-    run = start_policy(runtime, spec.from_spec(session.client_stack), infer)
     obs = observation()
+    run = start_policy(runtime, spec.from_spec(session.client_stack), infer, offered=obs)
     try:
         run.send(obs)
         assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY

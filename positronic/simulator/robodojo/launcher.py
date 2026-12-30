@@ -5,12 +5,16 @@ The cuRobo install builds no CUDA extension, so the host needs only the driver, 
 positronic-free ``env_server`` modules are on the server's ``PYTHONPATH``; positronic is not importable there.
 """
 
+import argparse
 import os
 import subprocess
+import sys
 from collections.abc import Sequence
 from contextlib import AbstractContextManager
 from functools import partial
 from pathlib import Path
+
+from positronic_model_server import termination
 
 from positronic.simulator.env_server.launcher import (
     PYTHONPATH_ENV,
@@ -18,8 +22,10 @@ from positronic.simulator.env_server.launcher import (
     ensure_venv,
     serve_subprocess,
     setup_lock,
+    terminate,
     uv_pip_install,
 )
+from positronic.simulator.env_server.server import DEFAULT_JOIN_DEADLINE
 
 _ROBODOJO_CACHE = Path.home() / '.cache' / 'positronic' / 'robodojo'
 # The RoboDojo checkout. RoboDojo imports its packages from it, and its eval writes its run files under it.
@@ -32,7 +38,28 @@ _ROBODOJO_CONSTRAINTS = Path(__file__).parent / 'robodojo_constraints.txt'
 _ROBODOJO_OVERRIDES = Path(__file__).parent / 'robodojo_overrides.txt'
 _ASSETS_REPO = 'RoboDojo-Benchmark/RoboDojo'
 _ASSETS_REVISION = '7289160159f99f9a65d3dc56921b053e14676326'
+# The scenes, objects, robots and layouts; the dataset's demonstrations and checkpoints stay out.
+_ASSETS_FOLDER = 'Assets'
+# The files of the asset folder at the revision, as the fetch counts them.
+_ASSETS_FILES = 15018
 _FETCH_SCRIPT = Path(__file__).parent / 'fetch_assets.py'
+
+# Where huggingface_hub keeps its record of each file, in the directory that it downloads to. A record has the path of
+# its file in the repository, and this suffix.
+_HF_RECORDS_DIR = Path('.cache') / 'huggingface' / 'download'
+_HF_RECORD_SUFFIX = '.metadata'
+
+
+def _fetched_assets(src: Path) -> int:
+    """The number of files of the asset folder at the revision that a finished download put in ``src``."""
+    # huggingface_hub writes the record of a file, with the revision on its first line, after the file is in place.
+    records = src / _HF_RECORDS_DIR / _ASSETS_FOLDER
+    return sum(
+        1
+        for record in records.rglob(f'*{_HF_RECORD_SUFFIX}')
+        if record.read_text().split('\n', 1)[0] == _ASSETS_REVISION
+        and (src / _ASSETS_FOLDER / record.relative_to(records).with_suffix('')).is_file()
+    )
 
 
 def _install(src: Path) -> Path:
@@ -53,8 +80,6 @@ def _install(src: Path) -> Path:
     # The cuRobo install runs without build isolation, so its build tools must be in the venv.
     build_deps = ('setuptools', 'setuptools_scm', 'wheel')
     curobo_extra = 'cu12'
-    # The scenes, objects, robots and layouts; the dataset's demonstrations and checkpoints stay out.
-    assets = 'Assets'
     # Over Xet, each file asks the hub's API for a token, and the API limits an anonymous client to a few hundred
     # requests in 5 minutes. A plain HTTP download counts against a higher limit.
     hub_no_xet = {'HF_HUB_DISABLE_XET': '1'}
@@ -77,13 +102,21 @@ def _install(src: Path) -> Path:
     isaaclab = sorted(setup.parent for setup in (src / isaaclab_dir / 'source').glob('*/setup.py'))
     install([*pins, *(arg for package in isaaclab for arg in ('-e', str(package)))])
     install([*pins, '-e', f'{src / curobo_dir}[{curobo_extra}]', '--no-build-isolation'])
-    # RoboDojo's requirements hold ``huggingface_hub``, so its interpreter fetches the assets.
-    subprocess.run(
-        [str(python), str(_FETCH_SCRIPT), _ASSETS_REPO, _ASSETS_REVISION, assets, str(src)],
-        cwd=str(src),
-        env={**os.environ, **hub_no_xet},
-        check=True,
-    )
+    # The fetch lists the asset folder on the hub, so a start with each asset in place needs no network.
+    if _fetched_assets(src) != _ASSETS_FILES:
+        # RoboDojo's requirements hold ``huggingface_hub``, so its interpreter fetches the assets.
+        subprocess.run(
+            [str(python), str(_FETCH_SCRIPT), _ASSETS_REPO, _ASSETS_REVISION, _ASSETS_FOLDER, str(src)],
+            cwd=str(src),
+            env={**os.environ, **hub_no_xet},
+            check=True,
+        )
+        fetched = _fetched_assets(src)
+        if fetched != _ASSETS_FILES:
+            raise RuntimeError(
+                f'the fetch put {fetched} files of {_ASSETS_REPO}/{_ASSETS_FOLDER} at {_ASSETS_REVISION} in {src}, '
+                f'and the launcher expects {_ASSETS_FILES}'
+            )
     subprocess.run([str(python), str(robot_configs)], cwd=str(src), check=True)
     return python
 
@@ -116,17 +149,45 @@ def robodojo_process_env(pythonpath: Sequence[Path] = ()) -> dict[str, str]:
 _ENV_SCRIPT = Path(__file__).parent / 'serve.py'
 
 
-def _spawn(host: str, port: int) -> subprocess.Popen:
+def _spawn(host: str, port: int, max_envs: int = 1, join_deadline: float = DEFAULT_JOIN_DEADLINE) -> subprocess.Popen:
     env = robodojo_process_env()
     python = ensure_robodojo()
-    command = [str(python), str(_ENV_SCRIPT), '--host', host, '--port', str(port), '--headless']
+    command = [str(python), str(_ENV_SCRIPT), '--host', host, '--port', str(port)]
+    command += ['--max-envs', str(max_envs), '--join-deadline', str(join_deadline), '--headless']
     return subprocess.Popen(command, cwd=str(ROBODOJO_SRC), env=env)
 
 
-def serve_robodojo(host: str = 'localhost') -> AbstractContextManager[tuple[str, int]]:
+def serve_robodojo(host: str = 'localhost', max_envs: int = 1) -> AbstractContextManager[tuple[str, int]]:
     """Run a RoboDojo server for the context's lifetime and yield its address (the ``serve_subprocess`` contract).
 
-    The server runs one episode at a time. Each reset token names the task and the layout set, and each draw
-    names the layout.
+    The server steps at most ``max_envs`` episodes at a time, each in a slot of its own. The reset token, which the
+    slots of a batch share, names the task and the layout set. The draw of each slot names its layout and its seed.
+    RoboDojo limits the slots of a ``_random`` task, and the server refuses a larger batch.
     """
-    return serve_subprocess(_spawn, host)
+    return serve_subprocess(partial(_spawn, max_envs=max_envs), host)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description='Serve RoboDojo to several evals, one slot each, batch after batch until it is stopped.'
+    )
+    parser.add_argument('--max-envs', type=int, required=True, help='the most slots, one per eval of a batch')
+    parser.add_argument(
+        '--join-deadline',
+        type=float,
+        default=DEFAULT_JOIN_DEADLINE,
+        help='seconds the first reset of a batch waits for the slots whose evals have not asked for it',
+    )
+    parser.add_argument('--host', default='localhost')
+    parser.add_argument('--port', type=int, required=True)
+    args = parser.parse_args()
+    proc = _spawn(args.host, args.port, args.max_envs, args.join_deadline)
+    with termination.sigterm_calls(sys.exit):
+        try:
+            sys.exit(proc.wait())
+        finally:
+            terminate(proc)
+
+
+if __name__ == '__main__':
+    main()

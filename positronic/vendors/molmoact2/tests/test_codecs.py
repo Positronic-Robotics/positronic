@@ -70,7 +70,7 @@ def test_a_model_input_without_its_first_view_is_refused():
     ids=['droid', 'droid_3cam'],
 )
 def test_a_droid_codec_states_the_cameras_that_it_reads_as_needs(codec, cameras):
-    assert stated_needs(codec.instantiate().meta).observations == cameras
+    assert stated_needs(codec.instantiate().meta()).observations == cameras
 
 
 def _obs() -> dict:

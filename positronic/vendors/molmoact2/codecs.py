@@ -8,7 +8,7 @@ import numpy as np
 from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm.models import YAM_JOINTS
-from positronic.policy.base import Capabilities, Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import Codec, FlipGrip, Metadata, SelectObservationFields, StateObservationCodec
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
@@ -39,6 +39,10 @@ class MolmoAct2ModelInput(Codec):
 
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return Capabilities(frozenset({molmoact2.IMAGES, molmoact2.STATE, molmoact2.TASK}))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        first, *others = molmoact2.VIEWS
+        return Signature(required=(first, molmoact2.STATE), optional=(*others, molmoact2.TASK))
 
     def encode(self, data: Obs) -> dict[str, Any]:
         images: list[np.ndarray] = []

@@ -70,7 +70,7 @@ class PolicyDeployment:
     @property
     def _server_meta(self) -> dict[str, Any]:
         codec = self.server_codec
-        return {} if codec is None else codec.meta
+        return {} if codec is None else codec.meta()
 
     def meta(self) -> dict[str, Any]:
         """The server codec's meta and the client stack's, with the frames each side states merged per signal and their

@@ -22,7 +22,7 @@ import numpy as np
 from positronic import geom, keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms import image
-from positronic.policy.base import Capabilities, Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import CartesianDeltaAction, Codec, Metadata, SelectObservationFields
 from positronic.policy.codecs.observation import TASK_FIELD, RenameObservationFields
 from positronic.policy.needs import observations_entry
@@ -139,6 +139,11 @@ class LiberoModelInput(Codec):
         if keys.TASK in parent.observations:
             names.add(openpi.PROMPT)
         return Capabilities(frozenset(names))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(
+            required=(keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EE_POSE, keys.GRIP), optional=(keys.TASK,)
+        )
 
     def encode(self, data: Obs) -> dict[str, Any]:
         model_input = {

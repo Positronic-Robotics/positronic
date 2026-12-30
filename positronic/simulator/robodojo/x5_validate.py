@@ -25,7 +25,7 @@ from scipy.spatial.transform import Rotation
 from urdf_chain import UrdfChain
 
 _TOKEN = {keys.TOKEN_TASK: 'stack_bowls', keys.TOKEN_LAYOUT_SET: 0}
-_DRAWS = {0: {keys.DRAW_LAYOUT: 0}}
+_DRAWS = {0: {keys.DRAW_LAYOUT: 0, keys.DRAW_SEED: 0, keys.DRAW_ATTEMPT: 1}}
 
 
 def _reset(env: RobodojoEnv) -> dict[str, Any]:
@@ -180,8 +180,8 @@ class _NativeActions:
         self.actions: list[dict[str, Any]] = []
         native_action = env._native_action
 
-        def kept(action: dict[str, Any]) -> dict[str, np.ndarray]:
-            native = native_action(action)
+        def kept(action: dict[str, Any], slot: int) -> dict[str, np.ndarray]:
+            native = native_action(action, slot)
             self.actions.append(native)
             return native
 

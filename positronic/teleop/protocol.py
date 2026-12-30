@@ -19,7 +19,7 @@ from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_in
 from positronic_model_server.spec import NAME, VERSION
 
 from positronic import geom, keys, telemetry
-from positronic.policy.base import Capabilities, Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import Codec
 from positronic.policy.control import CONTROL_WAITING_HELP
 from positronic.policy.keys import ANSWER
@@ -53,6 +53,10 @@ class HelpFields(Codec):
 
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return Capabilities(parent.observations.intersection({CONTROL_WAITING_HELP}))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        required = child.required if child is not None else ()
+        return Signature(required, optional=(CONTROL_WAITING_HELP,))
 
     def encode(self, data: Obs) -> dict:
         return {CONTROL_WAITING_HELP: data[CONTROL_WAITING_HELP]} if CONTROL_WAITING_HELP in data else {}

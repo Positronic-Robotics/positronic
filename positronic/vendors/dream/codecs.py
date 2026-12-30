@@ -123,6 +123,5 @@ class DreamModelInput(Codec):
     def decode(self, data: Any) -> Any:
         return data
 
-    @property
     def meta(self) -> dict[str, Any]:
         return {CROP_META: self._crop_to_aspect}

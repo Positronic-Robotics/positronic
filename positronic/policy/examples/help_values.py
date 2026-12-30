@@ -25,7 +25,9 @@ def model_answer() -> list[dict[str, Any]]:
 
 
 def decode(answer: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return (AbsolutePositionAction() & EndCommand()).decode(answer)
+    commands = (AbsolutePositionAction() & EndCommand()).decode(answer)
+    assert isinstance(commands, list)
+    return commands
 
 
 def main() -> None:

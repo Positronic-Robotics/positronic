@@ -11,7 +11,7 @@ import numpy as np
 
 from positronic.drivers.roboarm import command
 from positronic.offboard.spec import PolicyDeployment
-from positronic.policy.base import Capabilities, Obs
+from positronic.policy.base import Capabilities, Obs, select
 from positronic.policy.codecs import Codec
 from positronic.policy.spec import from_spec
 
@@ -42,7 +42,9 @@ def _saved(value: Any) -> Any:
 def snapshot(deployment: PolicyDeployment, obs: dict[str, Any], output: Any) -> dict[str, Any]:
     """The client stack and the metadata of ``deployment``, the input its model gets for ``obs``, and the commands
     the client gets when the model returns ``output``. The codec that a client builds from the spec of ``codec`` must
-    give the same."""
+    give the same. Each codec must read only the fields that its signature names."""
+
+    run = Capabilities(frozenset(obs))
 
     def served(codec: Codec) -> dict[str, Any]:
         inputs = []
@@ -51,16 +53,18 @@ def snapshot(deployment: PolicyDeployment, obs: dict[str, Any], output: Any) -> 
             inputs.append(model_input)
             return output
 
-        commands = codec.wrap(model)(obs)
+        commands = codec.wrap(model)(select(obs, codec.signature(run, None)))
         return _saved({'model_input': inputs[0], 'commands': commands})
 
     assert deployment.codec is not None and deployment.server_codec is not None and deployment.model_input is not None
     result = served(deployment.server_codec)
-    offered = deployment.server_codec.capabilities(Capabilities(frozenset(obs))).observations
+    offered = deployment.server_codec.capabilities(run).observations
     assert result['model_input'].keys() <= offered, 'the codec encodes a field that it does not offer'
     declared = from_spec(json.loads(json.dumps(deployment.codec.to_spec())))
     assert isinstance(declared, Codec)
     assert served(declared | deployment.model_input) == result, 'the declared codec differs from the codec'
+    named = select(declared.encode(obs), deployment.model_input.signature(declared.capabilities(run), None))
+    assert _saved(deployment.model_input.encode(named)) == result['model_input'], 'the model input reads other fields'
     return {
         'local_stack': deployment.local.to_spec(),
         'compress_images': deployment.compress_images,
