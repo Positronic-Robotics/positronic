@@ -14,8 +14,9 @@ from positronic.cfg import codecs
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.image import CropBox
 from positronic.drivers.roboarm.models import YAM_JOINTS
-from positronic.policy.base import Capabilities, Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import Codec, FlipGrip, bimanual_joints_state
+from positronic.policy.codecs.observation import BIMANUAL_JOINTS_INPUTS
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
 from positronic.vendors import abc_dit
@@ -108,6 +109,9 @@ class AbcObservationCodec(Codec):
             names.update((abc_dit.PREFIX_LENGTH, abc_dit.EXECUTED_ACTIONS))
         return Capabilities(frozenset(names))
 
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(required=(*self._cameras.values(), *BIMANUAL_JOINTS_INPUTS), optional=(keys.TASK,))
+
     def encode(self, inputs: Obs) -> dict[str, Any]:
         task = inputs.get(keys.TASK, '')
         if task not in self._prompts:
@@ -125,7 +129,6 @@ class AbcObservationCodec(Codec):
             request[abc_dit.EXECUTED_ACTIONS] = self._action_prefix.executed
         return request
 
-    @property
     def meta(self) -> dict[str, Any]:
         prefix = self._action_prefix
         return {

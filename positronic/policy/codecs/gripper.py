@@ -7,7 +7,7 @@ from positronic_model_server.spec import ARGS, NAME, VERSION
 from positronic import keys as obs_keys
 from positronic.dataset.transforms import Elementwise
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Group, Identity
-from positronic.policy.base import Capabilities, Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 
 from .base import Codec, CommandsPathCodec
 
@@ -30,6 +30,9 @@ class BinarizeGripTraining(Codec):
 
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return child
 
     def encode(self, data):
         return data
@@ -82,6 +85,9 @@ class BinarizeGripInference(Codec):
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return parent
 
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return child
+
     def encode(self, data):
         return data
 
@@ -133,6 +139,9 @@ class FlipGrip(CommandsPathCodec):
 
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return child
 
     def encode(self, data: Obs) -> Obs:
         flipped = {key: 1.0 - data[key] for key in self._grips if key in data}

@@ -690,9 +690,21 @@ def _readied_run(
     **params: Any,
 ):
     """A run of a remote policy that the teleoperator readied. Its session prepares until Ready."""
+    if service.leaders:
+        offered = set(LEADER_OBS if leader_obs is None else leader_obs)
+    else:
+        bimanual = params.get('arms') == 'BIMANUAL'
+        offered = set(BIMANUAL_OBS if bimanual else OBS)
+        for arm in keys.BIMANUAL_ARMS if bimanual else keys.ONE_ARM:
+            if protocol.STATUS in service.contact_fields:
+                offered.add(STATUSES[arm])
+            if protocol.EE_WRENCH in service.contact_fields:
+                offered.add(keys.arm_signal(keys.EE_WRENCH, arm))
+    for camera in params.get('cameras', ()):
+        offered.update((camera, keys.camera_delivery(camera)))
     # The press releases B after Ready. A test press before that release would be lost in it.
     with _press_in_ready_wait(service, headset, b=1.0):
-        run = start_policy(runtime, _policy(socket_path, **params))
+        run = start_policy(runtime, _policy(socket_path, **params), offered=offered)
     if service.leaders:
         # The station can show the leader instructions only after the first observation.
         _drive_until(
@@ -745,7 +757,7 @@ def test_each_move_of_the_teleoperator_carries_the_control_mode_of_the_service(
             if takeover:
                 limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
                 operator = SwitchHold(Dagger(_Grasp(), operator), (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit})
-            run = start_policy(runtime, operator)
+            run = start_policy(runtime, operator, offered=OBS)
         _drive_until(run, lambda _: served.phase is Phase.RUNNING)
         headset.press(a=1.0)
         move = _drive_until(run, _is_move)
@@ -783,7 +795,9 @@ def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fa
     limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
     with service, _Headset(service) as headset:
         with _press_in_ready_wait(service, headset, b=1.0):
-            run = start_policy(runtime, SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
+            run = start_policy(
+                runtime, SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}), offered=OBS
+            )
         metadata = recording.statics[f'{MANAGER}.{policy_keys.SERVER}']
         assert metadata[policy_keys.LICENSE] == 'operator-terms'
         assert metadata[server_keys.EFFECTIVE_PARAMS]['takeover'] is True
@@ -846,7 +860,7 @@ def test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide(soc
     with TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=0.3, hold_sec=HOLD_SEC) as served:
         with _Headset(served) as headset:
             with _press_in_ready_wait(served, headset, b=1.0):
-                run = start_policy(runtime, Dagger(base, _policy(socket_path)))
+                run = start_policy(runtime, Dagger(base, _policy(socket_path)), offered=OBS)
             _drive_until(run, lambda _: APPROVE.reason in served.view_text().lines)
         # The headset is lost: no answer comes, and the rig holds.
         held, end = _drive(run, 1.0)
@@ -1324,7 +1338,7 @@ def test_bimanual_takeover_switches_both_arms_and_stops_on_either_loss(
     policy = SwitchHold(Dagger(model, manager), channels, dict.fromkeys(keys.BIMANUAL_ARMS, limits))
     with _Headset(service) as headset:
         with _press_in_ready_wait(service, headset, b=1.0):
-            run = start_policy(runtime, policy)
+            run = start_policy(runtime, policy, offered=BIMANUAL_OBS)
         assert run.send(BIMANUAL_OBS).commands == model.commands
         headset.press_left(a=1.0)
         assert run.send(BIMANUAL_OBS).outputs[CONTROL_SOURCE] == BASE
@@ -1865,7 +1879,7 @@ def test_a_pedal_that_gives_only_controls_readies_engages_and_completes_a_leader
     pedal = _ControlsPedal(leader_service)
     send = pedal.send
     with _in_thread(pedal.ready):
-        run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL'))
+        run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL'), offered=LEADER_OBS)
     _drive_until(run, lambda _: not leader_service.state().waiting_for_robot, obs=LEADER_OBS)
     pedal.see_prompt()
     send(CLUTCH, press=CLUTCH)
@@ -1910,7 +1924,7 @@ def test_the_window_keys_and_the_clutch_key_with_no_pedal_ready_engage_and_compl
     ) as service:
         window_keys = _ControlsPedal(service)
         with _in_thread(window_keys.ready):
-            run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL'))
+            run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL'), offered=LEADER_OBS)
         _drive_until(run, lambda _: not service.state().waiting_for_robot, obs=LEADER_OBS)
         _press_space(service)
         window_keys.send()
@@ -1943,7 +1957,7 @@ def test_a_silence_of_the_window_keys_releases_the_clutch_key_and_stops_the_arm_
     ) as service:
         window_keys = _ControlsPedal(service)
         with _in_thread(window_keys.ready):
-            run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL'))
+            run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL'), offered=LEADER_OBS)
         _drive_until(run, lambda _: not service.state().waiting_for_robot, obs=LEADER_OBS)
         _press_space(service)
         window_keys.send()
@@ -2087,7 +2101,7 @@ def test_a_release_of_the_clutch_frees_a_leader_that_travels_and_the_arms_hold(
     policy = SwitchHold(Dagger(model, manager), channels, dict.fromkeys(keys.BIMANUAL_ARMS, limits))
     with _pedal(leader_service) as pedal:
         with _press_in_ready_wait(leader_service, pedal, b=1.0):
-            run = start_policy(runtime, policy)
+            run = start_policy(runtime, policy, offered=LEADER_OBS)
         _drive_until(run, lambda _: not leader_service.state().waiting_for_robot, obs=LEADER_OBS)
         pedal.hold(a=1.0)
         _drive_until(run, lambda step: bool(leaders[left].travels), obs=LEADER_OBS)
@@ -2266,7 +2280,7 @@ def _leader_takeover_policy(socket_path: Path) -> Policy:
 def _leader_takeover_run(service: TeleopService, pedal: _Headset, socket_path: Path, runtime: Executor) -> PolicyRun:
     """A run of ``_leader_takeover_policy``, past Ready, where the model drives."""
     with _press_in_ready_wait(service, pedal, b=1.0):
-        run = start_policy(runtime, _leader_takeover_policy(socket_path))
+        run = start_policy(runtime, _leader_takeover_policy(socket_path), offered=LEADER_OBS)
     first = run.send(LEADER_OBS)
     assert first is not None and first.outputs[CONTROL_SOURCE] == BASE
     return run
@@ -2332,7 +2346,7 @@ def test_a_leader_takeover_from_a_pedal_that_gives_only_controls_holds_the_arms_
 ):
     pedal = _ControlsPedal(leader_service)
     with _in_thread(pedal.ready):
-        run = start_policy(runtime, _leader_takeover_policy(socket_path))
+        run = start_policy(runtime, _leader_takeover_policy(socket_path), offered=LEADER_OBS)
     _drive_until(run, lambda _: not leader_service.state().waiting_for_robot, obs=LEADER_OBS)
     pedal.see_prompt()
     pedal.send(CLUTCH, press=CLUTCH)
@@ -2453,7 +2467,7 @@ def test_a_leader_ignores_a_clutch_with_no_current_view_but_a_hold_can_always_gi
 ):
     pedal = _ControlsPedal(leader_service)
     with _in_thread(pedal.ready):
-        run = start_policy(runtime, _leader_takeover_policy(socket_path))
+        run = start_policy(runtime, _leader_takeover_policy(socket_path), offered=LEADER_OBS)
     _drive_until(run, lambda _: not leader_service.state().waiting_for_robot, obs=LEADER_OBS)
     counts: dict[Control, int] = {CLUTCH: 0, CONFIRM: 0, CANCEL: 0}
     counts[CONFIRM] = 1
@@ -2536,7 +2550,7 @@ def test_a_keyboard_handback_releases_space_so_the_next_press_takes_over(
     ) as service:
         window = _ControlsPedal(service)
         with _in_thread(window.ready):
-            run = start_policy(runtime, _leader_takeover_policy(socket_path))
+            run = start_policy(runtime, _leader_takeover_policy(socket_path), offered=LEADER_OBS)
         _drive_until(run, lambda _: not service.state().waiting_for_robot, obs=LEADER_OBS)
         activate = service.state().button_view
         _press_space(service)
@@ -4311,7 +4325,9 @@ def test_a_simulated_trial_with_touch_reaches_the_first_motion_command(service: 
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             ready = pool.submit(_touch_ready, service)
-            run = start_policy(runtime, _policy(socket_path, cameras=[camera]))
+            run = start_policy(
+                runtime, _policy(socket_path, cameras=[camera]), offered=(*OBS, keys.camera_delivery(camera))
+            )
             trial = ready.result()
         try:
             obs = ({**OBS, keys.camera_delivery(camera): n} for n in itertools.count())
@@ -4350,7 +4366,7 @@ def test_phone_touch_holds_the_arm_until_explicit_release(
         policy = SwitchHold(Dagger(_Grasp(), manager), (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit})
     with ThreadPoolExecutor(max_workers=1) as pool:
         ready = pool.submit(_touch_ready, service)
-        run = start_policy(runtime, policy)
+        run = start_policy(runtime, policy, offered=(*OBS, keys.camera_delivery(camera)))
         trial = ready.result()
     measured_grip = 0.8
     observations = ({**OBS, keys.GRIP: measured_grip, keys.camera_delivery(camera): n} for n in itertools.count())
@@ -4441,7 +4457,9 @@ def test_a_delayed_touch_reply_cannot_reach_the_arm(
     service.silence_limit = 0.3
     with ThreadPoolExecutor(max_workers=1) as pool:
         ready = pool.submit(_touch_ready, service)
-        run = start_policy(runtime, _policy(socket_path, cameras=[camera]))
+        run = start_policy(
+            runtime, _policy(socket_path, cameras=[camera]), offered=(*OBS, keys.camera_delivery(camera))
+        )
         trial = ready.result()
     obs = ({**OBS, keys.camera_delivery(camera): n} for n in itertools.count())
     try:
@@ -4480,7 +4498,7 @@ def test_a_held_camera_does_not_refresh_the_phone_even_when_other_images_arrive(
     policy = _policy(socket_path, cameras=cameras, video_bitrate=bitrate)
     with ThreadPoolExecutor(max_workers=1) as pool:
         ready = pool.submit(_touch_ready, service)
-        run = start_policy(runtime, policy)
+        run = start_policy(runtime, policy, offered=(*OBS, *cameras, *(keys.camera_delivery(name) for name in cameras)))
         assert ready.result() == service.state().touch_trial
     image = OBS[exterior]
     # The service drops a delivery that is not newer than the last one, so the numbers go on from call to call.

@@ -23,14 +23,16 @@ from positronic.policy.base import (
     PolicyGenerator,
     PolicyRun,
     Runtime,
+    Signature,
     Step,
+    UnmetNeeds,
+    select,
 )
 from positronic.policy.blend import mix
 from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
 from positronic.policy.help import AnswerPress, Help, Requests
 from positronic.policy.keys import OBS
-from positronic.policy.needs import Needs, UnmetNeeds, joined_needs, stated_needs, unmet
 from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
 
@@ -89,26 +91,24 @@ PickRule = Callable[[Mapping[str, Step]], str | Mix]
 
 
 class _SourceRuntime(ExecutionRuntime):
-    """Keep one source's metadata under its name and expose its declared pose frames and needs."""
+    """Keep one source's metadata under its name and expose its declared pose frames."""
 
     def __init__(self, runtime: Runtime, name: str, meta: dict[str, Any]):
         super().__init__(runtime)
         self._name = name
         self.frames = ee_frames(meta)
-        self.needs = stated_needs(meta)
 
     def set_metadata(self, name: str, value: Any) -> None:
         if name == EE_FRAMES:
             # TODO: Revisit this metadata merge if each pose carries its own frame.
             self.frames = merge_compatible(self.frames, parse_ee_frames(value))
-        elif name == keys.NEEDS:
-            self.needs = joined_needs(self.needs, Needs.model_validate(value))
         super().set_metadata(f'{self._name}.{name}', value)
 
     def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step | PolicyEnd:
         try:
             with telemetry.scope(self._name):
-                step = run.send(OverlayMapping(obs, remove=withheld) if withheld else obs)
+                offered = OverlayMapping(obs, remove=withheld) if withheld else obs
+                step = run.send(select(offered, run.signature))
         except StopIteration as end:
             return policy_end(end)
         if step is None:
@@ -136,15 +136,6 @@ class _Turn:
         return self.steps[self.choice].commands if isinstance(self.choice, str) else self.choice.commands(self.steps)
 
 
-@dataclass(frozen=True)
-class _Started:
-    """The started sources: the step function of each, the poses withheld from each, and the needs of each."""
-
-    runs: Mapping[str, Callable[[Obs], Step | PolicyEnd]]
-    withheld: Mapping[str, frozenset[str]]
-    needs: Mapping[str, Needs]
-
-
 class Selector(Policy):
     """Run each source on each observation and give the rig the commands that ``pick`` names.
 
@@ -156,8 +147,7 @@ class Selector(Policy):
     """
 
     TYPE = 'selector'
-    # The selector writes these names in its outputs and its metadata, and the harness reads ``keys.NEEDS`` from its
-    # metadata. A source under one of them would overwrite them.
+    # Keep the selector output names and the published metadata keys distinct from source names.
     OWN_NAMES = frozenset({control.CONTROL, control.SHADOW, keys.TYPE, keys.NEEDS, EE_FRAMES})
 
     def __init__(self, *sources: Source, pick: PickRule):
@@ -179,7 +169,9 @@ class Selector(Policy):
         return {keys.TYPE: self.TYPE, **{name: source.policy.meta() for name, source in self._sources.items()}}
 
     @contextmanager
-    def _runs(self, runtime: Runtime, capabilities: Capabilities) -> Iterator[_Started]:
+    def _runs(
+        self, runtime: Runtime, capabilities: Capabilities
+    ) -> Iterator[tuple[Signature, Mapping[str, Callable[[Obs], Step | PolicyEnd]]]]:
         with ExitStack() as runs, ExitStack() as workers:
             children = {}
             frames: dict[str, EEFrame] = {}
@@ -193,27 +185,14 @@ class Selector(Policy):
             if frames:
                 runtime.set_metadata(EE_FRAMES, ee_frames_entry(frames)[EE_FRAMES])
             withheld = {name: frozenset(frames.keys() - child.frames.keys()) for name, (child, _) in children.items()}
-            yield _Started(
-                runs={name: partial(child.advance, run, withheld[name]) for name, (child, run) in children.items()},
-                withheld=withheld,
-                needs={name: child.needs for name, (child, _) in children.items()},
-            )
-
-    @staticmethod
-    def _check_needs(observations: frozenset[str], started: _Started) -> None:
-        missing = [
-            f'  {name}: {item}'
-            for name, stated in started.needs.items()
-            for item in unmet(stated, observations - started.withheld[name])
-        ]
-        if missing:
-            raise UnmetNeeds(
-                '\n'.join([
-                    'This run does not give what the sources of the selector need.',
-                    *missing,
-                    f'The run gives the observations: {", ".join(sorted(observations)) or "none"}',
-                ])
-            )
+            signatures = {name: run.signature for name, (_, run) in children.items()}
+            for name, signature in signatures.items():
+                if signature is not None and (missing := signature.required & withheld[name]):
+                    raise UnmetNeeds(
+                        f'{name} requires poses without declaring their frames: {", ".join(sorted(missing))}'
+                    )
+            inputs = Signature.merge(capabilities, Signature(required=(OBS.TIME_NS,)), *signatures.values())
+            yield inputs, {name: partial(child.advance, run, withheld[name]) for name, (child, run) in children.items()}
 
     def _call(
         self,
@@ -325,20 +304,17 @@ class Selector(Policy):
     @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         offered = capabilities.observations | {control.CONTROL_WAITING_HELP, control.CONTROL_LAST_HELP_ANSWER}
-        with self._runs(runtime, Capabilities(offered)) as started:
+        with self._runs(runtime, Capabilities(offered)) as (signature, runs):
             owner: str | None = None
             ended: dict[str, PolicyEnd] = {}
             requests = Requests()
             helped = False
             order = sorted(self._sources, key=lambda name: self._sources[name].role is Role.DRIVER)
-            obs = yield
-            self._check_needs(frozenset(obs.keys()), started)
+            obs = yield signature
             while True:
                 # A request holds the rig, except on a step of drivers after a helper's share: that step hands back.
                 holding = requests.waiting is not None and not helped
-                turn = self._choose(
-                    started.runs, order, ended, OverlayMapping(obs, add=self._observed(requests)), holding
-                )
+                turn = self._choose(runs, order, ended, OverlayMapping(obs, add=self._observed(requests)), holding)
                 if isinstance(turn, tuple):
                     source, end = turn
                     break

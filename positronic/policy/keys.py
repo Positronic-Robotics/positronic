@@ -33,7 +33,7 @@ HINDSIGHT = 'hindsight'
 API_KEY_FINGERPRINTS = 'api_key_fingerprints'
 # The token counts of an API policy's model calls, summed over the episode.
 USAGE = 'usage'
-# What the policy needs from a run, as a dumped ``needs.Needs``.
+# Minimum inputs in published server and stack metadata, as a dumped ``needs.Needs``.
 NEEDS = 'needs'
 
 # The reserved field of a result element that holds the ``PolicyEnd`` that ends the run.

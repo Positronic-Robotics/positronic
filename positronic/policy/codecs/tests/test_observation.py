@@ -18,6 +18,7 @@ from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.geom import Rotation
 from positronic.policy import Sample, Step
 from positronic.policy import keys as policy_keys
+from positronic.policy.base import Capabilities, Processor, Runtime, prepare
 from positronic.policy.codecs import ACTION, LEROBOT_FEATURES, AbsolutePositionAction, Codec
 from positronic.policy.codecs.observation import (
     ChangesOnly,
@@ -46,21 +47,22 @@ def test_unpack_samples_around_a_run_reads_only_requested_fields_and_preserves_s
     step = Step({'move': 1}, 42, outputs={'state': 'ready'})
     image = Mock(return_value=Sample(np.array([1]), 15, 23))
 
-    def read():
-        obs = yield
-        assert 'image' in obs
-        assert set(obs) == {'image', 'position'}
-        assert obs['position'] == 7
-        yield step
-        return 'finished'
+    class Child(Processor):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            obs = yield
+            assert 'image' in obs
+            assert set(obs) == {'image', 'position'}
+            assert obs['position'] == 7
+            yield step
+            return 'finished'
 
-    inner = read()
-    next(inner)
-    run = UnpackSamples().wrap(inner)
-    assert run.send(LazyDict({'position': Sample(7, None, 19)}, {'image': image})) == step
-    with pytest.raises(StopIteration) as end:
-        run.send({})
-    assert end.value.value == 'finished'
+    with prepare(
+        UnpackSamples().run(Mock(spec=Runtime), Capabilities(frozenset({'position', 'image'})), Child())
+    ) as run:
+        assert run.send(LazyDict({'position': Sample(7, None, 19)}, {'image': image})) == step
+        with pytest.raises(StopIteration) as end:
+            run.send({})
+        assert end.value.value == 'finished'
     image.assert_not_called()
 
 
@@ -196,7 +198,7 @@ def test_observation_v1_keeps_images_state_prompt_and_training(version, task):
     assert training['task'] == (task or '')
     np.testing.assert_array_equal(training['state'].values()[0], encoded['state'], strict=True)
     np.testing.assert_array_equal(training['image'].values()[0], encoded['image'], strict=True)
-    assert codec.meta == {}
+    assert codec.meta() == {}
     assert codec.training_encoder.meta == {
         LEROBOT_FEATURES: {
             'state': {'shape': (3,), 'dtype': 'float32', 'names': ['q', 'grip']},
@@ -414,7 +416,7 @@ def test_observation_packing_preserves_training_and_native_results():
 
     assert codec.training_encoder(episode) is episode
     assert codec.decode(result) is result
-    assert codec.meta == {}
+    assert codec.meta() == {}
 
 
 def test_observation_renaming_uses_literal_keys_and_preserves_values():

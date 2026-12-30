@@ -101,8 +101,8 @@ class TestDreamZeroObservationCodec:
     def test_meta_states_each_camera_once_as_needs(self):
         codec = DreamZeroObservationCodec(exterior_camera_2=keys.EXTERIOR_IMAGE_2)
 
-        assert stated_needs(DreamZeroObservationCodec().meta).observations == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
-        assert stated_needs(codec.meta).observations == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
+        assert stated_needs(DreamZeroObservationCodec().meta()).observations == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)
+        assert stated_needs(codec.meta()).observations == (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
 
     def test_a_missing_camera_still_encodes_as_a_black_frame(self, sample_inputs):
         del sample_inputs[keys.WRIST_IMAGE]

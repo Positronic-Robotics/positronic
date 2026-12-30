@@ -1,5 +1,5 @@
 import collections.abc as cabc
-from typing import Any, ClassVar, Self, final, overload
+from typing import Any, Self, final
 
 import numpy as np
 from positronic_model_server import tree
@@ -9,7 +9,17 @@ from positronic import telemetry, telemetry_keys
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Capabilities, Obs, ProcessorGenerator, ProcessorRun, Step
+from positronic.policy.base import (
+    Capabilities,
+    Obs,
+    Processor,
+    ProcessorGenerator,
+    Runtime,
+    Signature,
+    Step,
+    prepare,
+    select,
+)
 from positronic.policy.needs import joined_needs_entry
 from positronic.utils import merge_compatible, merge_dicts
 
@@ -18,10 +28,7 @@ class PolicyCommandError(ValueError):
     """The client cannot use what a policy declared or returned. The error that refused it is the cause."""
 
 
-LiveRun = ProcessorRun[Obs, Any] | cabc.Generator[Any, Obs, Any]
-
-
-class Codec:
+class Codec(Processor[Obs, Any]):
     """Base class for observation/action codecs.
 
     Subclasses override ``encode`` (observation encoding) and/or ``_decode_single``
@@ -29,18 +36,22 @@ class Codec:
     returns an ``EpisodeTransform`` used by the training pipeline to derive dataset columns.
     """
 
-    WIRE_NAME: ClassVar[str]
-    WIRE_VERSION: ClassVar[int] = 1
-
     def capabilities(self, parent: Capabilities) -> Capabilities:
         """Describe the names encode can produce. The default encoder produces no fields."""
         return Capabilities()
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        """Given what the parent offers and the child asks for, which inputs does this encoder need?"""
+        return None
 
     def encode(self, data: Obs) -> Obs:
         """Treat the input as read-only. The result may share fields with it or compute them on access."""
         return {}
 
     def decode(self, data: Any) -> Any:
+        """Pass through absent predictions and decode lists one command at a time. Override for other replies."""
+        if data is None:
+            return None
         if isinstance(data, list):
             return [self.decode(d) for d in data]
         return self._decode_single(data)
@@ -54,36 +65,24 @@ class Codec:
         return Derive()
 
     @property
-    def meta(self) -> dict:
-        return {}
-
-    @property
     def _encode_depends_on_previous(self) -> bool:
         """Each encode reads the state that the previous encode left, so calls through this codec run one at a time."""
         return False
 
-    @overload
+    def _decode_result(self, result: Any) -> Any:
+        try:
+            if isinstance(result, Step):
+                return Step(self.decode(dict(result.commands)), result.resume_at_ns, outputs=result.outputs)
+            return self.decode(result)
+        except PolicyCommandError:
+            raise
+        except Exception as e:
+            raise PolicyCommandError(f'{type(self).__name__} cannot decode the policy command: {e!r}') from e
+
     def wrap(
         self, function: cabc.Callable[[Obs], Any], *, level: telemetry.Level = telemetry.Level.CALL
-    ) -> cabc.Callable[[Obs], Any]: ...
-
-    @overload
-    def wrap(self, function: LiveRun, *, level: telemetry.Level = telemetry.Level.CALL) -> ProcessorRun[Obs, Any]: ...
-
-    def wrap(
-        self, function: cabc.Callable[[Obs], Any] | LiveRun, *, level: telemetry.Level = telemetry.Level.CALL
-    ) -> cabc.Callable[[Obs], Any] | ProcessorRun[Obs, Any]:
-        """Encode inputs and decode outputs around a callable or a primed processor run.
-
-        Neither the codec nor the wrapped function owns the observation. Copy it before making changes.
-        Steps retain their wake-up time and auxiliary outputs; commands are decoded even when empty.
-        A decode error becomes a ``PolicyCommandError``. The caller owns the wrapped dependency,
-        including closing it when it is a generator. The spans of a wrapped callable have ``level``, and those of a
-        wrapped run, which the harness resumes at each step, have ``STEP``.
-        """
-        if isinstance(function, (ProcessorRun, cabc.Generator)):
-            return ProcessorRun(self._wrap_run(function))
-
+    ) -> cabc.Callable[[Obs], Any]:
+        """Encode and decode synchronously wherever the caller executes the function."""
         encode = telemetry.traced(
             telemetry_keys.SPAN_POLICY_ENCODE, level, **{telemetry_keys.ATTR_CODEC: type(self).__name__}
         )(self.encode)
@@ -92,36 +91,30 @@ class Codec:
         def call(obs: Obs) -> Any:
             encoded = encode(obs)
             result = function(encoded)
-            if result is None:
-                return result
-            try:
-                if isinstance(result, Step):
-                    return Step(self.decode(dict(result.commands)), result.resume_at_ns, outputs=result.outputs)
-                return self.decode(result)
-            except PolicyCommandError:
-                raise
-            except Exception as e:
-                raise PolicyCommandError(f'{type(self).__name__} cannot decode the policy command: {e!r}') from e
+            return self._decode_result(result)
 
         return call
 
-    def _wrap_run(self, inner: LiveRun) -> ProcessorGenerator[Obs, Any]:
-        call = self.wrap(inner.send, level=telemetry.Level.STEP)
-        obs = yield
-        while True:
-            try:
-                result = call(obs)
-            except StopIteration as end:
-                return end.value
-            obs = yield result
-
-    def to_spec(self) -> dict[str, Any]:
-        raise NotImplementedError(f'{type(self).__name__} has no wire spec')
-
-    @classmethod
-    def from_spec_args(cls, **args: Any) -> Self:
-        """Build a codec from its wire-spec arguments."""
-        return cls(**args)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
+    def run(
+        self, runtime: Runtime, capabilities: Capabilities, child: Processor[Obs, Any]
+    ) -> ProcessorGenerator[Obs, Any]:
+        """Prepare the child with encoded names. Preserve step timing and outputs when decoding."""
+        encode = telemetry.traced(
+            telemetry_keys.SPAN_POLICY_ENCODE, telemetry.Level.STEP, **{telemetry_keys.ATTR_CODEC: type(self).__name__}
+        )(self.encode)
+        offered = self.capabilities(capabilities)
+        with prepare(child.run(runtime, offered)) as inner:
+            if inner.signature is not None:
+                inner.signature.resolve(offered.observations)
+            obs = yield self.signature(capabilities, inner.signature)
+            while True:
+                encoded = select(encode(obs), inner.signature)
+                try:
+                    result = inner.send(encoded)
+                except StopIteration as end:
+                    return end.value
+                obs = yield self._decode_result(result)
 
     @final
     def __or__(self, other) -> Any:
@@ -166,6 +159,10 @@ class CommandsPathCodec(Codec):
             return Capabilities()
 
         return Capabilities(frozenset({name}))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        required = child.required if child is not None else ()
+        return Signature(required, optional=self.capabilities(parent).observations)
 
     def encode(self, data: Obs) -> Obs:
         if self._commands_path is None or self._commands_path[0] not in data:
@@ -224,6 +221,13 @@ class _ComposedCodec(Codec):
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return self._right.capabilities(self._left.capabilities(parent))
 
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        between = self._left.capabilities(parent)
+        inputs = self._right.signature(between, child)
+        if inputs is not None:
+            inputs.resolve(between.observations)
+        return self._left.signature(parent, inputs)
+
     def encode(self, data):
         return self._right.encode(self._left.encode(data))
 
@@ -234,9 +238,8 @@ class _ComposedCodec(Codec):
     def training_encoder(self):
         return self._left.training_encoder | self._right.training_encoder
 
-    @property
     def meta(self):
-        left, right = self._left.meta, self._right.meta
+        left, right = self._left.meta(), self._right.meta()
         # Sequential frame transforms compose, so either transform's frame metadata alone is incorrect.
         both = left.get(roboarm_keys.EE_FRAMES, {}).keys() & right.get(roboarm_keys.EE_FRAMES, {}).keys()
         if both:
@@ -266,19 +269,30 @@ class _ParallelCodec(Codec):
         right = self._right.capabilities(parent)
         return Capabilities(left.observations | right.observations)
 
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        def branch(codec: Codec) -> Signature | None:
+            if child is None:
+                return codec.signature(parent, None)
+            names = codec.capabilities(parent).observations
+            return codec.signature(parent, Signature(child.required & names, child.optional & names))
+
+        return Signature.merge(parent, branch(self._left), branch(self._right))
+
     def encode(self, data):
         return merge_compatible(self._left.encode(data), self._right.encode(data))
 
     def decode(self, data):
-        return merge_compatible(self._left.decode(data), self._right.decode(data))
+        left, right = self._left.decode(data), self._right.decode(data)
+        if left is None and right is None:
+            return None
+        return merge_compatible(left, right)
 
     @property
     def training_encoder(self):
         return self._left.training_encoder & self._right.training_encoder
 
-    @property
     def meta(self):
-        return _merged_meta(self._left.meta, self._right.meta)
+        return _merged_meta(self._left.meta(), self._right.meta())
 
     @property
     def _encode_depends_on_previous(self):

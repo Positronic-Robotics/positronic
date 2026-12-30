@@ -332,7 +332,7 @@ def _observed_grips(base: Sequence[dict[str, Any]], steps: int) -> tuple[list[fl
     0.1. The manager sends no command."""
     base_source, manager = Source(base), Source([{}])
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = start_policy(runtime, SwitchHold(Dagger(base_source, manager), CHANNELS, {}))
+    run = start_policy(runtime, SwitchHold(Dagger(base_source, manager), CHANNELS, {}), offered=(GRIP,))
     try:
         for _ in range(steps):
             _send(run, {GRIP: 0.1})
@@ -353,7 +353,7 @@ def test_the_policies_observe_the_grip_that_the_rig_got_last_after_a_step_with_n
 def test_during_a_hold_the_policies_observe_the_grip_that_the_rig_got_last():
     base, manager = Source([{TARGET_GRIP: 0.0}]), Source([{}, {TARGET_GRIP: 1.0}])
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = start_policy(runtime, SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
+    run = start_policy(runtime, SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}), offered=(_Q, GRIP))
     try:
         grip = Sample(0.3, 0, 0)
         steps = [_send(run, {_Q: [0.0, 0.0], GRIP: grip}) for _ in range(3)]
@@ -399,7 +399,7 @@ def test_a_delta_of_the_base_in_an_earlier_step_does_not_hold_the_rig_after_hand
     assert _sources(steps) == [B, M, M, B]
 
 
-def test_the_hold_forwards_its_policy_first_yield():
+def test_the_hold_includes_measurements_for_its_step_limits():
     initial = Signature(required=(GRIP,))
 
     class Wrapped(Policy):
@@ -410,7 +410,9 @@ def test_the_hold_forwards_its_policy_first_yield():
     policy = SwitchHold(Wrapped(), CHANNELS, {None: LIMIT})
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with prepare(policy.run(runtime, Capabilities())) as run:
-            assert run.signature is initial
+            assert run.signature is not None
+            assert run.signature.required == initial.required
+            assert run.signature.resolve([GRIP, _Q, _POSE]) == {GRIP, _Q, _POSE}
 
 
 def test_the_hold_ends_with_the_end_of_its_policy_and_closes_its_run():
@@ -512,3 +514,21 @@ def test_switch_hold_offers_feedback_to_the_suspended_source_only_with_measured_
         with prepare(policy.run(runtime, offered)) as run:
             obs = {GRIP: 0.2} if measured else {}
             assert run.send({**obs, **runtime.start_tick()}).commands == {TARGET_GRIP: 0.3}
+
+
+def test_the_hold_translates_required_control_grip_to_measured_grip():
+    seen = []
+
+    class Wrapped(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            obs = yield Signature(required=(CONTROL_GRIP,))
+            seen.append(dict(obs))
+            return PolicyEnd.COMPLETE
+
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with prepare(SwitchHold(Wrapped(), CHANNELS, {}).run(runtime, Capabilities(frozenset({GRIP})))) as run:
+            assert run.signature is not None
+            assert run.signature.resolve([GRIP]) == {GRIP}
+            with pytest.raises(StopIteration):
+                run.send({GRIP: 0.4})
+    assert seen == [{CONTROL_GRIP: 0.4}]

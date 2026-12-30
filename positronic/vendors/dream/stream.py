@@ -10,7 +10,7 @@ from positronic_model_server.spec import ARGS, NAME, VERSION
 
 from positronic import keys, telemetry
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Capabilities, Obs, Policy, PolicyGenerator, Runtime, Step
+from positronic.policy.base import Capabilities, Obs, Policy, PolicyGenerator, Runtime, Signature, Step
 from positronic.policy.codecs import EncodeVideo, ResizeMode, TransformImages
 from positronic.policy.executor import ExecutionRuntime, report_server_time
 from positronic.policy.keys import OBS
@@ -78,20 +78,23 @@ class DreamStream(Policy):
             return []
 
         try:
-            yield from self._schedule(calls, upload, predict, sent)
+            yield from self._schedule(calls, capabilities, upload, predict, sent)
         finally:
             stopping.set()
             calls.close()
             wire.shutdown()
 
-    def _schedule(self, calls: ExecutionRuntime, upload: Callable, predict: Callable, sent: Event):
+    def _schedule(
+        self, calls: ExecutionRuntime, capabilities: Capabilities, upload: Callable, predict: Callable, sent: Event
+    ):
         delay = DelayEstimate.max(last=5, max_sec=self._max_lead_s).run()
         merge = TrajectoryMerge.after_previous()
         trajectory = prediction = video = None
         last_sample = None
         replan = False
         lead_s = 0.0
-        obs = yield
+        required = (OBS.TIME_NS, policy_keys.SAMPLE_INDEX, *CAMERAS)
+        obs = yield Signature(required=required, optional=capabilities.observations)
         while True:
             now = obs[OBS.TIME_NS]
             index = obs[policy_keys.SAMPLE_INDEX]
