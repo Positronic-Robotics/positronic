@@ -19,15 +19,11 @@ RECORD_EVAL_NUMS = 'eval_nums'
 RECORD_DIMENSION = 'dimension'
 # The seconds of one action, from the collect rate of the robot's eval config.
 RECORD_CONTROL_DT = 'control_dt'
-# The count of layouts of the task in each layout set, by the index of the set. RoboDojo's own eval takes the layouts
-# of a set in order, and takes the next one in place of each layout that it finds unstable.
-RECORD_LAYOUTS = 'layouts'
 
 # The trial params that the task record gives, and the eval config reads.
 STEP_LIMIT = 'robodojo.step_limit'
 EVAL_NUMS = 'robodojo.eval_nums'
 CONTROL_DT = 'robodojo.control_dt'
-LAYOUTS = 'robodojo.layouts'
 # The trial params that the eval config owns: the layout set (0, 1 or 2) and the layout in that set.
 LAYOUT_SET = 'robodojo.layout_set'
 LAYOUT = 'robodojo.layout'
@@ -39,9 +35,12 @@ TOKEN_LAYOUT_SET = 'layout_set'
 DRAW_LAYOUT = 'layout'
 DRAW_SEED = 'seed'
 
-# The fault of an episode that RoboDojo finds unstable: at reset, the layout fails RoboDojo's stability check; after a
-# step, the task marks the episode unstable. RoboDojo's own eval leaves such a layout out of its count.
+# The fault of an episode that RoboDojo finds unstable: at reset, the layout fails RoboDojo's stability check in each
+# attempt; after a step, the task marks the episode unstable. RoboDojo's own eval leaves such a layout out of its count.
 FAULT_UNSTABLE_LAYOUT = 'unstable_layout'
+# The field of a step result that counts the attempts of the reset: 1 for a layout that passes RoboDojo's stability
+# check at once.
+LAYOUT_ATTEMPTS = 'layout_attempts'
 
 # The privileged fields of an observation. The eval records each one, and the policy never gets them.
 # The pose of each object as RoboDojo's checks read it: ``.<object>`` -> [x, y, z, qw, qx, qy, qz] in the env frame.
@@ -72,8 +71,6 @@ EVAL_CONFIG = 'arx_x5'
 # The section of the eval config that holds the collect rate, in Hz: the env takes one action at each tick.
 EVAL_CONFIG_OBSERVATION = 'observation'
 EVAL_CONFIG_COLLECT_FREQ = 'collect_freq'
-# The field of the eval config that names the directory of its layouts.
-EVAL_CONFIG_NAME = 'config_name'
 
 # RoboDojo's action key of the pose target of an arm, link 6 in the env frame as [x, y, z, qw, qx, qy, qz].
 POSE_TARGET = '{arm}_ee_pose'

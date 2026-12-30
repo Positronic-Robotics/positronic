@@ -300,18 +300,24 @@ def _urdf_origin(transform: geom.Transform3D) -> tuple[str, str]:
     return xyz, rpy
 
 
+def _read_arm(urdf_path: Path, mesh_dir: Path) -> tuple[ET.Element, dict[str, bytes]]:
+    """The URDF at ``urdf_path``, and each mesh that it names, from ``mesh_dir``."""
+    root = ET.fromstring(urdf_path.read_text())
+    names = sorted({mesh.attrib['filename'] for mesh in root.iter('mesh')})
+    return root, {name: (mesh_dir / name).read_bytes() for name in names}
+
+
 @lru_cache(maxsize=1)
 def bundled_yam_model() -> dict:
     """i2rt YAM model metadata: its URDF and meshes, and its joint names."""
     urdf_path = Path(__file__).resolve().parents[2] / 'assets' / 'i2rt_yam' / 'yam.urdf'
-    root = ET.fromstring(urdf_path.read_text())
-    mesh_files = {mesh.attrib['filename'] for mesh in root.iter('mesh')}
+    root, meshes = _read_arm(urdf_path, urdf_path.parent)
     attach_frame(root, GRIPPER_SITE, YAM_WRIST_LINK, _GRIPPER_YAM_XYZ, _GRIPPER_YAM_RPY)
     attach_frame(root, EE_LINK, GRIPPER_SITE, *_urdf_origin(YAM_GRASP_SITE_FRAME))
     return {
         roboarm_keys.ROBOT: 'i2rt_yam',
         roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
-        roboarm_keys.MESHES: {name: (urdf_path.parent / name).read_bytes() for name in sorted(mesh_files)},
+        roboarm_keys.MESHES: meshes,
         roboarm_keys.JOINT_NAMES: list(YAM_JOINT_NAMES),
     }
 
@@ -332,9 +338,7 @@ def bundled_trossen_model() -> dict:
     """Trossen WidowX AI model metadata: its URDF and meshes, and its joint names."""
     package = Path(__file__).resolve().parents[2]
     urdf_path = package / 'assets' / 'mujoco' / 'trossen_wxai' / 'wxai_follower.urdf'
-    root = ET.fromstring(urdf_path.read_text())
-    mesh_dir = urdf_path.parent / 'assets'
-    mesh_files = {mesh.attrib['filename'] for mesh in root.iter('mesh')}
+    root, meshes = _read_arm(urdf_path, urdf_path.parent / 'assets')
     # The URDF gets ``GRIPPER_SITE`` from the site of the MJCF, in the same body
     site = ET.parse(package / TROSSEN_MJCF_PATH).find(
         f".//body[@name='{TROSSEN_WRIST_LINK}']/site[@name='{GRIPPER_SITE}']"
@@ -348,7 +352,7 @@ def bundled_trossen_model() -> dict:
     return {
         roboarm_keys.ROBOT: 'trossen_wxai',
         roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
-        roboarm_keys.MESHES: {name: (mesh_dir / name).read_bytes() for name in sorted(mesh_files)},
+        roboarm_keys.MESHES: meshes,
         roboarm_keys.JOINT_NAMES: list(TROSSEN_JOINT_NAMES),
     }
 
@@ -361,13 +365,12 @@ ARX_X5_FLANGE_LINK = 'link6'
 def bundled_arx_x5_model() -> dict:
     """ARX X5 model metadata: its URDF and meshes, and its joint names."""
     urdf_path = Path(__file__).resolve().parents[2] / 'assets' / 'arx_x5' / 'X5A.urdf'
-    root = ET.fromstring(urdf_path.read_text())
-    mesh_files = {mesh.attrib['filename'] for mesh in root.iter('mesh')}
+    root, meshes = _read_arm(urdf_path, urdf_path.parent)
     attach_frame(root, GRIPPER_SITE, ARX_X5_FLANGE_LINK, *_urdf_origin(ARX_X5_FLANGE_FRAME.inv))
     return {
         roboarm_keys.ROBOT: 'arx_x5',
         roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
-        roboarm_keys.MESHES: {name: (urdf_path.parent / name).read_bytes() for name in sorted(mesh_files)},
+        roboarm_keys.MESHES: meshes,
         roboarm_keys.JOINT_NAMES: list(ARX_X5_JOINT_NAMES),
     }
 
@@ -380,12 +383,10 @@ def bundled_panda_model() -> dict:
     ``bundled_franka_model`` backfills the real arm.
     """
     urdf_path = Path(__file__).resolve().parents[2] / 'assets' / 'mujoco' / 'panda.urdf'
-    root = ET.fromstring(urdf_path.read_text())
-    mesh_dir = urdf_path.parent / 'assets'
-    mesh_files = {mesh.attrib['filename'] for mesh in root.iter('mesh')}
+    root, meshes = _read_arm(urdf_path, urdf_path.parent / 'assets')
     return {
         roboarm_keys.URDF: ET.tostring(root, encoding='unicode'),
-        roboarm_keys.MESHES: {name: (mesh_dir / name).read_bytes() for name in sorted(mesh_files)},
+        roboarm_keys.MESHES: meshes,
         roboarm_keys.JOINT_NAMES: [f'joint{i}' for i in range(1, 8)],
         # ``grip`` is recorded in [0, 1] (open→closed); each finger slides 0..0.04 m along its axis.
         roboarm_keys.GRIPPER: {
