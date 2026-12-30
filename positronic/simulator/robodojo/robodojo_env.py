@@ -173,18 +173,6 @@ class RobodojoEnv(EnvProtocol):
                 if not native.end_flag[slot]:
                     native.query_support_arm_traj(env_idx=slot)
 
-    @staticmethod
-    def _closure(robot: Any, gripper_q: float) -> float:
-        """The measured closure of the gripper in [0, 1]: the inverse of how RoboDojo maps a gripper command."""
-        # RoboDojo maps a gripper command of 1 to its open end, and the sign of the gripper says which end of the joint
-        # that is.
-        gripper_sign, opens_up = 'sign', 1
-        low, high = robot.gripper_scale
-        opening = (gripper_q - low) / (high - low)
-        if robot.gripper_move[gripper_sign] != opens_up:
-            opening = 1.0 - opening
-        return float(np.clip(1.0 - opening, 0.0, 1.0))
-
     def _checks(self, slot: int) -> dict[str, Any]:
         """The ``keys.CHECKS`` field: the counters of RoboDojo's reward manager."""
         rewards = self._native.reward_manager
@@ -201,15 +189,32 @@ class RobodojoEnv(EnvProtocol):
             keys.CHECKS_TRIGGER_QUERY_TARGETS: [query[4] for query in trigger_queries],
         })
 
-    def _commanded_grips(self, obs: dict[str, Any]) -> dict[str, np.float32]:
+    def _measured_grip(self, robot: Any, slot: int) -> float:
+        """The measured closure of the gripper in [0, 1]: the inverse of how RoboDojo maps a gripper command."""
+        gripper_q = float(self._numpy(self._articulation(robot).joint_pos[slot])[robot.gripper_joint_indices[0]])
+        # RoboDojo maps a gripper command of 1 to its open end, and the sign of the gripper says which end of the joint
+        # that is.
+        gripper_sign, opens_up = 'sign', 1
+        low, high = robot.gripper_scale
+        opening = (gripper_q - low) / (high - low)
+        if robot.gripper_move[gripper_sign] != opens_up:
+            opening = 1.0 - opening
+        return float(np.clip(1.0 - opening, 0.0, 1.0))
+
+    def _commanded_grips(self, obs: dict[str, Any], slot: int) -> dict[str, np.float32]:
         """The ``keys.COMMANDED_GRIP`` field, from the last command of each joint group in a RoboDojo observation."""
         commands = obs['action']
         manager = self._native.robot_manager
         grips = {}
         for arm, robot in self._arms():
-            # RoboDojo has no command before the robot's initial state, which a layout that fails the check never gets.
-            if (command := commands.get(manager.process_name(robot.gripper_name))) is not None:
-                grips[f'.{arm}'] = np.float32(command[0])
+            name = manager.process_name(robot.gripper_name)
+            if self._native.end_flag[slot] and name not in commands:
+                # RoboDojo has no command before the robot's initial state, which a layout that fails the check never
+                # gets. A policy still gets the observation of that layout, so it holds the measured opening.
+                opening = 1.0 - self._measured_grip(robot, slot)
+            else:
+                opening = commands[name][0]
+            grips[f'.{arm}'] = np.float32(opening)
         return grips
 
     def _flange_pose(self, robot: Any, slot: int) -> np.ndarray:
@@ -220,25 +225,24 @@ class RobodojoEnv(EnvProtocol):
 
     def _observe(self, obs: dict[str, Any], slot: int) -> dict[str, Any]:
         """The wire observation of ``slot`` from its RoboDojo observation: each arm's state and measured grip, the
-        colour frame of each camera, and the privileged fields."""
+        last gripper command, the colour frame of each camera, and the privileged fields."""
         # The key of the camera frames in a RoboDojo observation, and of the colour image of each camera.
         vision, color = 'vision', 'color'
         payload: dict[str, Any] = {
             keys.OBJECT_POSE: object_poses(self._native, slot),
             keys.CHECKS: self._checks(slot),
             keys.PROCESS_SCORE: np.float32(self._native.reward_manager.get_score()[slot]),
-            keys.COMMANDED_GRIP: self._commanded_grips(obs),
+            keys.COMMANDED_GRIP: self._commanded_grips(obs, slot),
         }
         for arm, robot in self._arms():
             q, dq = self._joints(robot, slot)
             pose = self._flange_pose(robot, slot)
-            gripper_q = self._numpy(self._articulation(robot).joint_pos[slot])[robot.gripper_joint_indices[0]]
             payload.update({
                 protocol.arm_channel(protocol.OBS_JOINT_POS, arm): q,
                 protocol.arm_channel(protocol.OBS_JOINT_VEL, arm): dq,
                 protocol.arm_channel(protocol.OBS_EEF_POS, arm): pose[:3].astype(np.float32),
                 protocol.arm_channel(protocol.OBS_EEF_QUAT, arm): pose[3:7].astype(np.float32),
-                protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(self._closure(robot, float(gripper_q))),
+                protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(self._measured_grip(robot, slot)),
             })
         for camera, frames in obs[vision].items():
             payload[camera] = np.ascontiguousarray(frames[color])
