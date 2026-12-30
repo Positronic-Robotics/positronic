@@ -173,18 +173,6 @@ class RobodojoEnv(EnvProtocol):
                 if not native.end_flag[slot]:
                     native.query_support_arm_traj(env_idx=slot)
 
-    def _measured_grip(self, robot: Any, slot: int) -> float:
-        """The measured closure of the gripper in [0, 1]: the inverse of how RoboDojo maps a gripper command."""
-        gripper_q = float(self._numpy(self._articulation(robot).joint_pos[slot])[robot.gripper_joint_indices[0]])
-        # RoboDojo maps a gripper command of 1 to its open end, and the sign of the gripper says which end of the joint
-        # that is.
-        gripper_sign, opens_up = 'sign', 1
-        low, high = robot.gripper_scale
-        opening = (gripper_q - low) / (high - low)
-        if robot.gripper_move[gripper_sign] != opens_up:
-            opening = 1.0 - opening
-        return float(np.clip(1.0 - opening, 0.0, 1.0))
-
     def _checks(self, slot: int) -> dict[str, Any]:
         """The ``keys.CHECKS`` field: the counters of RoboDojo's reward manager."""
         rewards = self._native.reward_manager
@@ -200,6 +188,18 @@ class RobodojoEnv(EnvProtocol):
             keys.CHECKS_TRIGGER_QUERY_COUNTS: [query[5] for query in trigger_queries],
             keys.CHECKS_TRIGGER_QUERY_TARGETS: [query[4] for query in trigger_queries],
         })
+
+    def _measured_grip(self, robot: Any, slot: int) -> float:
+        """The measured closure of the gripper in [0, 1]: the inverse of how RoboDojo maps a gripper command."""
+        gripper_q = float(self._numpy(self._articulation(robot).joint_pos[slot])[robot.gripper_joint_indices[0]])
+        # RoboDojo maps a gripper command of 1 to its open end, and the sign of the gripper says which end of the joint
+        # that is.
+        gripper_sign, opens_up = 'sign', 1
+        low, high = robot.gripper_scale
+        opening = (gripper_q - low) / (high - low)
+        if robot.gripper_move[gripper_sign] != opens_up:
+            opening = 1.0 - opening
+        return float(np.clip(1.0 - opening, 0.0, 1.0))
 
     def _commanded_grips(self, obs: dict[str, Any], slot: int) -> dict[str, np.float32]:
         """The ``keys.COMMANDED_GRIP`` field, from the last command of each joint group in a RoboDojo observation."""

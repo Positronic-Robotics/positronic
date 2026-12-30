@@ -54,10 +54,6 @@ def _check_task_list(conn: EnvConnection, task: str) -> int:
     return params[robodojo_keys.STEP_LIMIT]
 
 
-def _commanded_grip(obs: dict[str, Any], arm: str) -> float:
-    return float(obs[robodojo_keys.COMMANDED_GRIP][f'.{arm}'])
-
-
 def _check_privileged(obs: dict[str, Any]) -> None:
     """Assert the privileged fields of a reset frame: a pose per object, the check counters, and the process score."""
     poses = obs[robodojo_keys.OBJECT_POSE]
@@ -73,6 +69,10 @@ def _check_privileged(obs: dict[str, Any]) -> None:
     score = float(obs[robodojo_keys.PROCESS_SCORE])
     assert 0.0 <= score <= 100.0, f'the process score is {score}, outside [0, 100]'
     print(f'  privileged: {len(poses)} object poses, checks {dict(checks)}, process score {score}')
+
+
+def _commanded_grip(obs: dict[str, Any], arm: str) -> float:
+    return float(obs[robodojo_keys.COMMANDED_GRIP][f'.{arm}'])
 
 
 def _check_reset(conn: EnvConnection, token: dict[str, Any], draw: dict[str, Any]) -> dict[str, Any]:
