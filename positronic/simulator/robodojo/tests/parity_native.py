@@ -10,6 +10,7 @@ import runpy
 from pathlib import Path
 from typing import Any
 
+import isaac_compat
 import isaaclab.app  # pyright: ignore[reportMissingImports]
 import parity_record
 from env.global_configs import ROOT_DIR  # pyright: ignore[reportMissingImports]
@@ -56,7 +57,9 @@ class _RecordingAppLauncher(isaaclab.app.AppLauncher):
     """
 
     def __init__(self, *args: Any, **kwargs: Any):
+        isaac_compat.before_app()
         super().__init__(*args, **kwargs)
+        isaac_compat.after_app()
         from src.eval_client import eval_env  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
         from utils.cluttered_generator import UnStableError  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 

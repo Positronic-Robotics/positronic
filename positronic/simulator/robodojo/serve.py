@@ -12,6 +12,7 @@ import types
 from pathlib import Path
 from typing import Any
 
+import isaac_compat
 import keys
 import telemetry
 from env.camera_manager.capture.render_sync import add_zero_delay_kit_args  # pyright: ignore[reportMissingImports]
@@ -39,7 +40,9 @@ args.enable_cameras = True
 args.video = args.headless
 # Camera frames must not lag physics, as in RoboDojo's own eval.
 add_zero_delay_kit_args(args)
+isaac_compat.before_app()
 simulation_app = AppLauncher(args).app
+isaac_compat.after_app()
 
 
 # HACK: RoboDojo's ``eval_env`` imports XPolicyLab's policy client, and its ``EvalEnv`` connects to a policy server at
