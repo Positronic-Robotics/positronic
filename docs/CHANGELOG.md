@@ -10,15 +10,27 @@
 - In phone pose mode, keep the question in view on the station to answer an approval request.
 
 ### Inference
-- `Codec.run` and `Codec.wrap` pass missing predictions to `decode(None)`. The default decoder returns `None`; custom `decode` implementations receive the value and decide how to handle it.
-- `Codec` is a `Processor`. Use `with prepare(codec.run(runtime, capabilities, child)) as run:` with a child processor instead of `codec.wrap(inner)`. `wrap` takes synchronous functions only. Implement `signature(parent, child)` to declare encoder inputs; by default they are unspecified. Call `codec.meta()` and implement `meta` as a method, not a property. Training transforms still expose `.meta`.
-- Local policies declare [observation inputs](../positronic/policy/DESIGN.md#observation-signatures) with `obs = yield Signature(required=..., optional=...)`. The harness and replay no longer read `needs` from `meta()` or `Runtime.set_metadata()`. Include decision clock keys if you use them. `required` and `optional` accept iterables and now expose `frozenset`s instead of tuples. A bare yield leaves the choice to the caller; `Signature()` selects nothing. Published server and stack `needs` entries keep their wire meaning.
-- **Python API:** pass `Capabilities` after `runtime` in `Processor.run` and its overrides. In `Sequential`, a parent receives a child processor, not a prepared run. Start it with `prepare(child.run(runtime, offered))`. Codecs that encode observation fields describe them with `capabilities(parent)`. Declare expanding observation sources with `Observation(..., suffixes=...)`. The server wire format is unchanged.
-- Annotate generator implementations of `run` with `PolicyGenerator` or `ProcessorGenerator`. `PolicyRun` and `ProcessorRun` now describe prepared runs. Use `with prepare(policy.run(runtime, capabilities)) as run:` and read `run.signature` instead of unpacking a pair. Delegate an unprimed generator with `return (yield from policy.run(runtime, capabilities))` or a prepared run with `result, obs = yield from run.delegate(obs)`.
-- Replaced `Needs.pause_while_not_driving=True` with `Dagger(base, manager, shadow_base=False)` or `Source(..., shadow=False)` on the parent. Clients accept the default `False` in legacy metadata but reject an explicit pause requirement. See [selectors](../positronic/policy/PROCESSORS.md#selectors).
-- Removed `Needs.helpers` and the `helpers` argument to `check` and `unmet`. Selector roles and help requests are unchanged. Clients accept an empty `helpers` list from older servers but reject named helper requirements.
+
+#### Python API
+
+- **Processor runs.** Pass `Capabilities` after `runtime` in `Processor.run` and its overrides. Annotate generators with `PolicyGenerator` or `ProcessorGenerator`. `PolicyRun` and `ProcessorRun` now describe prepared runs.
+- **Composition.** In `Sequential`, a parent receives a child processor. Start it with `with prepare(child.run(runtime, offered)) as run:` and read `run.signature` instead of unpacking a pair. Delegate directly with `return (yield from child.run(runtime, offered))` or delegate a prepared run with `result, obs = yield from run.delegate(obs)`.
+- **Observation inputs.** Local policies [declare inputs](../positronic/policy/DESIGN.md#observation-signatures) with `obs = yield Signature(required=..., optional=...)`. Include any decision clock keys you read. Both fields accept iterables and now expose `frozenset`s instead of tuples. A bare yield leaves selection to the caller; `Signature()` selects nothing. Declare expanding observation sources with `Observation(..., suffixes=...)`.
+- **Pose frames.** Declare the [frame](../positronic/drivers/roboarm/README.md#declaring-pose-frames-in-a-policy) of each pose you read or command with `Signature(ee_frames=...)`. Declaring a command frame does not request the target as an observation.
+- **Episode metadata.** `Runtime.set_metadata()` and `Executor.metadata_snapshot()` are removed. The harness and replay read requirements from the run signature. Report episode settings with [`telemetry.set_static(name, value)`](#telemetry).
+- **Codecs.** `Codec` is a `Processor`. Use `prepare(codec.run(runtime, capabilities, child))` around a child processor. `codec.wrap()` takes synchronous functions only. Implement `capabilities(parent)` to describe encoded fields and `signature(parent, child)` to declare encoder inputs. By default, inputs are unspecified.
+- **Missing predictions.** `Codec.run` and `Codec.wrap` pass missing predictions to `decode(None)`. The default decoder returns `None`; custom decoders decide how to handle it.
+- **[Selectors](../positronic/policy/PROCESSORS.md#selectors).** Replace `Needs.pause_while_not_driving=True` with `Dagger(base, manager, shadow_base=False)` or `Source(..., shadow=False)` on the parent. `Needs.helpers` and the `helpers` argument to `check` and `unmet` are removed. Selector roles and help requests are unchanged.
+
+#### Deployment and compatibility
+
+- The Python signature changes preserve published `needs` and `ee_frames` entries. `Processor.meta()` still supplies deployment settings. Implement `codec.meta()` as a method; training transforms still expose `.meta` as a property.
+- Clients accept `pause_while_not_driving=False` and an empty `helpers` list in legacy metadata. They reject explicit pause requirements and named helpers.
 - `TransformImages` takes `crop`, a `CropBox` that cuts each frame before the resize. `crop` publishes version 3 of `transform_images`, so a client that predates it refuses the stack with the versions it supports. Without `crop` the codec publishes version 1 or 2, as before. `CropBox` moves from the ABC-DiT codecs to `positronic.dataset.transforms.image`.
 - `SelectObservationFields` takes `optional`, a list of output fields from `mapping`. The codec leaves out an optional field when its source is absent from the observation, and sends it when the source is present. Every other field is required, and an absent source raises `KeyError`. `optional` publishes version 2 of `select_observation_fields`, so a client that predates it refuses the stack with the versions it supports. Without `optional` the codec publishes version 1.
+
+#### Serving Ora
+
 - The `ora` vendor serves Ora, the bimanual YAM policy of Amazon FAR, through Ora's own model server ([#1826](https://github.com/Positronic-Robotics/positronic/pull/1826))
 - `docker/Dockerfile.serve-ora` builds a serving image of Ora for two YAM arms, with Ora's model server, its mixed-precision checkpoint and its drafter inside, so it starts with no network. It needs a Blackwell GPU
 

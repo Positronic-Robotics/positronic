@@ -3,6 +3,7 @@ from typing import assert_type
 import pytest
 
 from positronic import keys
+from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.policy.base import (
     Obs,
     PolicyEnd,
@@ -23,6 +24,21 @@ def test_a_signature_describes_sets_of_names_and_required_takes_precedence():
     assert signature.required == frozenset({keys.JOINTS, keys.GRIP})
     assert signature.optional == frozenset({keys.TASK})
     assert signature == Signature(required=(keys.JOINTS, keys.GRIP), optional=(keys.TASK,))
+
+
+def test_a_command_frame_is_independent_of_observation_selection():
+    frame = EEFrame(site=GRIPPER_SITE)
+    frames = {keys.TARGET_EE_POSE: frame}
+    signature = Signature(ee_frames=frames)
+    frames.clear()
+    assert signature.ee_frames == {keys.TARGET_EE_POSE: frame}
+    assert not signature.resolve([keys.TARGET_EE_POSE])
+
+
+def test_remapping_two_poses_to_one_signal_requires_agreement_on_the_frame():
+    signature = Signature(ee_frames={'left': EEFrame(site='a'), 'right': EEFrame(site='b')})
+    with pytest.raises(ValueError, match=keys.EE_POSE):
+        Signature.remap(signature, {'left': keys.EE_POSE, 'right': keys.EE_POSE})
 
 
 def test_resolve_selects_only_declared_names_without_reading_values():

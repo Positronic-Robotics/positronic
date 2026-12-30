@@ -1,8 +1,15 @@
 # Positronic Policy API
 
-This document explains the policy API and the decisions behind it. For the behavior,
-configuration and recorded outputs of individual processors, see the
-[processor guide](PROCESSORS.md).
+This document explains how processors prepare, compose and run, what the framework guarantees,
+and why. For individual components, see the [processor guide](PROCESSORS.md) and the
+[codec guide](codecs/README.md).
+
+<!-- Authors and reviewers (CODE_RULES.md: document-scope):
+What shared guarantee or design decision would a processor author miss without this addition?
+If the answer depends on a particular processor, codec, device or signal, put the details in
+its own guide. Link there from the shared contract where needed. A public field alone does
+not warrant a section. Keep proposals in docs/processor-execution.md.
+-->
 
 ## Introduction
 
@@ -298,10 +305,8 @@ prepares all its children and combines their input requirements before any of th
 step it decides which children to advance and whose commands to forward. A suspended child keeps
 its history and resumes with a fresh observation.
 
-A processor reports metadata about its definition, and writes episode values with
-`runtime.set_metadata(name, value)`. Each write copies its input and replaces the named value.
-For diagnostics, `telemetry.append(name, value)` appends to an episode series and `telemetry.set_static(name, value)`
-replaces a scoped static value. See [Recording and logging](#recording-and-logging).
+A run reports episode facts with `telemetry.set_static(name, value)` and appends samples
+with `telemetry.append(name, value)`. See [Recording and logging](#recording-and-logging).
 
 ### Remote policies
 
@@ -364,7 +369,8 @@ step. An input that the harness reads after the last step has a number that no s
 training, replay, and viewing while preserving the original message timestamps. These three names are reserved for
 the harness.
 Writing is synchronous and may slow execution. An episode's answer waits for recording to close.
-The harness stores episode metadata with the policy definition metadata before policy cleanup.
+The episode span names the policy before reset. Before cleanup, the harness copies the scalar
+fields of `inference.policy` to that span, including the server identity when available.
 
 A run, or a function that it submitted, appends a value to a series of the episode with
 `telemetry.append(name, value)`. The harness binds the episode log while running the policy. Without a
@@ -393,7 +399,7 @@ queues. After close, best-effort samples are lost and lossless appends raise.
 Do not mutate a published value. The harness includes these values in `inference.policy`. When profiling
 without a dataset writer, the episode log ignores series but retains static values for the episode span.
 It takes the final snapshot before cleanup, so publish updates as the run progresses, not only in `finally`.
-Static telemetry does not declare requirements or pose frames.
+Static telemetry does not declare run requirements.
 
 Profiling is independent of recording. Spans cover instrumented processor resumptions, codecs and
 submitted jobs, with parent-child links. A scope identifies the same computation across resumptions;
@@ -468,6 +474,9 @@ delivery. [examples/signature.py](examples/signature.py) shows how to diagnose a
 
 A bare `obs = yield` lets the parent choose the inputs. `obs = yield Signature()` asks for none.
 
+For runs that read or command end-effector poses, `Signature.ee_frames` also declares the
+[frame of each pose](../drivers/roboarm/README.md#declaring-pose-frames-in-a-policy).
+
 ### Preparing a child from its signature
 
 `prepare` advances the child to its first yield. A parent can then combine the child's requirements
@@ -487,7 +496,7 @@ passes only grip and images to the child. If the parent renames a field or gener
 `Signature.remap` translates the child's request before the parent merges it with its own.
 
 `select` uses `signature.resolve` to check names without reading values. The harness and replay
-select inputs after adding the clock and withholding poses whose frames the policy did not declare.
+select inputs after adding the clock and applying the rig’s restrictions.
 Selection leaves sampling and recording unchanged.
 
 `PolicyRun` exposes the generator's `send`, `throw` and `close` methods. `send` returns a `Step` or
@@ -534,8 +543,6 @@ Add `executor.start_tick()` to each outer observation for its decision time and 
 ```python
 # One runtime shared by the runs in an episode.
 class Runtime(ABC):
-    def set_metadata(self, name: str, value: Any) -> None: ...
-
     def submit(
         self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
     ) -> Answer[T]: ...
@@ -560,8 +567,9 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
 Policy = Processor[Obs, Step, PolicyEnd]
 ```
 
-`meta()` reports definition metadata. `to_spec()` declares a registered component
-name, version, and plain-data constructor arguments; compositions contain nested specs.
+`meta()` supplies settings for deployment before a run starts. It defaults to an empty dictionary.
+`to_spec()` declares a registered component name, version, and plain-data constructor arguments;
+compositions contain nested specs.
 
 A minimal policy yields no commands and asks to be called in 100 ms:
 
@@ -618,8 +626,7 @@ For example, in `Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20))`,
 function, with any codecs around it, as an ordinary callable.
 
 Codecs compose with `|` for sequential conversion and `&` for parallel conversion.
-`Sequential.meta()` flattens and combines component metadata, with later
-components winning on shared keys.
+For deployment, `Sequential.meta()` combines the settings published by its components.
 
 Each parent closes the runs it starts. External dependencies remain owned by their caller.
 

@@ -245,10 +245,11 @@ phail_v1 = joints.override(action=codecs.phail_v1_execution.override(action=_act
 
 # The pretrained DROID model (wan2.1) asserts exactly 320x180 frames; the wan2.2 fine-tunes resize the
 # 176-tall codec output at load, so only the DROID-serving codec needs the taller image.
+DROID_FPS = 15.0
 droid = codecs.compose.override(
     obs=dreamzero_obs.override(image_size=(IMAGE_WIDTH, 180)),
     action=codecs.droid_execution.override(action=_action),
-    training_fps=15.0,
+    training_fps=DROID_FPS,
 )
 droid_3cam = droid.override(**{'obs.exterior_camera_2': keys.EXTERIOR_IMAGE_2})
 
