@@ -7,6 +7,7 @@ from positronic import keys
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
+from positronic.policy import Capabilities
 from positronic.policy.codecs import LEROBOT_FEATURES, Codec
 from positronic.policy.codecs.tests.stated_cameras import check_presets
 from positronic.policy.needs import Needs, needs_entry
@@ -30,7 +31,10 @@ def raw_observation() -> dict:
 
 @pytest.mark.parametrize('name', ['ee_obs', 'ee_joints_obs', 'joints_obs', 'droid_obs', 'libero_obs'])
 def test_warmup_observation_carries_every_field_a_codec_encodes(name, raw_observation):
-    encoded = getattr(codecs, name).instantiate().encode(raw_observation)
+    codec = getattr(codecs, name).instantiate()
+    offered = codec.capabilities(Capabilities(frozenset(raw_observation)))
+    encoded = codec.encode(raw_observation)
+    assert offered.observations == set(encoded)
 
     assert set(encoded) <= set(openpi.warm_observation())
 
@@ -77,7 +81,9 @@ def test_observation_spec_round_trip_preserves_training_and_inference_layouts(pr
     codec = from_spec(json.loads(json.dumps(definition.to_spec())))
     assert isinstance(codec, Codec)
 
+    offered = codec.capabilities(Capabilities(frozenset(inputs)))
     encoded = codec.encode(inputs)
+    assert offered.observations == set(encoded)
     expected_state = np.concatenate([np.asarray(inputs[name]).reshape(-1) for name in features]).astype(np.float32)
     wrist = np.pad(inputs['hand'], ((2, 2), (0, 0), (0, 0)))
     exterior = np.pad(inputs['front'], ((0, 0), (2, 2), (0, 0)))

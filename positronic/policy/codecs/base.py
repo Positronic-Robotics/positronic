@@ -9,7 +9,7 @@ from positronic import telemetry, telemetry_keys
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, ProcessorGenerator, ProcessorRun, Step
+from positronic.policy.base import Capabilities, Obs, ProcessorGenerator, ProcessorRun, Step
 from positronic.policy.needs import joined_needs_entry
 from positronic.utils import merge_compatible, merge_dicts
 
@@ -31,6 +31,10 @@ class Codec:
 
     WIRE_NAME: ClassVar[str]
     WIRE_VERSION: ClassVar[int] = 1
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        """Describe the names encode can produce. The default encoder produces no fields."""
+        return Capabilities()
 
     def encode(self, data: Obs) -> Obs:
         """Treat the input as read-only. The result may share fields with it or compute them on access."""
@@ -153,6 +157,16 @@ class CommandsPathCodec(Codec):
     def _encode_command(self, values: cabc.Mapping[str, Any]) -> dict[str, Any]:
         raise NotImplementedError
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        if self._commands_path is None:
+            return Capabilities()
+
+        name = self._commands_path[0]
+        if name not in parent.observations:
+            return Capabilities()
+
+        return Capabilities(frozenset({name}))
+
     def encode(self, data: Obs) -> Obs:
         if self._commands_path is None or self._commands_path[0] not in data:
             return {}
@@ -207,6 +221,9 @@ class _ComposedCodec(Codec):
         self._left = left
         self._right = right
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return self._right.capabilities(self._left.capabilities(parent))
+
     def encode(self, data):
         return self._right.encode(self._left.encode(data))
 
@@ -243,6 +260,11 @@ class _ParallelCodec(Codec):
     def __init__(self, left: Codec, right: Codec):
         self._left = left
         self._right = right
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        left = self._left.capabilities(parent)
+        right = self._right.capabilities(parent)
+        return Capabilities(left.observations | right.observations)
 
     def encode(self, data):
         return merge_compatible(self._left.encode(data), self._right.encode(data))

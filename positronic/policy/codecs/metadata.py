@@ -4,6 +4,7 @@ from typing import Any
 from positronic_model_server.spec import ARGS, NAME, VERSION
 
 from positronic.dataset.transforms.episode import EpisodeTransform, Identity
+from positronic.policy.base import Capabilities
 
 from .base import Codec
 
@@ -40,6 +41,9 @@ class Metadata(Codec):
 
     def __init__(self, values: dict[str, Any]):
         self._values = dict(values)
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
 
     def encode(self, data):
         return data
