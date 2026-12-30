@@ -41,7 +41,7 @@ from positronic.simulator.env_server.server import EnvProtocol
 from positronic.simulator.env_server.tests.conftest import serve_env
 from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo import launcher
-from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
+from positronic.simulator.robodojo.adapter import CAMERAS, EVAL_LAYOUT_ATTEMPTS, RobodojoAdapter
 from positronic.simulator.robodojo.tests import parity, parity_record
 from positronic.simulator.robodojo.tests.parity import (
     DemoPolicy,
@@ -54,7 +54,7 @@ from positronic.simulator.robodojo.tests.parity import (
 from positronic.tests.testing_coutils import drive_scheduler
 
 
-def _record(name: str, instruction: str, *, step_limit: int, eval_nums: int, layouts: list[int]) -> dict[str, Any]:
+def _record(name: str, instruction: str, *, step_limit: int, eval_nums: int) -> dict[str, Any]:
     return {
         robodojo_keys.RECORD_NAME: name,
         protocol.TASK_INSTRUCTION: instruction,
@@ -62,12 +62,11 @@ def _record(name: str, instruction: str, *, step_limit: int, eval_nums: int, lay
         robodojo_keys.RECORD_EVAL_NUMS: eval_nums,
         robodojo_keys.RECORD_DIMENSION: 'generalization',
         robodojo_keys.RECORD_CONTROL_DT: 0.04,
-        robodojo_keys.RECORD_LAYOUTS: layouts,
     }
 
 
 class _Listing:
-    """The env server's task listing: two tasks of different step limits, episode counts and layouts for every spec."""
+    """The env server's task listing: two tasks of different step limits and episode counts for every spec."""
 
     def __init__(self) -> None:
         self.asked: list[dict[str, Any]] = []
@@ -75,8 +74,8 @@ class _Listing:
     def tasks(self, selection: dict[str, Any]) -> list[dict[str, Any]]:
         self.asked.append(selection)
         return [
-            _record('stack_bowls', 'Stack the three bowls together.', step_limit=800, eval_nums=3, layouts=[5, 4, 4]),
-            _record('stack_blocks_by_language', '', step_limit=400, eval_nums=2, layouts=[3, 2, 2]),
+            _record('stack_bowls', 'Stack the three bowls together.', step_limit=800, eval_nums=3),
+            _record('stack_blocks_by_language', '', step_limit=400, eval_nums=2),
         ]
 
 
@@ -93,9 +92,7 @@ def _layouts(trials: list) -> list[tuple[str, int, int]]:
     return [(s[eval_keys.TASK], s[robodojo_keys.LAYOUT_SET], s[robodojo_keys.LAYOUT]) for s in scenes]
 
 
-def test_the_benchmark_runs_every_layout_of_layout_set_0_with_the_spares_after_the_episodes_of_robodojos_eval(
-    listing: _Listing,
-):
+def test_the_benchmark_runs_the_episodes_of_robodojos_own_eval_on_layout_set_0(listing: _Listing):
     ev = robodojo_cfg.benchmark.instantiate()
     assert listing.asked == []
 
@@ -106,26 +103,10 @@ def test_the_benchmark_runs_every_layout_of_layout_set_0_with_the_spares_after_t
         ('stack_bowls', 0, 0),
         ('stack_bowls', 0, 1),
         ('stack_bowls', 0, 2),
-        ('stack_bowls', 0, 3),
-        ('stack_bowls', 0, 4),
         ('stack_blocks_by_language', 0, 0),
         ('stack_blocks_by_language', 0, 1),
-        ('stack_blocks_by_language', 0, 2),
     ]
-    assert [trial.meta[eval_keys.TRIAL_INDEX] for trial in trials] == list(range(8))
-
-
-def test_a_sweep_of_another_layout_set_runs_every_layout_of_that_set(listing: _Listing):
-    trials = list(robodojo_cfg.benchmark.override(layout_set=1).instantiate().tasks())
-
-    assert [(task, layout) for task, _, layout in _layouts(trials)] == [
-        ('stack_bowls', 0),
-        ('stack_bowls', 1),
-        ('stack_bowls', 2),
-        ('stack_bowls', 3),
-        ('stack_blocks_by_language', 0),
-        ('stack_blocks_by_language', 1),
-    ]
+    assert [trial.meta[eval_keys.TRIAL_INDEX] for trial in trials] == [0, 1, 2, 3, 4]
 
 
 @pytest.mark.parametrize(
@@ -162,6 +143,18 @@ def test_a_trial_count_runs_that_many_layouts_of_each_task_from_the_first(listin
     trials = list(robodojo_cfg.benchmark.override(trial_count=4).instantiate().tasks())
 
     assert [layout for _, _, layout in _layouts(trials)] == [0, 1, 2, 3, 0, 1, 2, 3]
+
+
+@pytest.mark.parametrize(('layout_set', 'layouts'), [(0, [*range(29), 30]), (1, [*range(30)])])
+def test_the_next_layout_takes_the_place_of_one_that_is_unstable_every_time(
+    monkeypatch: pytest.MonkeyPatch, listing: _Listing, layout_set: int, layouts: list[int]
+):
+    record = _record('general_pickup', '', step_limit=200, eval_nums=30)
+    monkeypatch.setattr(listing, 'tasks', lambda selection: [record])
+
+    trials = list(robodojo_cfg.benchmark.override(layout_set=layout_set).instantiate().tasks())
+
+    assert [layout for _, _, layout in _layouts(trials)] == layouts
 
 
 def test_the_trials_of_one_task_share_a_token_and_draw_their_own_layouts(listing: _Listing):
@@ -209,7 +202,7 @@ def test_a_timeout_and_a_trial_count_must_be_finite_and_positive(arg: str, value
 def test_a_trial_lists_the_first_text_of_its_task(listing: _Listing):
     trials = list(robodojo_cfg.benchmark.instantiate().tasks())
 
-    assert [trial.instruction for trial in trials] == ['Stack the three bowls together.'] * 5 + [''] * 3
+    assert [trial.instruction for trial in trials] == ['Stack the three bowls together.'] * 3 + [''] * 2
 
 
 _LAYOUT_TEXT = 'Stack the red block on the blue block.'
@@ -227,8 +220,11 @@ class _ServedEnv(EnvProtocol):
 
     _STEP_LIMIT = 2
 
+    def __init__(self) -> None:
+        self.attempts = 1
+
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
-        return [_record('stack_blocks_by_language', '', step_limit=self._STEP_LIMIT, eval_nums=1, layouts=[1])]
+        return [_record('stack_blocks_by_language', '', step_limit=self._STEP_LIMIT, eval_nums=1)]
 
     @staticmethod
     def _raw_obs() -> dict[str, Any]:
@@ -258,7 +254,12 @@ class _ServedEnv(EnvProtocol):
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         self._steps += 1
         done = self._steps >= self._STEP_LIMIT
-        slot = {protocol.FRAME_OBS: self._raw_obs(), protocol.FRAME_DONE: done, protocol.FRAME_SUCCESS: False}
+        slot = {
+            protocol.FRAME_OBS: self._raw_obs(),
+            protocol.FRAME_DONE: done,
+            protocol.FRAME_SUCCESS: False,
+            robodojo_keys.LAYOUT_ATTEMPTS: self.attempts,
+        }
         return {protocol.SLOTS: [slot], protocol.FRAME_CONTROL_DT: 0.04}
 
     def close(self) -> None:
@@ -266,15 +267,16 @@ class _ServedEnv(EnvProtocol):
 
 
 @pytest.fixture
-def served(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def served(monkeypatch: pytest.MonkeyPatch) -> Iterator[_ServedEnv]:
     """The eval's env server: a ``_ServedEnv`` on a local port in place of a RoboDojo process."""
-    with serve_env(_ServedEnv()) as address:
+    env = _ServedEnv()
+    with serve_env(env) as address:
         monkeypatch.setattr(robodojo_cfg, 'serve_robodojo', lambda: nullcontext(address))
-        yield
+        yield env
 
 
 @pytest.mark.timeout(60.0)
-def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_its_verdict(served: None):
+def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_its_verdict(served: _ServedEnv):
     ev = robodojo_cfg.stack_bowls.instantiate()
     (trial,) = ev.tasks()
     assert trial.instruction == ''
@@ -289,7 +291,7 @@ def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_
         assert instruction.value == _LAYOUT_TEXT
         drive_scheduler(scheduler, steps=10)
 
-        assert done.value == {eval_keys.SUCCESS: False}
+        assert done.value == {eval_keys.SUCCESS: False, EVAL_LAYOUT_ATTEMPTS: 1}
 
 
 def test_the_eval_records_the_privileged_signals_that_the_env_sends():
@@ -301,7 +303,7 @@ def test_the_eval_records_the_privileged_signals_that_the_env_sends():
 
 
 @pytest.mark.timeout(60.0)
-def test_the_privileged_signals_reach_the_eval_from_the_served_env(served: None):
+def test_the_privileged_signals_reach_the_eval_from_the_served_env(served: _ServedEnv):
     ev = robodojo_cfg.stack_bowls.instantiate()
     (trial,) = ev.tasks()
     with pimm.World(virtual_time=True) as world:
@@ -365,7 +367,9 @@ def test_robodojo_scores_the_first_layouts_of_a_task_with_no_unstable_fault():
 
 
 @pytest.mark.timeout(60.0)
-def test_a_recorded_episode_gives_the_verdict_the_score_and_the_actions_of_robodojos_eval(served: None, tmp_path: Path):
+def test_a_recorded_episode_gives_the_verdict_the_score_and_the_actions_of_robodojos_eval(
+    served: _ServedEnv, tmp_path: Path
+):
     with pos3.mirror():
         main(policy=DemoPolicy(), evals=[robodojo_cfg.stack_bowls.instantiate()], output_dir=str(tmp_path))
 
@@ -378,7 +382,17 @@ def test_a_recorded_episode_gives_the_verdict_the_score_and_the_actions_of_robod
 
 
 @pytest.mark.timeout(60.0)
-def test_the_demo_policy_sends_zero_joints_and_a_closed_gripper_to_each_arm(served: None, tmp_path: Path):
+def test_a_layout_that_needed_a_second_attempt_is_unstable_for_the_parity_check(served: _ServedEnv, tmp_path: Path):
+    served.attempts = 2
+    with pos3.mirror():
+        main(policy=DemoPolicy(), evals=[robodojo_cfg.stack_bowls.instantiate()], output_dir=str(tmp_path))
+
+    (episode,) = read_positronic(tmp_path)
+    assert (episode.layout, episode.unstable) == (0, True)
+
+
+@pytest.mark.timeout(60.0)
+def test_the_demo_policy_sends_zero_joints_and_a_closed_gripper_to_each_arm(served: _ServedEnv, tmp_path: Path):
     with pos3.mirror():
         main(policy=DemoPolicy(), evals=[robodojo_cfg.stack_bowls.instantiate()], output_dir=str(tmp_path))
 
@@ -434,6 +448,13 @@ def test_the_parity_check_reports_each_difference_of_an_episode(ours: EpisodeRes
     assert list(compare(native, native, 1, 0.01, 0.05)) == []
     (line, *_) = compare(native, [EpisodeResult(0, unstable=True), ours], 1, 0.01, 0.05)
     assert difference in line
+
+
+def test_the_parity_check_accepts_a_sweep_that_leaves_an_unstable_layout_out():
+    native = [EpisodeResult(0, unstable=True), _episode(1)]
+
+    assert list(compare(native, [_episode(1)], 1, 0.01, 0.05)) == []
+    assert list(compare(native, [EpisodeResult(0, unstable=True)], 1, 0.01, 0.05)) != []
 
 
 class _Spawned(Exception):
