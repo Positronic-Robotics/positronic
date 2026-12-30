@@ -1,5 +1,7 @@
 """What the launcher installs, fetches and hands its env-server subprocess."""
 
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -8,6 +10,7 @@ from typing import Any
 import pytest
 
 from positronic.simulator.robodojo import launcher
+from positronic.tests.testing_sigterm import SLEEP, check_sigterm_ends_the_child
 
 _ASSETS = ('Scenes/kitchen/table.usd', 'Robots/x5/curobo_tmp.yml')
 
@@ -25,6 +28,16 @@ def _write_assets(src: Path, names: tuple[str, ...] = _ASSETS, revision: str = l
 
 
 _Spawn = Callable[..., SimpleNamespace]
+
+
+class _StubProcess:
+    """Stands in for the spawned server, and ends at once."""
+
+    def terminate(self) -> None:
+        pass
+
+    def wait(self, timeout: float | None = None) -> int:
+        return 0
 
 
 @pytest.fixture
@@ -55,11 +68,11 @@ def spawn(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> _Spawn:
             if str(launcher._FETCH_SCRIPT) in runs[-1].command:
                 fetch(tmp_path)
 
-        monkeypatch.setattr(
-            launcher,
-            'subprocess',
-            SimpleNamespace(run=run, Popen=lambda command, **kwargs: server.update(command=command, **kwargs)),
-        )
+        def popen(command: list[str], **kwargs: Any) -> _StubProcess:
+            server.update(command=command, **kwargs)
+            return _StubProcess()
+
+        monkeypatch.setattr(launcher, 'subprocess', SimpleNamespace(run=run, Popen=popen))
         launcher._spawn('localhost', 4242, max_envs)
         return SimpleNamespace(runs=runs, installs=installs, server=server, src=tmp_path)
 
@@ -226,8 +239,38 @@ def test_isaac_sims_starlette_overrides_the_pin_of_isaac_lab():
     assert 'starlette==0.45.3' in _pins(launcher._ROBODOJO_OVERRIDES)
 
 
+def _flag(command: list[str], name: str) -> str:
+    return command[command.index(name) + 1]
+
+
 @pytest.mark.parametrize('max_envs', [1, 5])
 def test_the_server_steps_the_episodes_that_the_launcher_asks_for(spawn: _Spawn, max_envs: int):
     command = spawn(max_envs=max_envs).server['command']
 
-    assert command[command.index('--max-envs') + 1] == str(max_envs)
+    assert _flag(command, '--max-envs') == str(max_envs)
+
+
+def test_the_command_of_a_shared_server_passes_its_arguments_to_the_env_server(
+    spawned: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+):
+    argv = ['launcher', '--max-envs', '8', '--host', '0.0.0.0', '--port', '9000', '--join-deadline', '45']
+    monkeypatch.setattr(sys, 'argv', argv)
+    with pytest.raises(SystemExit) as exit_info:
+        launcher.main()
+
+    command = spawned.server['command']
+    assert exit_info.value.code == 0
+    assert _flag(command, '--max-envs') == '8'
+    assert _flag(command, '--host') == '0.0.0.0'
+    assert _flag(command, '--port') == '9000'
+    assert _flag(command, '--join-deadline') == '45.0'
+
+
+def _run_the_shared_server() -> None:
+    launcher._spawn = lambda *args: subprocess.Popen(SLEEP)
+    sys.argv = ['launcher', '--max-envs', '8', '--port', '9000']
+    launcher.main()
+
+
+def test_sigterm_ends_the_shared_server_with_its_launcher():
+    check_sigterm_ends_the_child(_run_the_shared_server)

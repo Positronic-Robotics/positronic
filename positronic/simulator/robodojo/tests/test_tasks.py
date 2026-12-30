@@ -10,6 +10,7 @@ import json
 import runpy
 import subprocess
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -315,6 +316,63 @@ def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_
         drive_scheduler(scheduler, steps=10)
 
         assert done.value == {eval_keys.SUCCESS: False, EVAL_LAYOUT_ATTEMPTS: 1}
+
+
+@pytest.fixture
+def no_launch(monkeypatch: pytest.MonkeyPatch) -> None:
+    def launch() -> None:
+        raise AssertionError('an eval that names an env server launched one of its own')
+
+    monkeypatch.setattr(robodojo_cfg, 'serve_robodojo', launch)
+
+
+def test_an_eval_with_an_env_server_drives_that_server_and_launches_none(no_launch: None):
+    with serve_env(_ServedEnv()) as (host, port):
+        trials = robodojo_cfg.stack_blocks.override(env_server=f'{host}:{port}').instantiate().tasks()
+
+    assert _layouts(list(trials)) == [('stack_blocks_by_language', 0, 0)]
+
+
+@pytest.mark.parametrize('env_server', ['localhost', 'localhost:port', ':8765'])
+def test_an_env_server_without_a_host_and_a_port_is_refused(env_server: str):
+    with pytest.raises(ValueError, match='--eval.env_server is host:port'):
+        robodojo_cfg.benchmark.override(env_server=env_server).instantiate()
+
+
+class _SharedEnv(_ServedEnv):
+    """``_ServedEnv`` with four slots, which keeps the draws and the slot count of each reset."""
+
+    def __init__(self):
+        self.resets: list[tuple[dict[int, Any], int | None]] = []
+
+    @property
+    def num_slots(self) -> int:
+        return 4
+
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
+        self.resets.append((draws, slots))
+        frame = super().reset(token, draws, slots)
+        return {**frame, protocol.SLOTS: frame[protocol.SLOTS] * (slots or self.num_slots)}
+
+
+@pytest.mark.timeout(60.0)
+def test_the_evals_of_a_batch_share_one_reset_of_the_env_server_with_the_draw_of_each(no_launch: None):
+    env, seeds = _SharedEnv(), [100, 200]
+
+    with serve_env(env) as (host, port), ThreadPoolExecutor(len(seeds)) as pool:
+
+        def reset_first_trial(seed: int) -> None:
+            shared = {'env_server': f'{host}:{port}', 'batch_size': len(seeds)}
+            ev = robodojo_cfg.stack_blocks.override(seed=seed, **shared).instantiate()
+            (trial,) = ev.tasks()
+            (proxy,) = ev.embodiment.control_systems
+            proxy.reset(trial.prepare_args[eval_keys.SCENE])
+
+        list(pool.map(reset_first_trial, seeds))
+
+    ((draws, slots),) = env.resets
+    assert slots == 2
+    assert sorted(draw[robodojo_keys.DRAW_SEED] for draw in draws.values()) == seeds
 
 
 def test_the_eval_records_the_privileged_signals_that_the_env_sends():

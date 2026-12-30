@@ -17,12 +17,18 @@ import telemetry
 from env.camera_manager.capture.render_sync import add_zero_delay_kit_args  # pyright: ignore[reportMissingImports]
 from isaaclab.app import AppLauncher  # pyright: ignore[reportMissingImports]
 from robodojo_env import RobodojoEnv
-from server import EnvServer
+from server import DEFAULT_JOIN_DEADLINE, EnvServer
 
 parser = argparse.ArgumentParser(description='Serve RoboDojo over the env-server protocol.')
 parser.add_argument('--host', default='localhost')
 parser.add_argument('--port', type=int)
 parser.add_argument('--max-envs', type=int, default=1, help='the most episodes this server steps at once')
+parser.add_argument(
+    '--join-deadline',
+    type=float,
+    default=DEFAULT_JOIN_DEADLINE,
+    help='seconds the first reset of a batch waits for the slots that have not asked for it',
+)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 # The Kit extensions that RoboDojo's eval script enables.
@@ -131,7 +137,7 @@ def main() -> None:
     env = robodojo_env()
     # Under --timing the parent forwards the telemetry dir and run id through the environment. Inert otherwise.
     with telemetry.bind_from_env():
-        EnvServer(env, args.host, args.port).serve_forever()
+        EnvServer(env, args.host, args.port, join_deadline=args.join_deadline).serve_forever()
     simulation_app.close()
 
 
