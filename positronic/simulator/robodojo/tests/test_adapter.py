@@ -71,6 +71,23 @@ def test_the_observations_hold_each_arm_its_grip_and_each_camera():
         assert obs[logical].array.shape == (480, 640, 3)
 
 
+def test_the_privileged_signals_are_the_object_poses_the_checks_the_process_score_and_the_commanded_grips():
+    privileged_fields = {
+        robodojo_keys.OBJECT_POSE: {'.bowl0': np.zeros(7, dtype=np.float32)},
+        robodojo_keys.CHECKS: {f'.{robodojo_keys.CHECKS_LEFT}': np.int64(2)},
+        robodojo_keys.PROCESS_SCORE: np.float32(15.0),
+        robodojo_keys.COMMANDED_GRIP: {'.left': np.float32(1.0), '.right': np.float32(0.0)},
+    }
+    raw = {**_raw_obs(), **privileged_fields}
+    adapter = RobodojoAdapter(CAMERAS)
+
+    privileged = adapter.privileged(raw)
+
+    assert privileged.keys() == privileged_fields.keys()
+    assert all(privileged[name] is value for name, value in privileged_fields.items())
+    assert not privileged.keys() & adapter.observations(raw).keys()
+
+
 def test_the_adapter_drives_both_arms_with_a_grip_each():
     adapter = RobodojoAdapter(CAMERAS)
 
