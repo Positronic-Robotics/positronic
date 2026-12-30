@@ -27,9 +27,9 @@ def tensor_api(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
         package.__path__ = []
         monkeypatch.setitem(sys.modules, name, package)
     api = types.ModuleType('omni.physics.tensors.api')
-    api.RigidBodyView = _RigidBodyView  # pyright: ignore[reportAttributeAccessIssue]
-    api.DeformableBodyView = _DeformableBodyView  # pyright: ignore[reportAttributeAccessIssue]
-    api.DeformableMaterialView = object  # pyright: ignore[reportAttributeAccessIssue]
+    monkeypatch.setattr(api, 'RigidBodyView', _RigidBodyView, raising=False)
+    monkeypatch.setattr(api, 'DeformableBodyView', _DeformableBodyView, raising=False)
+    monkeypatch.setattr(api, 'DeformableMaterialView', object, raising=False)
     monkeypatch.setitem(sys.modules, api.__name__, api)
     monkeypatch.setattr(sys, 'meta_path', list(sys.meta_path))
     for name in ('omni.physics.tensors.impl', 'omni.physics.tensors.impl.api'):
@@ -40,7 +40,7 @@ def tensor_api(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
 
 
 def test_the_old_path_of_the_tensor_api_gives_the_new_module(tensor_api: types.ModuleType):
-    isaac_compat.before_app()
+    isaac_compat.alias_tensor_api()
 
     old = importlib.import_module('omni.physics.tensors.impl.api')
 
@@ -49,7 +49,7 @@ def test_the_old_path_of_the_tensor_api_gives_the_new_module(tensor_api: types.M
 
 
 def test_only_the_old_path_changes(tensor_api: types.ModuleType):
-    isaac_compat.before_app()
+    isaac_compat.alias_tensor_api()
 
     with pytest.raises(ModuleNotFoundError):
         importlib.import_module('omni.physics.tensors.other')

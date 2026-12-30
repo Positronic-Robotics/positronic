@@ -40,9 +40,9 @@ args.enable_cameras = True
 args.video = args.headless
 # Camera frames must not lag physics, as in RoboDojo's own eval.
 add_zero_delay_kit_args(args)
-isaac_compat.before_app()
+isaac_compat.alias_tensor_api()
 simulation_app = AppLauncher(args).app
-isaac_compat.after_app()
+isaac_compat.restore_app_names()
 
 
 # HACK: RoboDojo's ``eval_env`` imports XPolicyLab's policy client, and its ``EvalEnv`` connects to a policy server at

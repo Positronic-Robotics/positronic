@@ -1,13 +1,15 @@
 """Simulates RoboDojo's garments as PhysX surface deformables, on an Isaac Sim that has no particle cloth.
 
 RoboDojo's ``GarmentObject`` extends Isaac Sim's particle cloth, which Isaac Sim 6.0 removed. Here the garment stays a
-plain mesh until RoboDojo puts the objects of a scene at their saved poses, and it joins the simulation there. RoboDojo
-still reads the garment by the vertices of the same mesh, so its rewards keep their landmarks.
+plain mesh until RoboDojo has put the objects of a scene at their saved poses, and then it joins the simulation.
+RoboDojo still reads the garment by the vertices of the same mesh, so its rewards keep their landmarks.
 
 The cloth model is another one: a fold does not move as particle cloth does, and the scores of the garment tasks do not
 compare with scores from Isaac Sim 5.1.
 """
 
+import functools
+from collections.abc import Callable
 from typing import Any
 
 import isaacsim.core.prims  # pyright: ignore[reportMissingImports]
@@ -17,18 +19,6 @@ from isaacsim.core.prims import SingleXFormPrim  # pyright: ignore[reportMissing
 from omni.physx import get_physx_cooking_interface  # pyright: ignore[reportMissingImports]
 from omni.physx.scripts import deformableUtils, physicsUtils  # pyright: ignore[reportMissingImports]
 from pxr import PhysxSchema, UsdGeom  # pyright: ignore[reportMissingImports]
-
-
-class _ClothMesh(SingleXFormPrim):
-    """Takes the place of ``SingleClothPrim``, the base of ``GarmentObject``: the mesh, with no cloth on it."""
-
-    def __init__(self, prim_path: str, name: str, scale: Any, **_particle_cloth: Any):
-        super().__init__(prim_path=prim_path, name=name, scale=scale)
-
-    def _get_points_pose(self) -> torch.Tensor:
-        """The vertices in the frame of the mesh, where PhysX writes them after each step."""
-        return torch.from_numpy(np.array(UsdGeom.Mesh(self.prim).GetPointsAttr().Get(), dtype=np.float32))
-
 
 # The cloth in SI units. The values are those of RoboDojo pull request 74, which ran whole garment episodes with them.
 _MATERIAL = {
@@ -89,16 +79,44 @@ def _simulate(garment: Any) -> None:
     get_physx_cooking_interface().cook_auto_deformable_body(root_path)
 
 
+def _settle_then_simulate(place_objects: Callable[..., None]) -> Callable[..., None]:
+    """``SceneManager.apply_saved_poses``, which also adds the cloth, after ``place_objects`` places every object.
+
+    A new body on the stage makes PhysX read each rigid object again at its last stepped pose. A pose that RoboDojo set
+    after that step is lost, so the cloth waits for the steps at the end of ``place_objects``.
+    """
+    # As many steps as RoboDojo gives the objects of a scene after it places them.
+    settle_steps = 20
+
+    @functools.wraps(place_objects)
+    def apply_saved_poses(self: Any, env_idx_list: list[int]) -> None:
+        place_objects(self, env_idx_list)
+        garments = [garment for env_idx in env_idx_list for garment in self._garment_objects[env_idx].values()]
+        if not garments:
+            return
+        for garment in garments:
+            _simulate(garment)
+        for _ in range(settle_steps):
+            self.sim.sim_step(render=False)
+
+    return apply_saved_poses
+
+
+class _ClothMesh(SingleXFormPrim):
+    """Takes the place of ``SingleClothPrim``, the base of ``GarmentObject``: the mesh, with no cloth on it."""
+
+    def __init__(self, prim_path: str, name: str, scale: Any, **_particle_cloth: Any):
+        super().__init__(prim_path=prim_path, name=name, scale=scale)
+
+    def _get_points_pose(self) -> torch.Tensor:
+        """The vertices in the frame of the mesh, where PhysX writes them after each step."""
+        return torch.from_numpy(np.array(UsdGeom.Mesh(self.prim).GetPointsAttr().Get(), dtype=np.float32))
+
+
 def install() -> None:
     """Make every garment that RoboDojo spawns from here on a surface deformable."""
     isaacsim.core.prims.SingleClothPrim = _ClothMesh
-    # The class takes its base from ``isaacsim.core.prims`` at import.
-    from env.scene_manager.objects import garment  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    # The scene manager imports ``GarmentObject``, which takes its base from ``isaacsim.core.prims`` at import.
+    from env.scene_manager.scene_manager import SceneManager  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-    restore_pose = garment.GarmentObject.apply_saved_pose
-
-    def apply_saved_pose(self: Any) -> None:
-        restore_pose(self)
-        _simulate(self)
-
-    garment.GarmentObject.apply_saved_pose = apply_saved_pose
+    SceneManager.apply_saved_poses = _settle_then_simulate(SceneManager.apply_saved_poses)

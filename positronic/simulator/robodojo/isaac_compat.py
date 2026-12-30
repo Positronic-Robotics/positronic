@@ -1,8 +1,8 @@
 """Lets RoboDojo and its Isaac Lab fork, written for Isaac Sim 5.1, run on Isaac Sim 6.0.
 
 Isaac Sim 6.0 renamed or removed a few names of its Python API. This module puts each one back at runtime, so the
-pinned checkouts stay unedited. It runs in RoboDojo's own interpreter: ``before_app`` before the Isaac app starts, and
-``after_app`` once it runs, before the first import of a RoboDojo module that needs the app.
+pinned checkouts stay unedited. It runs in RoboDojo's own interpreter: ``alias_tensor_api`` before the Isaac app
+starts, and ``restore_app_names`` once it runs, before the first import of a RoboDojo module that needs the app.
 """
 
 import functools
@@ -14,10 +14,6 @@ import types
 from collections.abc import Sequence
 from typing import Any
 
-_TENSOR_API = 'omni.physics.tensors.api'
-# The views that Isaac Lab names in annotations, and the views that took their place.
-_RENAMED_VIEWS = {'SoftBodyView': 'DeformableBodyView', 'SoftBodyMaterialView': 'DeformableMaterialView'}
-
 
 class _TensorApiAlias(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     """Serves ``omni.physics.tensors.api`` at its Isaac Sim 5.1 path, ``omni.physics.tensors.impl.api``.
@@ -27,6 +23,9 @@ class _TensorApiAlias(importlib.abc.MetaPathFinder, importlib.abc.Loader):
 
     _PACKAGE = 'omni.physics.tensors.impl'
     _MODULE = f'{_PACKAGE}.api'
+    _NEW_MODULE = 'omni.physics.tensors.api'
+    # The views that Isaac Lab names in annotations, and the views that took their place.
+    _RENAMED_VIEWS = {'SoftBodyView': 'DeformableBodyView', 'SoftBodyMaterialView': 'DeformableMaterialView'}
 
     def find_spec(
         self, fullname: str, path: Sequence[str] | None, target: types.ModuleType | None = None
@@ -38,13 +37,13 @@ class _TensorApiAlias(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def exec_module(self, module: types.ModuleType) -> None:
         if module.__name__ == self._PACKAGE:
             return
-        api = importlib.import_module(_TENSOR_API)
+        api = importlib.import_module(self._NEW_MODULE)
         module.__dict__.update({name: value for name, value in vars(api).items() if not name.startswith('__')})
-        for old, new in _RENAMED_VIEWS.items():
+        for old, new in self._RENAMED_VIEWS.items():
             setattr(module, old, getattr(api, new))
 
 
-def before_app() -> None:
+def alias_tensor_api() -> None:
     """Put back the names that Isaac Lab's extensions import while the Isaac app starts."""
     sys.meta_path.insert(0, _TensorApiAlias())
 
@@ -66,7 +65,7 @@ def _without_removed_parameters(add_material: Any) -> Any:
     return add
 
 
-def after_app() -> None:
+def restore_app_names() -> None:
     """Put back the names that Isaac Lab and RoboDojo use once the Isaac app runs."""
     # These modules import only while the app runs.
     import omni.physx  # noqa: PLC0415  # pyright: ignore[reportMissingImports]

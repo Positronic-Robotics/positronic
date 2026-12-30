@@ -57,9 +57,9 @@ class _RecordingAppLauncher(isaaclab.app.AppLauncher):
     """
 
     def __init__(self, *args: Any, **kwargs: Any):
-        isaac_compat.before_app()
+        isaac_compat.alias_tensor_api()
         super().__init__(*args, **kwargs)
-        isaac_compat.after_app()
+        isaac_compat.restore_app_names()
         from src.eval_client import eval_env  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
         from utils.cluttered_generator import UnStableError  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
