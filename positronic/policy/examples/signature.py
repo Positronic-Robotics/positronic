@@ -1,8 +1,6 @@
-"""What a policy needs, and the check that names what a run does not give.
+"""Check a run signature against a rig with no wrist camera.
 
-    uv run --locked python positronic/policy/examples/needs.py
-
-Check the run signature against the names offered by a rig with no wrist camera.
+uv run --locked python positronic/policy/examples/signature.py
 """
 
 from positronic import keys

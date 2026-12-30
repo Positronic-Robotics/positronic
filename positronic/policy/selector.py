@@ -141,7 +141,7 @@ class Selector(Policy):
 
     Each step records the source that drives, or ``MIX`` with the mix, the outputs of each source under its name, and
     the commands of each other source as its shadow (see ``control``). The pick rule sees only the steps of sources
-    with ``shadow=True``. The selector calls the others only when the rule gives them a share (see ``docs/needs.md``).
+    with ``shadow=True``. The selector calls the others only when the rule gives them a share.
     A driver asks a helper for help with a ``Help`` in its commands. While the request waits and only drivers drive,
     the rig gets no commands, and the loop does not call a driver that pauses.
     """

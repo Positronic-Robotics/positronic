@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / 'needs.py'
+SCRIPT = Path(__file__).resolve().parents[1] / 'signature.py'
 
 
 def test_the_error_names_the_missing_wrist_camera_and_what_the_rig_sends(capsys: pytest.CaptureFixture[str]):

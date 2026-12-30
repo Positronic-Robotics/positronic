@@ -438,7 +438,7 @@ client.set_station(created.submission_id, StationName('bench-a'))
 - After a change, the recorded episodes stay, and an episode that started ends on its station. So one plan can have
   episodes from two stations.
 - A station sends an additional camera image, for example a right stereo view, only to a policy server that names the
-  key of that image in its [needs](../positronic/policy/docs/needs.md#the-check-in-a-run).
+  key of that image in its [needs](../positronic/offboard/README.md#observation-requirements).
 - A retry under the same transaction key states the same `station` as the first request, also after a change.
 - A DAgger plan that names a station stays on that station.
 - A plan that `resumes` another one does not take its station. State `station` again.

@@ -317,8 +317,8 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
         """Model and configuration metadata shared across episodes.
 
         ``ee_frames``, keyed by pose signal, states the frame of each pose the policy reads or commands.
-        A remote run can write it with ``runtime.set_metadata`` before its first yield. Observation inputs
-        belong to the run's signature, not to metadata. See ``docs/needs.md``.
+        A remote run can write it with ``runtime.set_metadata`` before its first yield. The first yield
+        declares the observation inputs. See ``DESIGN.md``.
         """
         return {}
 

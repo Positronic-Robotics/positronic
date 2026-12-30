@@ -3448,7 +3448,9 @@ def test_every_command_is_recorded_when_completions_reenter_at_one_simulated_ins
     assert len(episode[POSITION]) == 1
 
 
-def test_the_design_example_labels_the_commands_of_a_dagger_record_with_an_empty_handback(episode_harness, tmp_path):
+def test_the_processor_guide_labels_commands_in_a_dagger_record_with_an_empty_handback(
+    episode_harness: SimpleNamespace, tmp_path: Path
+):
     h = episode_harness
 
     class Manager(Policy):
@@ -3468,7 +3470,8 @@ def test_the_design_example_labels_the_commands_of_a_dagger_record_with_an_empty
     assert list(source.values()) == ['base', 'manager', 'manager', 'base']
     assert list(episode[MOTOR].values()) == [1, 42, 43]
     assert source.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
-    blocks = re.findall(r'```python\n(.*?)```', (Path(dagger_module.__file__).parent / 'DESIGN.md').read_text(), re.S)
+    guide = Path(dagger_module.__file__).with_name('PROCESSORS.md')
+    blocks = re.findall(r'```python\n(.*?)```', guide.read_text(), re.S)
     (example,) = [block for block in blocks if 'step_sources(episode)' in block]
     names = {'episode': episode, 'channel': MOTOR}
     exec(example, names)
