@@ -21,7 +21,18 @@ from positronic.offboard.replay_episode import NOT_RECORDED, play
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Policy, PolicyCommandError, RemotePolicy, Sample
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Capabilities, Obs, PolicyEnd, PolicyGenerator, QueueFull, Runtime, Step
+from positronic.policy.base import (
+    Answer,
+    Capabilities,
+    Obs,
+    PolicyEnd,
+    PolicyGenerator,
+    QueueFull,
+    Runtime,
+    Signature,
+    Step,
+    UnmetNeeds,
+)
 from positronic.policy.keys import OBS
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
@@ -501,3 +512,21 @@ def test_an_episode_with_a_depth_key_outside_its_camera_plays_without_the_depth(
     play(_episode(signals={keys.WRIST_IMAGE: _frames([0]), RECORDED_DEPTH: _depth([0])}), policy, out=lambda _: None)
 
     assert all(keys.WRIST_IMAGE in names and RECORDED_DEPTH not in names for names in policy.names)
+
+
+def test_declared_inputs_are_checked_after_pose_withholding_in_replay():
+    seen = []
+
+    class Inspect(Policy):
+        def __init__(self, name: str):
+            self.name = name
+
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            obs = yield Signature(required=(self.name,), optional=(keys.TASK, keys.WRIST_IMAGE))
+            seen.append(set(obs))
+            return PolicyEnd.COMPLETE
+
+    play(_episode(), Inspect(keys.JOINTS))
+    with pytest.raises(UnmetNeeds, match=keys.EE_POSE):
+        play(_episode(), Inspect(keys.EE_POSE))
+    assert seen == [{keys.JOINTS, keys.TASK}]

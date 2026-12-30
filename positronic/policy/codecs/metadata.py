@@ -4,7 +4,7 @@ from typing import Any
 from positronic_model_server.spec import ARGS, NAME, VERSION
 
 from positronic.dataset.transforms.episode import EpisodeTransform, Identity
-from positronic.policy.base import Capabilities
+from positronic.policy.base import Capabilities, Signature
 
 from .base import Codec
 
@@ -45,19 +45,21 @@ class Metadata(Codec):
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return parent
 
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return child
+
     def encode(self, data):
         return data
 
     def decode(self, data):
         return data
 
-    @property
     def meta(self) -> dict[str, Any]:
         return dict(self._values)
 
     @property
     def training_encoder(self) -> EpisodeTransform:
-        return Identity(meta=self.meta)
+        return Identity(meta=self.meta())
 
     def to_spec(self):
-        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'values': self.meta}}
+        return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION, ARGS: {'values': self.meta()}}

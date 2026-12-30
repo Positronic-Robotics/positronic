@@ -97,7 +97,6 @@ class DreamObservationCodec(Codec):
     def _decode_single(self, data: dict) -> dict:
         return {dream.PREDICTION_SECONDS: data[dream.PREDICTION_SECONDS]} if dream.PREDICTION_SECONDS in data else {}
 
-    @property
     def meta(self) -> dict[str, Any]:
         return {CROP_META: self._crop_to_aspect, **observations_entry(self._cameras.values())}
 

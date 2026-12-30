@@ -38,12 +38,11 @@ from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import Embodiment, InferenceCharge, Task, only_keep_written_signals
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Capabilities, Commands, Obs, Policy, PolicyEnd, PolicyRun, Sample
+from positronic.policy.base import Answer, Capabilities, Commands, Obs, Policy, PolicyEnd, PolicyRun, Sample, select
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.keys import OBS
-from positronic.policy.needs import Needs, check, joined_needs, stated_needs
 from positronic.utils import flatten_dict, frozen_view, merge_dicts
 from positronic.utils.lazy import OverlayMapping
 from positronic.utils.opening import cancel_opening_if
@@ -420,15 +419,6 @@ def policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
     if both := stated.keys() & recorded.keys():
         raise ValueError(f'Only one component of the policy may state the {EE_FRAMES} of {sorted(both)}')
     return stated | recorded
-
-
-def policy_needs(policy: Policy, runtime: Executor) -> Needs:
-    """The needs that ``policy`` states. Call it after priming the run, before the first observation.
-
-    The policy states its needs as ``NEEDS`` in ``meta()``, and its run can write more to ``runtime`` as it starts, as a
-    remote run does once its session opens.
-    """
-    return joined_needs(stated_needs(policy.meta()), stated_needs(runtime.metadata_snapshot()))
 
 
 def stated_pose_signals(declared: dict[str, EEFrame], rig: dict[str, EEFrame]) -> frozenset[str]:
@@ -921,7 +911,6 @@ class Harness(pimm.ControlSystem):
         self,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
-        needs: Needs,
         runtime: Executor,
         policy_run: PolicyRun,
         due_ns: int | None,
@@ -932,8 +921,7 @@ class Harness(pimm.ControlSystem):
 
         ``due_ns`` is the wake-up time the previous step returned, or ``None`` for the first step. The step span
         records the step's durations, and the garbage-collection time before and inside the step. A pose command on a
-        channel whose pose is not in ``stated_poses`` fails the step. A first observation that does not give ``needs``
-        fails the step before the policy gets it.
+        channel whose pose is not in ``stated_poses`` fails the step. Check the run signature after withholding poses.
         """
         step_ms: dict[str, float] = {}
         with telemetry.span(telemetry_keys.SPAN_HARNESS_STEP, telemetry.Level.STEP) as span, gc_steps.step(span):
@@ -949,13 +937,11 @@ class Harness(pimm.ControlSystem):
                 if obs is None:
                     return None
                 obs = OverlayMapping(obs, add=runtime.start_tick())
-                if due_ns is None:
-                    check(needs, obs.keys())
                 started_at_ns = obs[OBS.TIME_NS]
                 if span.is_recording():
                     self._signal_ages(obs, step_ms)
                 try:
-                    step = policy_run.send(obs)
+                    step = policy_run.send(select(obs, policy_run.signature))
                 except StopIteration as end:
                     return _PolicyEnded(policy_end(end), self._now_ns())
                 finally:
@@ -1097,7 +1083,6 @@ class Harness(pimm.ControlSystem):
         should_stop: pimm.SignalReceiver,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
-        needs: Needs,
         runtime: Executor,
         policy_run: PolicyRun,
         deadline_ns: int | None,
@@ -1113,9 +1098,7 @@ class Harness(pimm.ControlSystem):
             sampled_ns = self._now_ns()
             if completed or resume_at_ns is None or sampled_ns >= resume_at_ns:
                 with telemetry.records_to(log):
-                    stepped = self._step(
-                        withheld_poses, stated_poses, needs, runtime, policy_run, resume_at_ns, gc_steps
-                    )
+                    stepped = self._step(withheld_poses, stated_poses, runtime, policy_run, resume_at_ns, gc_steps)
                 if isinstance(stepped, _PolicyEnded):
                     ended = stepped
                 else:
@@ -1220,7 +1203,6 @@ class Harness(pimm.ControlSystem):
                     policy_run = PolicyRun(rollout.policy.run(runtime, self._capabilities()))
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
-                needs = policy_needs(rollout.policy, runtime)
                 deadline_ns = clock.now_ns() + round(task.timeout_sec * 1e9) if task.timeout_sec is not None else None
                 self.deadline_ns.emit(deadline_ns)
                 self._telemetry.start_rollout(clock.now())
@@ -1228,15 +1210,7 @@ class Harness(pimm.ControlSystem):
                 try:
                     with self._recording(rollout.writer):
                         payload = yield from self._rollout(
-                            should_stop,
-                            withheld_poses,
-                            stated_poses,
-                            needs,
-                            runtime,
-                            policy_run,
-                            deadline_ns,
-                            gc_steps,
-                            log,
+                            should_stop, withheld_poses, stated_poses, runtime, policy_run, deadline_ns, gc_steps, log
                         )
                         ended_by_fault = self._ending_fault is not None
                         if self._writer is not None:

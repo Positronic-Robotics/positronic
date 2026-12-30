@@ -174,7 +174,7 @@ In `Sequential(codec, schedule)`, the codec transforms the observations the sche
 commands it returns. In `Sequential(schedule, codec)`, the schedule submits a function that includes the
 codec. Encoding and decoding then happen on the worker, and the function carries no signature.
 
-A codec that drives a child should itself be a processor. It can keep state in its generator and use the same
+A codec is a processor. It can keep state in its generator and use the same
 `encode` and `decode` around an ordinary function. Once `Async` can submit work to a prepared child, the
 schedule can learn the codec's requirements without moving encoding onto the control thread.
 
@@ -185,7 +185,7 @@ Requirements name the cameras. The server's codec specifies how to resize their 
 let the schedule select the input, then resize eagerly inside the submitted call. This skips unused frames
 and keeps resizing off the control thread without a general lazy-transform API.
 
-**Follow-up:** retire the lazy resize in `TransformImages`. Check [deployed stack orders](../codecs/tests/test_image.py)
+**Follow-up:** retire the lazy `TransformImages.run` override. Check [deployed stack orders](../codecs/tests/test_image.py)
 for pixel values, validation errors, resize counts and execution thread. Isolate any necessary
 [legacy behavior](https://github.com/Positronic-Robotics/positronic/pull/1849) in compatibility code rather
 than silently moving a resize past a processor that might read the images.

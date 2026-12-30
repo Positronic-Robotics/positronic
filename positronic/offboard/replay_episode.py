@@ -41,7 +41,7 @@ from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy, Sample
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Capabilities, PolicyRun, QueueFull, Step
+from positronic.policy.base import Answer, Capabilities, PolicyRun, QueueFull, Step, select
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.harness import (
     next_wake_ns,
@@ -172,7 +172,7 @@ class _Recording:
                 obs[keys.camera_meta_of(image)] = meta
         try:
             obs.update(runtime.start_tick())
-            step = run.send(obs)
+            step = run.send(select(obs, run.signature))
         except StopIteration as end:
             self.say(time_ns, f'the policy ended the run: {policy_end(end)}')
             return None
@@ -289,7 +289,7 @@ def play(
     try:
         with _started(runtime, policy, recording.capabilities(observed)) as run:
             rig = _Rig.of(ep, timeline, observed, policy_frames(policy, runtime))
-            out(f'Observations sent: {rig.sent}')
+            out(f'Observations offered: {rig.sent}')
             answered = _play_steps(recording, runtime, run, rig, now, stop_ns)
     except QueueFull:
         if not runtime.refused:

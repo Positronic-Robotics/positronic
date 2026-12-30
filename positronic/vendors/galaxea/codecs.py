@@ -6,7 +6,7 @@ import numpy as np
 from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm import command
-from positronic.policy.base import Capabilities, Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import BinarizeGripInference, Codec, FlipGrip
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_finite_positive
@@ -37,7 +37,6 @@ class DroidCodec(Codec):
         self._task_key = task_key
         self.fps = fps
 
-    @property
     def meta(self) -> dict:
         return observations_entry(self._cameras.values())
 
@@ -61,6 +60,9 @@ class DroidCodec(Codec):
         return Capabilities(
             frozenset({protocol.IMAGES, protocol.STATE, protocol.TASK, protocol.FREQUENCY, protocol.EMBODIMENT_TYPE})
         )
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(required=(*self._cameras.values(), keys.GRIP, self._joint_key, self._task_key))
 
     def encode(self, data: Obs) -> dict:
         grip = self._vector(data[keys.GRIP], 1, keys.GRIP)

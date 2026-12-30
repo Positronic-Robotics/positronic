@@ -140,7 +140,7 @@ def arm_with_wrist_camera() -> Embodiment:
     return Embodiment(
         descriptor='test arm',
         observations={
-            keys.ROBOT_STATE: Observation(robot.state, Serializers.robot_state),
+            keys.ROBOT_STATE: Observation(robot.state, Serializers.robot_state, Serializers.ARM_STATE),
             keys.GRIP: Observation(robot.grip, None),
             keys.WRIST_IMAGE: Observation(camera.frames, Serializers.camera_images),
         },

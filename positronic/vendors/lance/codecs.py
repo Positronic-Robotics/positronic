@@ -12,6 +12,7 @@ from positronic import keys
 from positronic.cfg import codecs as base
 from positronic.dataset.episode import Episode
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Get
+from positronic.policy.base import Capabilities, Signature
 from positronic.policy.codecs import Codec
 
 
@@ -24,6 +25,9 @@ class _StaticScalars(Codec):
 
     def __init__(self, **derivations):
         self._derivations = derivations
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature()
 
     @property
     def training_encoder(self) -> EpisodeTransform:

@@ -21,8 +21,9 @@ Codec tests live in [`tests/`](tests/). Model-specific recipes compose these ope
 [`positronic/vendors/`](../../vendors/); configuration presets live in
 [`positronic/cfg/codecs.py`](../../cfg/codecs.py).
 
-Use the [reusable codec catalog](#reusable-codec-catalog) to assemble a recipe, or the
-[vendor recipes](#codec-catalog-by-vendor) to choose a configured pipeline.
+Use the [codec catalog](#reusable-codec-catalog) to assemble a recipe, or start with a
+[vendor recipe](#codec-catalog-by-vendor). If you need a new conversion, see
+[Writing custom codecs](#writing-custom-codecs).
 
 ## Training and inference recipes
 
@@ -61,22 +62,15 @@ A codec can define transformations for training and inference in one place:
 
 Shared conversion settings keep training and inference consistent. Some codecs apply only to one path; the catalog below identifies them. Keep model input and action conventions aligned when selecting recipes — see [Matching training and inference](#matching-training-and-inference).
 
-That dual structure is also why codecs **compose**. Each codec is a small piece that owns both directions, and two operators combine them so that the training transform and the inference transform compose together in lock-step:
+Combine codecs with two operators:
 
-- `&` (parallel) gives both codecs the same input. Encoding and decoding merge dictionaries by key and equal-length
-  timestep lists by index. At a shared leaf, both values must agree exactly, including array shape and dtype.
-  Swapping the codecs gives the same result. A conflict raises an error naming the field or timestep.
-- `|` (sequential): the left codec transforms the data before the right one sees it. Use it for steps that must run first — binarizing the grip signal, or replacing an end-effector target with a joint target (below) — ahead of the observation and action encoders.
-
-Sequential decoding runs in reverse order. For example, `BinarizeGripInference() | action`
-decodes the model output with `action` first, then thresholds the decoded grip.
-
-### Preparing a child processor
-
-If `encode` produces fields, implement `capabilities(parent)` with their possible names. Return
-`parent` for a name-preserving transform. The default describes the empty mapping that `Codec.encode`
-returns. Use the same mapping or layout as `encode`, without reading values or advancing codec state.
-A codec wrapped around a function runs on the calling thread, with no preparation exchange.
+- `observations & action` runs both codecs on the same input and merges their results.
+  Dictionaries merge by key and equal-length lists by timestep. Shared values must agree,
+  including array shape and dtype. Two `None` results merge to `None`; one `None` and a
+  concrete result conflict.
+- `first | second` encodes from left to right and decodes in reverse. For example,
+  `BinarizeGripInference() | action` decodes the prediction with `action` first, then
+  thresholds the grip command.
 
 ### Stateful inference codecs
 
@@ -202,7 +196,7 @@ that path back into model values, such as an RTC prefix.
 | [`TransformImages`](image.py) | Resizes RGB images and frame stacks with explicit dimensions and mode. `crop` cuts each frame to a `CropBox` first. | Limit upload size or match the model’s image preparation. |
 | [`EncodeImages`](image.py) | Inference: JPEG-encodes images recursively, selecting uint8 RGB arrays automatically. Supports explicit paths, JPEG quality and the encoder library. `JpegEncoder.OPENCV` encodes the images on parallel threads and publishes version 2. | Reduce network payload size with lossy image compression after preparing the model inputs. |
 | [`EncodeVideo`](image.py) | Encodes the image at each path as one H.264 access unit. The receiver decodes each stream in encoding order with `AnnexBDecoder`. | Send the camera images of a run to a server that keeps a decoder for each stream, such as the teleop service. |
-| [`EncodeDepth`](image.py) | Inference: sends uint16 depth images as 16-bit PNG, each fitted to its size as `image_observation` fits an image. Its `meta` states the depth keys as needs. | Send the depth of a camera to a model that takes depth. |
+| [`EncodeDepth`](image.py) | Inference: sends uint16 depth images as 16-bit PNG, each fitted to its size as `image_observation` fits an image. Its `meta()` publishes the required depth keys. | Send the depth of a camera to a model that takes depth. |
 
 Choose `ResizeMode.BOUND` to shrink within bounds, `PAD` to fit and pad to the exact size, or
 `STRETCH` to resize exactly, allowing distortion. Bilinear is the default interpolation;
@@ -296,7 +290,44 @@ GR00T's inference recipe composes `SetControlMode` with `JointPositionAction` to
 
 ## Writing custom codecs
 
-Subclass `positronic.policy.codecs.Codec` and implement `encode()` and/or `_decode_single()`. The base class returns `{}` from both — observation codecs override `encode()`, action codecs override `_decode_single()`. Middleware codecs that pass data through must explicitly `return data` (e.g. `BinarizeGripTraining`, a pure pass-through at decode that only binarizes via its `training_encoder`); middleware that transforms decoded actions modifies and returns `data` instead (e.g. `BinarizeGripInference`, which thresholds `target_grip` in `_decode_single`). Compose observation and action codecs with `&`, chain middleware with `|`. See the vendor codec files below for reference patterns.
+Subclass [`Codec`](base.py) and implement the directions you need. The default `encode` and
+`_decode_single` each return `{}`, so an observation encoder and an action decoder can run
+side by side with `&`. To pass a value through unchanged in a `|` chain, return it explicitly.
+
+### Encoding observations
+
+Suppose a model calls the robot's joint positions `position`. [SelectObservationFields](observation.py)
+handles this conversion:
+
+```python
+from positronic import keys
+from positronic.policy.codecs import SelectObservationFields
+
+codec = SelectObservationFields({'position': keys.JOINTS})
+```
+
+When writing your own encoder, answer the same three questions:
+
+| Method | Question | In this example |
+|---|---|---|
+| `capabilities(parent)` | What can the child receive? | `position` if the parent offers `keys.JOINTS`. |
+| `signature(parent, child)` | What must the parent supply? | `keys.JOINTS`, even if the child leaves its inputs unspecified. |
+| `encode(obs)` | What does the child actually get? | `{'position': obs[keys.JOINTS]}`. |
+
+Use the same mapping for all three. During [preparation](../DESIGN.md#preparing-a-child-from-its-signature),
+`Codec.run` checks that the child can get its required fields. Your `signature` method only needs to
+say which inputs the encoder reads. With `left & right`, each branch sees the part of the child's
+signature it can supply.
+For a conversion that only changes units, return `parent` from `capabilities` and `child` from `signature`.
+Return `Signature()` if the codec reads no observations. The default `None` leaves input selection to the parent.
+
+`wrap` applies the conversion to an ordinary function without preparing a child.
+
+### Decoding predictions
+
+Implement `_decode_single` for one action. `decode` applies it to each action in a list.
+Both `run` and `wrap` call `decode(None)` when there is no prediction. By default that returns
+`None`, while an empty chunk stays `[]`. Override `decode` if your model needs different behavior.
 
 ## Codec catalog by vendor
 

@@ -14,7 +14,7 @@ from positronic.dataset.episode import Episode
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.episode import Derive, Get
 from positronic.drivers.roboarm.ik import SOLVERS
-from positronic.policy.base import Capabilities, Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import (
     ACTION,
     GR00T_MODALITY,
@@ -125,6 +125,12 @@ class DreamZeroObservationCodec(Codec):
             names.add(roboarena.PROMPT)
         return Capabilities(frozenset(names))
 
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(
+            required=(keys.JOINTS, keys.GRIP),
+            optional=(keys.TASK, self._wrist_camera, self._exterior_camera_1, self._exterior_camera_2),
+        )
+
     def encode(self, inputs: Obs) -> dict[str, Any]:
         joint_pos = np.asarray(inputs[keys.JOINTS], dtype=np.float32).reshape(-1)
         grip = np.asarray(inputs[keys.GRIP], dtype=np.float32).reshape(-1)
@@ -142,7 +148,6 @@ class DreamZeroObservationCodec(Codec):
 
         return obs
 
-    @property
     def meta(self) -> dict[str, Any]:
         return observations_entry((self._wrist_camera, self._exterior_camera_1, self._exterior_camera_2))
 
@@ -180,6 +185,9 @@ class DreamZeroActionCodec(Codec):
                 }
             },
         }
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature()
 
     def _derive_action_joints(self, episode: Episode) -> Signal[Any]:
         return transforms.astype(episode[self._tgt_joints_key], np.float32)
