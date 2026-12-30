@@ -60,16 +60,18 @@ def _raw_obs() -> dict:
         })
     for camera in CAMERAS.values():
         obs[camera] = np.full((480, 640, 3), 7, dtype=np.uint8)
+    obs[robodojo_keys.COMMANDED_GRIP] = {'.left': np.float32(1.0), '.right': np.float32(0.25)}
     return obs
 
 
-def test_the_observations_hold_each_arm_its_grip_and_each_camera():
+def test_the_observations_hold_each_arm_its_grip_its_last_gripper_command_and_each_camera():
     obs = RobodojoAdapter(CAMERAS).observations(_raw_obs())
 
     left, right = robodojo_keys.ARMS
     np.testing.assert_allclose(obs[keys.arm_channel(keys.ROBOT_STATE, right)].q, np.full(6, 0.1), rtol=1e-6)
     assert obs[keys.arm_channel(keys.GRIP, left)] == 0.0
     assert obs[keys.arm_channel(keys.GRIP, right)] == 0.5
+    assert obs[robodojo_keys.COMMANDED_GRIP] == {'.left': 1.0, '.right': 0.25}
     for logical in CAMERAS:
         assert obs[logical].array.shape == (480, 640, 3)
 
@@ -98,12 +100,11 @@ def test_a_pose_command_at_the_gripper_goes_to_the_env_at_link_6():
     np.testing.assert_allclose(wired[protocol.COMMAND_POSE], expected, atol=1e-12)
 
 
-def test_the_privileged_signals_are_the_object_poses_the_checks_the_process_score_and_the_commanded_grips():
+def test_the_privileged_signals_are_the_object_poses_the_checks_and_the_process_score():
     privileged_fields = {
         robodojo_keys.OBJECT_POSE: {'.bowl0': np.zeros(7, dtype=np.float32)},
         robodojo_keys.CHECKS: {f'.{robodojo_keys.CHECKS_LEFT}': np.int64(2)},
         robodojo_keys.PROCESS_SCORE: np.float32(15.0),
-        robodojo_keys.COMMANDED_GRIP: {'.left': np.float32(1.0), '.right': np.float32(0.0)},
     }
     raw = {**_raw_obs(), **privileged_fields}
     adapter = RobodojoAdapter(CAMERAS)

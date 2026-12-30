@@ -7,7 +7,7 @@ import configuronic as cfn
 
 from positronic.cfg.eval import env_server_address, number_trials, require_finite_positive, spec
 from positronic.drivers.roboarm.models import bundled_arx_x5_model
-from positronic.eval import Eval, Task
+from positronic.eval import Eval, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem, remote_embodiment
 from positronic.simulator.robodojo import keys as robodojo_keys
@@ -69,10 +69,13 @@ def _robodojo_eval(
     refuses a batch whose resets differ. Each eval runs all its own trials, so evals with the same arguments run the
     same layouts.
 
-    The eval records four privileged signals at each step, and never gives them to the policy. ``object_pose`` holds
+    The policy gets the measured closure of each gripper as ``grip.<arm>``, and the gripper command that RoboDojo last
+    applied as ``commanded_grip.<arm>``, with 1 for open. RoboDojo's own eval gives a policy the applied command as the
+    state of the gripper.
+
+    The eval records three privileged signals at each step, and never gives them to the policy. ``object_pose`` holds
     the pose of each object of the layout. ``checks`` holds RoboDojo's counters of the task's checks, from which
-    RoboDojo derives its reward. ``process_score`` is RoboDojo's process score, from 0 to 100. ``commanded_grip``
-    holds the last gripper command of each arm, with 1 for open.
+    RoboDojo derives its reward. ``process_score`` is RoboDojo's process score, from 0 to 100.
     """
     require_finite_positive('trial_count', trial_count)
     require_finite_positive('timeout', timeout)
@@ -83,6 +86,9 @@ def _robodojo_eval(
     embodiment = remote_embodiment(
         proxy, CAMERAS, descriptor='remote.robodojo.arx_x5_bimanual', static_meta=bundled_arx_x5_model()
     )
+    commanded_grip = robodojo_keys.COMMANDED_GRIP
+    suffixes = tuple(f'.{arm}' for arm in robodojo_keys.ARMS)
+    embodiment.observations[commanded_grip] = Observation(proxy.observations[commanded_grip], None, suffixes)
 
     def tasks() -> list[Task]:
         # The seconds between the step limit of a task and the default deadline of its trial.
@@ -116,7 +122,6 @@ def _robodojo_eval(
         robodojo_keys.OBJECT_POSE: proxy.privileged[robodojo_keys.OBJECT_POSE],
         robodojo_keys.CHECKS: proxy.privileged[robodojo_keys.CHECKS],
         robodojo_keys.PROCESS_SCORE: proxy.privileged[robodojo_keys.PROCESS_SCORE],
-        robodojo_keys.COMMANDED_GRIP: proxy.privileged[robodojo_keys.COMMANDED_GRIP],
     }
     return Eval(embodiment, tasks, privileged=privileged, done=proxy.done, instruction=proxy.instruction)
 
