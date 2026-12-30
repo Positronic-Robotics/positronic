@@ -3,6 +3,7 @@
 import abc
 import errno
 import json
+import math
 import os
 import queue
 import socket
@@ -11,7 +12,7 @@ import stat
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import partial
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
@@ -27,6 +28,71 @@ from websockets.sync.utils import Deadline
 from websockets.uri import WebSocketURI, parse_uri
 
 
+class _Deadlines:
+    """Shuts ``sock`` down once a guarded call passes its deadline, which ends a read or a write blocked on it.
+
+    One thread watches the deadlines of all calls until ``close``. It wakes for the earliest deadline that it saw, and
+    not for each call: a thread that starts and ends within a call costs tens of ms when other threads hold the GIL.
+    """
+
+    def __init__(self, sock: socket.socket):
+        self._sock = sock
+        self._changed = threading.Condition()
+        self._guarded: dict[threading.Event, float] = {}
+        self._wakes_at = math.inf
+        self._closed = False
+        threading.Thread(target=self._watch, name='websocket-deadlines', daemon=True).start()
+
+    @contextmanager
+    def within(self, timeout: float | None) -> Iterator[threading.Event]:
+        """Guard the block for ``timeout`` seconds. The event says whether the shutdown came. With ``None`` nothing
+        shuts the socket down."""
+        expired = threading.Event()
+        if timeout is None:
+            yield expired
+            return
+        deadline = time.monotonic() + timeout
+        with self._changed:  # One dict write, atomic with the comparison to the wake time of the thread.
+            self._guarded[expired] = deadline
+            if deadline < self._wakes_at:
+                self._changed.notify()
+        try:
+            yield expired
+        finally:
+            # One dict removal. The lock waits out a shutdown already running, so none runs after this returns.
+            with self._changed:
+                self._guarded.pop(expired, None)
+
+    def close(self) -> None:
+        """End the thread. Call it when no guarded call runs."""
+        with self._changed:  # One field write.
+            self._closed = True
+            self._changed.notify()
+
+    def _watch(self) -> None:
+        # A pass over the calls in progress, and a shutdown, which does not block. The wait releases the lock.
+        with self._changed:
+            while not self._closed:
+                now = time.monotonic()
+                passed = [expired for expired, deadline in self._guarded.items() if deadline <= now]
+                for expired in passed:
+                    del self._guarded[expired]
+                    expired.set()
+                if passed:
+                    self._shut_down()
+                self._wakes_at = min(self._guarded.values(), default=math.inf)
+                self._changed.wait(None if self._wakes_at == math.inf else self._wakes_at - now)
+
+    def _shut_down(self) -> None:
+        try:
+            # The plain socket's call: `ssl.SSLSocket.shutdown` also drops its TLS state, which a read uses.
+            socket.socket.shutdown(self._sock, socket.SHUT_RDWR)
+        except OSError as e:
+            # The peer or a close ended the connection first, and with it the read or the write.
+            if e.errno not in (errno.ENOTCONN, errno.EBADF):
+                raise
+
+
 class WebsocketClientConnection(wire.ClientConnection):
     """A client's end of one websocket session. With ``ping_every``, it pings the server at that interval, waits for
     no pong, and stops at its close."""
@@ -34,6 +100,7 @@ class WebsocketClientConnection(wire.ClientConnection):
     def __init__(self, websocket: Connection, ping_every: float | None = None):
         self._websocket = websocket
         self._closed = threading.Event()
+        self._deadlines = _Deadlines(websocket.socket)
         if ping_every is not None:
             threading.Thread(target=self._ping, args=(ping_every,), name='websocket-ping', daemon=True).start()
 
@@ -52,7 +119,7 @@ class WebsocketClientConnection(wire.ClientConnection):
     def send(self, message: bytes, timeout: float | None = None) -> None:
         # The socket blocks, so a write to a peer that reads nothing waits until the kernel gives up on the
         # connection, many minutes later.
-        with _shut_down_after(self._websocket.socket, timeout) as expired:
+        with self._deadlines.within(timeout) as expired:
             try:
                 self._websocket.send(message)
             except ConnectionClosed as e:
@@ -77,6 +144,7 @@ class WebsocketClientConnection(wire.ClientConnection):
         if timeout is not None and (bound is None or timeout < bound):
             self._websocket.close_timeout = timeout
         self._websocket.close()
+        self._deadlines.close()
         # A close that times out still reaches CLOSED locally; only the close code says the server answered.
         return f'state {state_before_close} -> {self._websocket.state.name}, close code {self._websocket.close_code}'
 
@@ -372,38 +440,6 @@ def https_connection(address: wire.HostPortAddress, default_port: int, deadline:
     )
 
 
-@contextmanager
-def _shut_down_after(sock: socket.socket, timeout: float | None) -> Iterator[threading.Event]:
-    """Shut ``sock`` down once ``timeout`` seconds pass, which ends a read or a write blocked on it.
-
-    The event says whether the shutdown came. With ``None`` nothing shuts the socket down.
-    """
-    expired = threading.Event()
-    if timeout is None:
-        yield expired
-        return
-
-    def shut_down() -> None:
-        expired.set()
-        try:
-            # The plain socket's call: `ssl.SSLSocket.shutdown` also drops its TLS state, which a read uses.
-            socket.socket.shutdown(sock, socket.SHUT_RDWR)
-        except OSError as e:
-            # The peer or a close ended the connection first, and with it the read or the write.
-            if e.errno not in (errno.ENOTCONN, errno.EBADF):
-                raise
-
-    timer = threading.Timer(timeout, shut_down)
-    timer.daemon = True
-    timer.start()
-    try:
-        yield expired
-    finally:
-        timer.cancel()
-        # `join` waits out a shutdown already running, so none runs after this returns.
-        timer.join()
-
-
 def post_within(
     connection: HTTPConnection, path: str, headers: Mapping[str, str] | None, deadline: float, max_body_bytes: int
 ) -> tuple[int, bytes]:
@@ -411,10 +447,11 @@ def post_within(
     the body of a 2xx answer.
 
     A socket timeout bounds each read, so a peer that sends one byte at a time can hold a read past any
-    deadline. A timer shuts the socket down at the deadline instead.
+    deadline. ``_Deadlines`` shuts the socket down at the deadline instead.
     """
     connection.connect()
-    with _shut_down_after(connection.sock, max(0.0, deadline - time.monotonic())):
+    left = max(0.0, deadline - time.monotonic())
+    with closing(_Deadlines(connection.sock)) as deadlines, deadlines.within(left):
         connection.request('POST', path, headers=dict(headers or {}))
         # Closed here: the answer holds the socket open past the connection's own close.
         with connection.getresponse() as answer:

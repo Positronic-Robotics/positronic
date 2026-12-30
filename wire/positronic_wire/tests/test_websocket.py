@@ -979,3 +979,46 @@ def test_a_send_with_no_timeout_outlasts_the_timeout_of_an_earlier_send():
         connection.send(bytes(_BUFFER_FILLING_BYTES))
     finally:
         connection.close()
+
+
+def _upgrade_then_read(conn: socket.socket) -> None:
+    _answer_the_upgrade(conn)
+    while conn.recv(1 << 20):
+        pass
+
+
+def test_a_send_with_a_timeout_starts_no_thread_of_its_own(monkeypatch: pytest.MonkeyPatch):
+    started: list[threading.Thread] = []
+    start = threading.Thread.start
+
+    def recorded_start(thread: threading.Thread) -> None:
+        started.append(thread)
+        start(thread)
+
+    with _tcp_session(_upgrade_then_read) as connection:
+        monkeypatch.setattr(threading.Thread, 'start', recorded_start)
+        for _ in range(20):
+            connection.send(b'observation', timeout=_LONG_CLOSE_S)
+        connection.close()
+    assert len(started) <= 1
+
+
+def test_a_send_times_out_at_its_own_timeout_after_a_send_with_a_longer_one():
+    released = threading.Event()
+    try:
+        with _tcp_session(_upgrade_then_read_nothing(released)) as connection:
+            connection.send(b'observation', timeout=10 * _LONG_CLOSE_S)
+            started = time.monotonic()
+            with pytest.raises(TimeoutError):
+                connection.send(bytes(_BUFFER_FILLING_BYTES), timeout=_SEND_LIMIT_S)
+            assert time.monotonic() - started < _SEND_LIMIT_S + _CLOSE_SLACK_S
+    finally:
+        released.set()
+
+
+def test_a_connection_that_sends_nothing_after_a_timeout_stays_open_past_it():
+    with _tcp_session(_upgrade_then_read) as connection:
+        connection.send(b'observation', timeout=_SHORT_CLOSE_S)
+        time.sleep(2 * _SHORT_CLOSE_S)
+        connection.send(b'observation', timeout=_LONG_CLOSE_S)
+        connection.close()
