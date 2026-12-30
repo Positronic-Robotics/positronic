@@ -1,8 +1,8 @@
 """Serves RoboDojo's tasks over the env-server protocol, as ``launcher.py`` spawns it.
 
-It runs in RoboDojo's own interpreter, in the RoboDojo checkout, with the checkout on ``PYTHONPATH``. It starts the
-Isaac app as RoboDojo's own eval does, and builds RoboDojo's ``EvalEnv`` with no policy client, no video and no
-result files.
+It runs in RoboDojo's own interpreter, in the RoboDojo checkout, with the checkout on ``PYTHONPATH``. An import of it
+starts the Isaac app as RoboDojo's own eval does. It builds RoboDojo's ``EvalEnv`` with no policy client, no video and
+no result files.
 """
 
 import argparse
@@ -21,7 +21,7 @@ from server import EnvServer
 
 parser = argparse.ArgumentParser(description='Serve RoboDojo over the env-server protocol.')
 parser.add_argument('--host', default='localhost')
-parser.add_argument('--port', type=int, required=True)
+parser.add_argument('--port', type=int)
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 # The Kit extensions that RoboDojo's eval script enables.
@@ -118,8 +118,12 @@ def _eval_env(task: str, layout_set: int) -> Any:
     return env
 
 
+def robodojo_env() -> RobodojoEnv:
+    return RobodojoEnv(Path(ROOT_DIR).resolve(), _eval_env, UnStableError)
+
+
 def main() -> None:
-    env = RobodojoEnv(Path(ROOT_DIR).resolve(), _eval_env, UnStableError)
+    env = robodojo_env()
     # Under --timing the parent forwards the telemetry dir and run id through the environment. Inert otherwise.
     with telemetry.bind_from_env():
         EnvServer(env, args.host, args.port).serve_forever()

@@ -41,7 +41,7 @@ uv run positronic-dataset-viewer --dataset.path=~/evals/libero \
 
 `--eval` takes any target the catalog exposes: a whole benchmark (`.sim.libero.all`), a suite or category (`.sim.robolab.visual`), or one task (`.sim.robolab.banana_in_bowl`). A sim run charges the model's inference time; add `--inference_charge=none` to pause the world during inference instead. Every trial is recorded as a Positronic dataset under `--output_dir`, carrying whatever verdict its benchmark reported.
 
-RoboDojo (`.sim.robodojo.benchmark`, a dimension such as `.sim.robodojo.precision`, or one task such as `.sim.robodojo.stack_bowls`) runs two ARX X5 arms in Isaac Lab. It takes joint commands only, so a policy that sends end-effector poses does not run on it.
+RoboDojo (`.sim.robodojo.benchmark`, a dimension such as `.sim.robodojo.precision`, or one task such as `.sim.robodojo.stack_bowls`) runs two ARX X5 arms in Isaac Lab. Each arm takes joint commands and end-effector poses at `gripper` of the bundled ARX X5 model.
 
 With `--inference_charge=none` the simulator stops while the model computes each answer, so thinking time costs the episode nothing. The score then shows what the policy does, apart from its speed:
 

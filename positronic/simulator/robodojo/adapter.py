@@ -1,13 +1,14 @@
 """``RobodojoAdapter``: the client side, between the canonical embodiment contract and RoboDojo's raw per-arm payloads.
 
-The env measures each arm at link 6 of the ARX X5. No model of the X5 gives the frame between link 6 and the gripper
-yet, so the control frame of each arm is the identity, and the embodiment drives the arms with joint commands only.
+The env measures and drives each arm at link 6 of the ARX X5, so the control frame of each arm is
+``ARX_X5_FLANGE_FRAME``.
 """
 
 from typing import Any
 
 import pimm
-from positronic import geom, keys
+from positronic import keys
+from positronic.drivers.roboarm.models import ARX_X5_FLANGE_FRAME
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.adapter import WireCommandAdapter
@@ -24,7 +25,7 @@ CAMERAS = {
 
 class RobodojoAdapter(WireCommandAdapter):
     def __init__(self, camera_dict: dict[str, str]):
-        super().__init__(dict.fromkeys(robodojo_keys.ARMS, geom.Transform3D.identity))
+        super().__init__(dict.fromkeys(robodojo_keys.ARMS, ARX_X5_FLANGE_FRAME))
         self._camera_dict = camera_dict  # logical observation name -> the RoboDojo camera name
 
     def task_params(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
