@@ -23,7 +23,6 @@ from positronic.gui.web import (
     Status,
 )
 from positronic.policy import Policy, PolicyEnd
-from positronic.policy import keys as policy_keys
 from positronic.policy.base import Capabilities
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
@@ -42,10 +41,7 @@ def _frame(i: int) -> np.ndarray:
     return frame
 
 
-class _Policy(Policy):
-    def meta(self):
-        return {policy_keys.TYPE: 'remote'}
-
+class _RemotePolicy(Policy):
     def run(self, runtime, capabilities: Capabilities):
         yield
         return PolicyEnd.COMPLETE
@@ -62,7 +58,7 @@ class _Console:
         self.should_stop = ManualCommandReceiver[bool]()
         self.should_stop.push(False)
         self.station = Station(_trial)
-        console = StationConsole(_trial, _Policy(), None, host='127.0.0.1', port=0)
+        console = StationConsole(_trial, _RemotePolicy(), None, host='127.0.0.1', port=0)
         console.done._bind(self.done, clock=SystemClock())
         console.instruction._bind(self.instruction, clock=SystemClock())
         app = console.build_app(self.station, {CAMERA: self.feed}, self.tasks.append, SystemClock(), self.should_stop)
@@ -239,7 +235,7 @@ class _Frame:
 
 
 def _console_with_camera() -> tuple[StationConsole, ManualCommandReceiver, CameraFeed]:
-    console = StationConsole(_trial, _Policy(), None, host='127.0.0.1', port=0)
+    console = StationConsole(_trial, _RemotePolicy(), None, host='127.0.0.1', port=0)
     camera = ManualCommandReceiver()
     console.cameras[CAMERA]._bind(camera)
     return console, camera, CameraFeed()
@@ -281,7 +277,7 @@ class _Failed(pimm.calls.Answer[dict[str, Any]]):
 
 
 def test_an_arm_error_that_fails_an_episode_reaches_the_page_and_is_not_skipped_as_a_frame_is():
-    console = StationConsole(_trial, _Policy(), None, host='127.0.0.1', port=0)
+    console = StationConsole(_trial, _RemotePolicy(), None, host='127.0.0.1', port=0)
     station = Station(_trial)
     station.start(now=0.0)
     console._episode = _Failed(pimm.SignalError('Release the emergency stop button'))

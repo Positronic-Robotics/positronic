@@ -134,13 +134,10 @@ class _Local(Policy):
         self._call_started = threading.Event()
         self._open = False
 
-    def meta(self) -> dict[str, Any]:
-        return ee_frames_entry(self._frames) if self._frames else {}
-
     def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         self._open = True
         try:
-            obs = yield
+            obs = yield Signature(optional=capabilities.observations, ee_frames=self._frames)
             while len(self.seen) < 3:
                 self.seen.append(obs)
                 for _ in range(self._calls):

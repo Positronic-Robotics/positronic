@@ -384,12 +384,42 @@ def test_a_custom_encoder_decides_whether_to_declare_its_sources(declared: bool)
         assert run.send({obs_keys.JOINTS: 7}) == Step({}, 1, outputs={'position': 7})
 
 
-@pytest.mark.parametrize('codec', [FlipGrip(), ChangeEEFrame(EEFrame(site=GRIPPER_SITE))])
-def test_a_name_preserving_codec_passes_through_the_child_signature(codec: Codec):
+def test_a_name_preserving_codec_passes_through_the_child_signature():
+    codec = FlipGrip()
     child = Signature(required=(obs_keys.JOINTS,), optional=(obs_keys.GRIP,))
     parent = Capabilities(frozenset({obs_keys.JOINTS, obs_keys.GRIP}))
     assert codec.signature(parent, child) == child
     assert codec.signature(parent, None) is None
+
+
+def test_a_frame_change_declares_poses_without_requesting_them():
+    frame = EEFrame(site=GRIPPER_SITE)
+    poses = (obs_keys.EE_POSE, obs_keys.TARGET_EE_POSE)
+    codec = ChangeEEFrame(frame, poses)
+    parent = Capabilities(frozenset({obs_keys.GRIP, *poses}))
+    frames: dict[str, EEFrame] = dict.fromkeys(poses, frame)
+    assert codec.signature(parent, None) == Signature(optional=parent.observations, ee_frames=frames)
+    assert codec.signature(parent, Signature()) == Signature(ee_frames=frames)
+    child = Signature(required=(obs_keys.GRIP,), optional=(obs_keys.EE_POSE,))
+    assert codec.signature(parent, child) == Signature(child.required, child.optional, ee_frames=frames)
+
+
+@pytest.mark.parametrize(
+    'rename',
+    [
+        RenameObservationFields({obs_keys.EE_POSE: 'hand'}),
+        SelectObservationFields({'hand': obs_keys.EE_POSE}),
+        PackFields(encode_layout={'hand': [obs_keys.EE_POSE]}),
+    ],
+)
+def test_renaming_a_pose_in_one_branch_preserves_the_command_frame(rename: Codec):
+    frame = EEFrame(site=GRIPPER_SITE)
+    parent = Capabilities(frozenset({obs_keys.EE_POSE}))
+    child = Signature(required=('hand',), ee_frames={'hand': frame, obs_keys.TARGET_EE_POSE: frame})
+    inputs = (rename & EndCommand()).signature(parent, child)
+    assert inputs == Signature(
+        required=(obs_keys.EE_POSE,), ee_frames={obs_keys.EE_POSE: frame, obs_keys.TARGET_EE_POSE: frame}
+    )
 
 
 @pytest.mark.parametrize(
@@ -445,6 +475,23 @@ def test_a_parallel_codec_checks_required_names_after_combining_its_branches():
     child = Signature(required=('position', 'aperture'))
     parent = Capabilities(frozenset({obs_keys.EE_POSE, obs_keys.GRIP}))
     assert (pose & grip).signature(parent, child) == Signature(required=(obs_keys.EE_POSE, obs_keys.GRIP))
+
+
+def test_a_parallel_decoder_cannot_convert_a_command_pose_twice():
+    frame = EEFrame(site=GRIPPER_SITE)
+    codec = ChangeEEFrame(frame, (obs_keys.TARGET_EE_POSE,)) & EndCommand()
+    with pytest.raises(ValueError, match=obs_keys.TARGET_EE_POSE):
+        codec.signature(Capabilities(), Signature(ee_frames={obs_keys.TARGET_EE_POSE: frame}))
+
+
+def test_swapping_pose_names_swaps_both_frames():
+    codec = RenameObservationFields({'left': 'right', 'right': 'left'})
+    left, right = EEFrame(site='a'), EEFrame(site='b')
+    parent = Capabilities(frozenset({'left', 'right'}))
+    child = Signature(required=('left', 'right'), ee_frames={'left': left, 'right': right})
+    assert codec.signature(parent, child) == Signature(
+        required=child.required, ee_frames={'left': right, 'right': left}
+    )
 
 
 def test_a_rename_requests_only_sources_for_the_names_the_child_can_receive():

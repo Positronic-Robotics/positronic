@@ -110,9 +110,12 @@ class StubPolicy(Policy):
         self.target_grip = target_grip
         self.observations = []
 
+    def inputs(self, capabilities: Capabilities) -> Signature | None:
+        return self.signature
+
     def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
         unpack = UnpackSamples()
-        obs = yield self.signature
+        obs = yield self.inputs(capabilities)
         while True:
             self.observations.append(unpack.encode(obs))
             obs = yield Step(
@@ -131,14 +134,14 @@ class FramedPolicy(StubPolicy):
         super().__init__(command)
         self.frames = frames
 
-    def meta(self):
-        return ee_frames_entry(self.frames)
+    def inputs(self, capabilities: Capabilities) -> Signature:
+        return Signature(optional=capabilities.observations, ee_frames=self.frames)
 
 
 class RemoteStubPolicy(StubPolicy):
     """Exercise round-trip telemetry without a network or model dependency."""
 
-    def run(self, runtime, capabilities: Capabilities):
+    def run(self, runtime: Runtime, capabilities: Capabilities):
         answer = [{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]
         reply = Mock(return_value=Reply(answer, b''))
         session = Mock(infer_reply=reply, served_timing={}, wire_timing={}, sent_alone=True)
@@ -1348,12 +1351,10 @@ def test_simulated_act_cadence_and_uncharged_boundaries(delay, prepare):
 
 class Hold(Policy):
     def run(self, runtime, capabilities: Capabilities):
+        telemetry.set_static('config', {'name': 'hold'})
         obs = yield
         while True:
             obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
-
-    def meta(self):
-        return {'config': {'name': 'hold'}}
 
 
 @pytest.mark.parametrize('record', [False, True])
@@ -1532,23 +1533,20 @@ def test_an_initial_instruction_is_recorded_once_at_the_first_observation(episod
     assert episode.static[keys.TASK] == 'retained instruction'
 
 
-def test_run_metadata_overrides_definition_and_is_snapshotted_before_cleanup(episode_harness, tmp_path):
+def test_static_telemetry_is_snapshotted_before_cleanup(episode_harness: SimpleNamespace):
     class Record(Policy):
-        def meta(self):
-            return {'config.name': 'record', 'config.status': 'initial'}
-
         def run(self, runtime, capabilities: Capabilities):
             events = []
-            runtime.set_metadata('config', {'status': 'active'})
+            telemetry.set_static('config', {'name': 'record', 'status': 'active'})
             try:
                 obs = yield
                 events.append('started')
-                runtime.set_metadata('events', events)
+                telemetry.set_static('events', list(events))
                 while True:
                     obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
             finally:
                 events.append('closed')
-                runtime.set_metadata('events', events)
+                telemetry.set_static('events', list(events))
 
     h = episode_harness
     policy = Record()
@@ -1948,11 +1946,12 @@ def test_episode_spans_include_reset_and_recorder_flush(episode_harness, tmp_pat
 
 
 class SetsServerMetaOnFirstStep(Hold):
-    """Sets runtime metadata once it runs, as a remote policy does when its session opens."""
+    """Reports static telemetry once it runs, as a remote policy does when its session opens."""
 
     def run(self, runtime, capabilities: Capabilities):
         obs = yield
-        runtime.set_metadata(policy_keys.SERVER, {policy_keys.TYPE: 'stub', 'stack': [{'name': 'x'}]})
+        telemetry.set_static('config', {'name': 'hold'})
+        telemetry.set_static(policy_keys.SERVER, {policy_keys.TYPE: 'stub', 'stack': [{'name': 'x'}]})
         while True:
             obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
 
@@ -2005,7 +2004,7 @@ def test_an_episode_stopped_in_its_reset_still_names_the_policy(episode_harness,
         list(h.loop)
     spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
     episode = next(s for s in spans if s.name == telemetry_keys.SPAN_EPISODE)
-    assert episode.attrs[f'{policy_keys.POLICY_META}.config.name'] == 'hold'
+    assert episode.attrs[f'{policy_keys.POLICY_META}.{policy_keys.TYPE}'] == 'hold'
 
 
 @pytest.mark.parametrize('level', list(telemetry.Level))
@@ -2103,19 +2102,10 @@ def test_an_encode_that_outlives_its_episode_does_not_count_for_the_next_episode
         telemetry.record_span(telemetry_keys.SPAN_POLICY_ENCODE, start_ns, start_ns + 1_000_000)
         encoded.set()
 
-    class FailsItsCleanupWithAWorkerInFlight(Policy):
-        running = False
-
-        def meta(self):
-            # The episode cleanup reads the metadata before it closes the runtime, so the worker is not drained.
-            if self.running:
-                raise RuntimeError('the metadata fails at the cleanup')
-            return {}
-
+    class StartsBackgroundEncode(Policy):
         def run(self, runtime, capabilities: Capabilities):
             obs = yield
-            self.running = True
-            runtime.submit(encode_when_released)
+            threading.Thread(target=copy_context().run, args=(encode_when_released,)).start()
             while True:
                 obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 10_000_000)
 
@@ -2126,7 +2116,7 @@ def test_an_encode_that_outlives_its_episode_does_not_count_for_the_next_episode
                 obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 10_000_000)
 
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-encode-outlives-episode'):
-        for start_ns, policy in ((0, FailsItsCleanupWithAWorkerInFlight()), (1_000_000_000, EveryTenMs())):
+        for start_ns, policy in ((0, StartsBackgroundEncode()), (1_000_000_000, EveryTenMs())):
             h.observation.emit(1)
             h.caller(Rollout(Task('move', None), policy, None))
             h.world.clock.advance_to_ns(start_ns)
@@ -4139,6 +4129,18 @@ def test_the_workspace_box_the_policy_gets_is_not_a_recorded_signal(tmp_path):
     assert not any(name.startswith(roboarm_keys.WORKSPACE_BOUNDS) for name in episode.signals)
 
 
+def test_reporting_frames_to_telemetry_does_not_grant_pose_access():
+    class ReportsFrames(StubPolicy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            telemetry.set_static(roboarm_keys.EE_FRAMES, ee_frames_entry(RIG_FRAMES)[roboarm_keys.EE_FRAMES])
+            return (yield from super().run(runtime, capabilities))
+
+    policy = ReportsFrames()
+    with pytest.raises(PolicyCommandError, match=keys.ROBOT_COMMAND):
+        run_robot_rollout(policy, writer=MemoryDataset()).result()
+    assert keys.EE_POSE not in policy.observations[0]
+
+
 def test_a_policy_that_states_no_frames_observes_no_pose():
     policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
     assert run_robot_rollout(policy, robot_meta=bundled_franka_model()).result()[eval_keys.TERMINATED] is True
@@ -4245,7 +4247,7 @@ class ArmPolicy(FramedPolicy):
         self.channel = channel
 
     def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
-        obs = yield
+        obs = yield self.inputs(capabilities)
         while True:
             self.observations.append(obs)
             obs = yield Step({self.channel: self.command}, obs[OBS.TIME_NS] + 100_000_000)
@@ -4364,28 +4366,6 @@ def test_a_policy_that_states_the_rig_site_sees_the_pose():
     np.testing.assert_allclose(commands[0].pose.translation, policy.command.pose.translation)
 
 
-class RecordingFramesPolicy(StubPolicy):
-    """A ``StubPolicy`` whose run writes ``frames`` as its ``EE_FRAMES`` before its first yield, as a remote run
-    does once its session opens."""
-
-    def __init__(self, frames):
-        super().__init__()
-        self.frames = frames
-
-    def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
-        runtime.set_metadata(roboarm_keys.EE_FRAMES, ee_frames_entry(self.frames)[roboarm_keys.EE_FRAMES])
-        return (yield from super().run(runtime, capabilities))
-
-
-def test_a_run_that_records_the_rig_site_as_it_starts_sees_only_the_poses_it_states():
-    framed = {signal: EEFrame(site=GRIPPER_SITE) for signal in (keys.EE_POSE, keys.TARGET_EE_POSE, keys.JOINTS)}
-    static_meta = {**ROBOT_STATIC_META, **ee_frames_entry(framed)}
-    policy = RecordingFramesPolicy(RIG_FRAMES)
-    assert run_robot_rollout(policy, static_meta).result()[eval_keys.TERMINATED] is True
-    assert keys.JOINTS not in policy.observations[0]
-    np.testing.assert_allclose(policy.observations[0][keys.EE_POSE][:3], [0.1, 0.2, 0.3])
-
-
 def test_a_rig_whose_frames_do_not_parse_raises_the_parse_error_and_not_a_policy_command_error():
     unparsable = {signal: {'site': GRIPPER_SITE, 'offset': [0.0, 0.0, 0.0]} for signal in RIG_FRAMES}
     policy = FramedPolicy(RIG_FRAMES)
@@ -4395,23 +4375,16 @@ def test_a_rig_whose_frames_do_not_parse_raises_the_parse_error_and_not_a_policy
     assert policy.observations == []
 
 
-def test_a_run_that_records_another_site_as_it_starts_is_refused_before_its_first_observation():
-    policy = RecordingFramesPolicy({keys.EE_POSE: EEFrame(site=EE_LINK)})
-    with pytest.raises(ValueError, match=EE_LINK):
-        run_robot_rollout(policy).result()
-    assert policy.observations == []
-
-
-def test_a_frame_codec_around_a_run_that_records_the_frame_of_the_same_pose_is_refused():
-    inner = RecordingFramesPolicy({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)})
+def test_a_frame_codec_around_a_run_that_declares_the_frame_of_the_same_pose_is_refused():
+    inner = FramedPolicy({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)})
     policy = Sequential(UnpackSamples(), ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
     with pytest.raises(ValueError, match='Only one component'):
         run_robot_rollout(policy).result()
     assert inner.observations == []
 
 
-def test_a_frame_codec_around_a_run_that_records_the_frame_of_another_pose_states_both():
-    inner = RecordingFramesPolicy({keys.TARGET_EE_POSE: EEFrame(site=GRIPPER_SITE)})
+def test_a_frame_codec_around_a_run_that_declares_the_frame_of_another_pose_states_both():
+    inner = FramedPolicy({keys.TARGET_EE_POSE: EEFrame(site=GRIPPER_SITE)})
     policy = Sequential(UnpackSamples(), ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
     assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
     assert keys.EE_POSE in inner.observations[0]
@@ -4467,7 +4440,11 @@ def test_robot_observation_serialization_and_typed_command_emission():
         device = Passive()
         embodiment = Embodiment(
             descriptor='robot',
-            observations={keys.ROBOT_STATE: Observation(pimm.ControlSystemEmitter(device), Serializers.robot_state)},
+            observations={
+                keys.ROBOT_STATE: Observation(
+                    pimm.ControlSystemEmitter(device), Serializers.robot_state, Serializers.ARM_STATE
+                )
+            },
             commands={
                 keys.ROBOT_COMMAND: Command(pimm.ControlSystemReceiver(device), Serializers.robot_command),
                 keys.TARGET_GRIP: Command(pimm.ControlSystemReceiver(device), None),
@@ -4487,7 +4464,7 @@ def test_robot_observation_serialization_and_typed_command_emission():
         emitter.emit(state)
         policy = FramedPolicy(RIG_FRAMES)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-        with prepare(policy.run(runtime, Capabilities())) as run, closing(runtime):
+        with prepare(policy.run(runtime, harness._capabilities())) as run, closing(runtime):
             harness._step(frozenset(), frozenset(RIG_FRAMES), runtime, run, None, _GcSteps(harness._gc))
         obs = policy.observations[0]
         np.testing.assert_allclose(obs[keys.EE_POSE][:3], state.ee_pose.translation)
@@ -4547,6 +4524,7 @@ def test_episode_statics_keep_only_written_viewer_signals(command, expected_pose
     static = dataset.episodes[-1].static
     assert static[eval_keys.JOINT_SIGNALS] == [keys.JOINTS]
     assert static[eval_keys.POSE_SIGNALS] == expected_pose_signals
+    assert static[f'{policy_keys.POLICY_META}.{roboarm_keys.EE_FRAMES}.{keys.EE_POSE}.site'] == GRIPPER_SITE
 
 
 def test_episode_statics_carry_the_meta_of_each_arm_keyed_by_its_joint_signal():

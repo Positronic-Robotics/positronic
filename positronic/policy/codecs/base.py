@@ -161,8 +161,8 @@ class CommandsPathCodec(Codec):
         return Capabilities(frozenset({name}))
 
     def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
-        required = child.required if child is not None else ()
-        return Signature(required, optional=self.capabilities(parent).observations)
+        child = child or Signature()
+        return Signature(child.required, optional=self.capabilities(parent).observations, ee_frames=child.ee_frames)
 
     def encode(self, data: Obs) -> Obs:
         if self._commands_path is None or self._commands_path[0] not in data:
@@ -270,13 +270,19 @@ class _ParallelCodec(Codec):
         return Capabilities(left.observations | right.observations)
 
     def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
-        def branch(codec: Codec) -> Signature | None:
-            if child is None:
-                return codec.signature(parent, None)
-            names = codec.capabilities(parent).observations
-            return codec.signature(parent, Signature(child.required & names, child.optional & names))
+        if child is None:
+            return Signature.merge(parent, self._left.signature(parent, None), self._right.signature(parent, None))
 
-        return Signature.merge(parent, branch(self._left), branch(self._right))
+        left = self._left.capabilities(parent).observations
+        right = self._right.capabilities(parent).observations
+        # Both decoders see the commands, even when neither encoder produces their pose signals.
+        commands = child.ee_frames.keys() - left - right
+
+        def branch(codec: Codec, names: frozenset[str]) -> Signature | None:
+            frames = {name: frame for name, frame in child.ee_frames.items() if name in names or name in commands}
+            return codec.signature(parent, Signature(child.required & names, child.optional & names, frames))
+
+        return Signature.merge(parent, branch(self._left, left), branch(self._right, right))
 
     def encode(self, data):
         return merge_compatible(self._left.encode(data), self._right.encode(data))

@@ -19,17 +19,38 @@ An arm that publishes no model, such as Kinova, states no frame for any pose sig
 `robot_meta` (`eval.NO_MODEL_ROBOT_META`). Its rig runs joint-only policies only: the harness refuses a policy that
 states frames there.
 
-A policy trained in some other end-effector frame carries the constant transform from the rig site to it
-(`ChangeEEFrame`, see [codec guide](../../policy/codecs/README.md#end-effector-frames)). The transform lets one
-checkpoint run on any embodiment that keeps the contract. At the start of each episode the harness compares the
-policy's `ee_frames` with the rig's. A remote policy gets its `ee_frames` from its server when its session opens, so
-the harness compares them then, before the first observation goes to the server. A policy observes only the poses it
-states at the rig's site. A policy that names another site is refused. The harness fails the episode at a pose command on
-a channel whose pose the policy does not state: `robot_command.pose` is the pose of the `robot_command` channel. So a
-policy that states none speaks joints only, and it observes no pose signal.
-
 `Impedance.frame` is the stiffness point, measured from the rig site. The Franka driver accepts an offset only, and
 refuses a turned frame. `DROID_IMPEDANCE` puts it at the flange.
+
+## Declaring pose frames in a policy
+
+Declare the frame of each pose the run reads or commands in its [signature](../../policy/DESIGN.md#observation-signatures).
+For example, a policy that reads the measured pose and drives the hand at the rig's grip point starts with:
+
+```python
+from positronic import keys
+from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
+from positronic.policy import Signature
+from positronic.policy.keys import OBS
+
+frame = EEFrame(site=GRIPPER_SITE)
+obs = yield Signature(
+    required=(OBS.TIME_NS, keys.EE_POSE),
+    ee_frames={keys.EE_POSE: frame, keys.TARGET_EE_POSE: frame},
+)
+```
+
+`keys.TARGET_EE_POSE` (`robot_command.pose`) is the pose of a Cartesian command on `keys.ROBOT_COMMAND`.
+Declaring its frame lets the policy command the hand without asking to observe the last target.
+
+A remote policy combines the frames declared by its server and client stack when the session opens.
+Before the first step, the harness and replay check the declared sites against the rig's. They reject a
+site mismatch, withhold undeclared poses and refuse Cartesian commands on channels whose pose the policy
+has not declared. The harness records the declarations under `inference.policy.ee_frames`.
+
+`Signature.merge` requires agreement on shared frames. `Signature.remap` translates frame keys along
+with input names. For a checkpoint trained in another frame, use
+[`ChangeEEFrame`](../../policy/codecs/README.md#end-effector-frames) to declare and convert the pose.
 
 ## Old recordings
 

@@ -18,7 +18,7 @@ from positronic_wire.wire import SessionAddress
 from positronic import keys, telemetry, telemetry_keys
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.models import parse_ee_frames
+from positronic.drivers.roboarm.models import EEFrame, parse_ee_frames
 from positronic.offboard.client import (
     DEFAULT_CONNECT_DEADLINE,
     DEFAULT_INFER_TIMEOUT,
@@ -34,6 +34,7 @@ from positronic.offboard.client import (
     server_compute_ms,
 )
 from positronic.policy import keys as policy_keys
+from positronic.utils import merge_compatible
 
 from .base import Capabilities, Policy, PolicyGenerator, PolicyRun, Processor, Runtime, Signature, Step, select
 from .codecs import Codec, PolicyCommandError
@@ -186,7 +187,7 @@ def _log_late_close_failure(closed: Future[None]) -> None:
         logger.error('The session close failed after the run continued: %r', failure)
 
 
-def _server_frames(declared: dict[str, Any], from_stack: dict[str, Any]) -> dict[str, Any]:
+def _server_frames(declared: dict[str, Any], from_stack: dict[str, Any]) -> dict[str, EEFrame]:
     """The frame of each pose signal that a server states in its metadata or through its client stack."""
     # A server repeats its client stack's frames in its metadata, and the harness checks only the merged copy.
     in_metadata, in_stack = parse_ee_frames(declared), parse_ee_frames(from_stack)
@@ -195,7 +196,7 @@ def _server_frames(declared: dict[str, Any], from_stack: dict[str, Any]) -> dict
             f'The server states two different {roboarm_keys.EE_FRAMES} for {disagree}: one in its metadata and one '
             'in its client stack'
         )
-    return {**from_stack, **declared}
+    return in_stack | in_metadata
 
 
 def _encodes_in_order(stack: Processor) -> bool:
@@ -267,8 +268,8 @@ class RemotePolicy(Policy):
     Each run owns a server session and its connection. Submitted calls finish before the harness
     closes the generator; closing the session waits for the server to release its state, then closes the
     connection, and the run waits for that close only up to a bound. The declared stack determines when client
-    codecs run. ``meta`` holds only the client's own values. The run yields its input signature and declares
-    ``EE_FRAMES`` on the runtime. It records settings and ``SESSION_ID`` with ``telemetry.set_static``.
+    codecs run. The signature declares observation inputs and pose frames. The run reports settings and
+    ``SESSION_ID`` with ``telemetry.set_static``.
     The declared stack gets an observation of ``keys.travels_on_ask`` only where those needs name it. Where those needs
     name a camera, it gets only the cameras that they name. A server that states usage gives the totals of its latest
     answer as ``USAGE``. Each call records the series of ``policy_keys.CallLog`` with ``telemetry.append``.
@@ -297,9 +298,6 @@ class RemotePolicy(Policy):
             infer_timeout=infer_timeout,
         )
         self._jpeg_quality = jpeg_quality
-
-    def meta(self) -> dict[str, Any]:
-        return {policy_keys.TYPE: 'remote'}
 
     def wait_for_server(self) -> None:
         """Return once the server has loaded its model. Opens no session."""
@@ -361,11 +359,10 @@ class RemotePolicy(Policy):
                 raise
             except Exception as e:
                 raise PolicyCommandError(f'This client cannot use the metadata that the server states: {e!r}') from e
-            if frames:
-                runtime.set_metadata(roboarm_keys.EE_FRAMES, frames)
 
             for name, value in client_meta.items():
                 telemetry.set_static(name, value)
+            telemetry.set_static(policy_keys.TYPE, 'remote')
             telemetry.set_static(policy_keys.SERVER, server_meta)
             if server_compresses_images:
                 telemetry.set_static(policy_keys.JPEG_QUALITY, self._jpeg_quality)
@@ -378,11 +375,15 @@ class RemotePolicy(Policy):
             accepts = published_inputs(asked.observations)
             offered = Capabilities(frozenset(filter(accepts, capabilities.observations)))
             run = PolicyRun(value_only_stack(stack).run(execution, offered, infer))
-            required = run.signature.required if run.signature is not None else frozenset()
-            for name in sorted(required):
+            child = run.signature or Signature()
+            for name in sorted(child.required):
                 if not accepts(name):
                     raise PolicyCommandError(f'The declared stack requires {name!r} but the server does not request it')
-            obs = yield Signature(required.union(asked.observations), optional=offered.observations)
+            obs = yield Signature(
+                child.required.union(asked.observations),
+                optional=offered.observations,
+                ee_frames=merge_compatible(frames, child.ee_frames),
+            )
             while True:
                 try:
                     step = run.send(select(obs, run.signature))

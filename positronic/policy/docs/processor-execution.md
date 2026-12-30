@@ -397,8 +397,8 @@ Separate startup requirements, episode facts and telemetry:
 > A processor must be able to describe what it needs without a recorder, and report what it did without
 > changing its computation.
 
-Separate the responsibilities of `meta()` before replacing it. A remote run can learn its inputs only when
-its session opens. A parent must see those inputs before it selects its own. Use a [lossless series](../DESIGN.md#recording-and-logging)
+A remote run learns its inputs when its session opens. A parent must see those inputs before it
+selects its own. Use a [lossless series](../DESIGN.md#recording-and-logging)
 for per-step facts that determine whether data qualifies for training, and static values for episode-wide facts.
 Neither channel supplies control inputs.
 
@@ -429,10 +429,8 @@ required episode records remain open.
    needs the joint count and order. Which facts belong to the signal, the sample or the robot model?
    Retain a frame across recalibration. Which estimate applies if the camera moved? What if only the
    estimate improved?
-7. **How should a run declare pose frames?** Try a child that chooses a pose during preparation. Check
-   the site of both the observation and the command, including a frame change inside a codec.
-8. **What does a child observe on handback?** Test an interrupted trajectory and commands withheld by a parent.
-9. **Should demand reach the drivers?** On a continuously running rig, switch between policies that use
+7. **What does a child observe on handback?** Test an interrupted trajectory and commands withheld by a parent.
+8. **Should demand reach the drivers?** On a continuously running rig, switch between policies that use
    different cameras. Compare skipping a receiver read with stopping production at the driver. Measure
    sensor reads, transfers and copies separately. Recording and safety can still need a signal the policy
    skips. Can drivers take demand as an input, or does PIMM need dynamic subscriptions?
@@ -445,15 +443,15 @@ Keep changes to the public API separate from changes to measured latency.
 1. **Capabilities.** Pass observation names from parent to child during preparation. Test a rename,
    parallel branches and a signal absent from the first sample. Use the configured serializer outputs
    until the embodiment can describe native signals directly. Leave acquisition and recording unchanged.
-2. **Observation requirements.** Move requirements from `meta()` and `Runtime.set_metadata()` to run
-   signatures. Check every declared dependency before the first command, including a suspended base.
+2. **Observation requirements.** Declare observation inputs in run signatures. Check every declared
+   dependency before the first command, including a suspended base.
    Test a selector with declared and unspecified children, and check replay. Preserve the published
    [`needs` rules](../../offboard/README.md#observation-requirements): a server that names just its cameras
    may also read joints and grip.
-3. **Pose frames and identification.** Move pose declarations separately. After removing
-   `Runtime.set_metadata()`, separate policy and server identification from static telemetry. Remove
-   `_EpisodeTelemetry.describe_policy()` once scalar statics reach the episode span directly. Preserve
-   policy identity when reset fails and server identity when cleanup fails.
+3. **Pose frames and identification.** Declare
+   [pose frames](../../drivers/roboarm/README.md#declaring-pose-frames-in-a-policy) in run signatures.
+   Report episode settings with `telemetry.set_static`. Preserve policy identity when reset fails and
+   server identity when cleanup fails. Keep published deployment settings at the client/server boundary.
 4. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
    charge the whole outer call. Test overlap, missed deadlines and environment termination with controlled clocks.
 5. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Replace global
@@ -463,8 +461,9 @@ Keep changes to the public API separate from changes to measured latency.
    Test ordering, admission, cancellation and draining. Keep remote requests in flight during a prediction:
    at 15 Hz a client waiting for each 100 ms round trip will fall behind. Check that a stateful child
    retains one history.
-   Test that a missing grip required by a scheduled state encoder fails before the first command,
-   without moving encoding onto the control thread. Remove the remaining `Runtime` arguments separately.
+   Test that a missing grip required by a scheduled state encoder fails before the first command.
+   Check that a `ChangeEEFrame` around a submitted function declares its poses during preparation.
+   Keep encoding on the worker. Remove the remaining `Runtime` arguments separately.
    Let `Async` measure worker execution and the client measure the round trip. Rename `policy.submit`
    at this boundary: it times execution, not submission. Preserve `charged_ms` and the timing report's
    grouping of encodes by call.
@@ -482,9 +481,18 @@ Keep changes to the public API separate from changes to measured latency.
    consider sending capabilities to the server if the server itself must choose based on what the rig
    offers. Keep the wire format independent of the Python types and preserve existing deployments.
 
-   Replace `Model.usage()` with generic telemetry propagation across the remote boundary. Start with
-   cumulative usage; keep transcripts on the server. Decide which fields cross, how scopes compose and
-   how to represent timestamps from different clocks.
+   Retire `meta()` throughout inference, including `Processor`, codecs, `Model` and `PolicyDeployment`.
+   Remove the metadata merges in `Sequential` and the server. Pass execution settings explicitly and
+   exchange requirements during preparation. Give training recipes their own inputs where they read
+   codec metadata. Preserve the published handshake, including older deployments where only the client
+   stack declares `needs` or `ee_frames`. Test a teleop stack with `ChangeEEFrame` after the scheduler.
+
+   Carry server telemetry to the episode dataset. At session opening, report the model and checkpoint
+   with `telemetry.set_static`. Record them under `inference.policy.server` even if the session ends
+   before the first inference call. Replace `Model.usage()` with cumulative updates through the same
+   channel. Keep served transcripts on the server. Test concurrent sessions and selector sources for
+   isolation, and check that disabling recording leaves preparation and execution unchanged.
+   Decide which fields cross, how scopes compose and how to represent timestamps from different clocks.
 9. **Optional: splitting episodes for training.** Explore a dataset transform that maps one recording to zero
    or more episodes. Use [DAgger corrections](../../dagger/README.md) to test whether generic filtering,
    splitting and sample alignment can leave only the correction rules in `DaggerDataset`.
