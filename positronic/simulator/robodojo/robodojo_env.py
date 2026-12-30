@@ -90,14 +90,6 @@ class RobodojoEnv(EnvProtocol):
         data, joints = self._articulation(robot), robot.arm_joint_indices
         return self._numpy(data.joint_pos[self._ENV])[joints], self._numpy(data.joint_vel[self._ENV])[joints]
 
-    def _native_env(self, task: str, layout_set: int) -> Any:
-        if self._key != (task, layout_set):
-            self.close()
-            self._native = self._eval_env(task, layout_set)
-            self._log_ik_failures(self._native.robot_manager)
-            self._key = (task, layout_set)
-        return self._native
-
     @classmethod
     def _log_ik_failures(cls, manager: Any) -> None:
         """Make RoboDojo's IK log each pose that it cannot solve. RoboDojo's pose action then keeps the last target of
@@ -112,6 +104,14 @@ class RobodojoEnv(EnvProtocol):
             return result
 
         manager.solve_ik = logged
+
+    def _native_env(self, task: str, layout_set: int) -> Any:
+        if self._key != (task, layout_set):
+            self.close()
+            self._native = self._eval_env(task, layout_set)
+            self._log_ik_failures(self._native.robot_manager)
+            self._key = (task, layout_set)
+        return self._native
 
     def _start_episode(self, native: Any) -> None:
         """The hooks that RoboDojo's ``run_eval`` runs before the first action, on a task that has them."""
@@ -167,12 +167,6 @@ class RobodojoEnv(EnvProtocol):
             keys.CHECKS_TRIGGER_QUERY_TARGETS: [query[4] for query in trigger_queries],
         })
 
-    def _flange_pose(self, robot: Any) -> np.ndarray:
-        """Link 6 of ``robot`` in the env frame, as [x, y, z, qw, qx, qy, qz]. RoboDojo measures and drives an arm
-        there."""
-        manager = self._native.robot_manager
-        return np.asarray(manager.get_real_endpose(robot, env_idx_list=[self._ENV], is_relative=True)[self._ENV])
-
     def _commanded_grips(self, obs: dict[str, Any]) -> dict[str, np.float32]:
         """The ``keys.COMMANDED_GRIP`` field, from the last command of each joint group in a RoboDojo observation."""
         commands = obs['action']
@@ -183,6 +177,12 @@ class RobodojoEnv(EnvProtocol):
             if (command := commands.get(manager.process_name(robot.gripper_name))) is not None:
                 grips[f'.{arm}'] = np.float32(command[0])
         return grips
+
+    def _flange_pose(self, robot: Any) -> np.ndarray:
+        """Link 6 of ``robot`` in the env frame, as [x, y, z, qw, qx, qy, qz]. RoboDojo measures and drives an arm
+        there."""
+        manager = self._native.robot_manager
+        return np.asarray(manager.get_real_endpose(robot, env_idx_list=[self._ENV], is_relative=True)[self._ENV])
 
     def _observe(self, obs: dict[str, Any]) -> dict[str, Any]:
         """The wire observation: each arm's state and measured grip, the colour frame of each camera, and the
