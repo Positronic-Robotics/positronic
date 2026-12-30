@@ -48,7 +48,9 @@ from positronic.policy.codecs import (
     AbsoluteJointsAction,
     AbsolutePositionAction,
     ChangeEEFrame,
+    Codec,
     EncodeImages,
+    EncodeInBackground,
     EncodeVideo,
     EndCommand,
     JpegEncoder,
@@ -2608,7 +2610,8 @@ class TeleopService:
 
 
 class TeleopSession(Session):
-    """One trial of the teleop service: each inference call is one frame."""
+    """One trial of the teleop service: each inference call is one frame. A frame with no camera images keeps the last
+    images."""
 
     def __init__(
         self,
@@ -2637,11 +2640,11 @@ class TeleopSession(Session):
         if self._decoders:
             images = {name: decoder.decode(observation[name]) for name, decoder in self._decoders.items()}
         else:
-            images = {name: observation[name] for name in self._cameras}
+            images = {name: observation[name] for name in self._cameras if name in observation}
         # Decode every H.264 unit in order, including those that carry a repeated image.
         deliveries = None
         if self._deliveries:
-            deliveries = {name: observation[key] for name, key in self._deliveries.items()}
+            deliveries = {name: observation[self._deliveries[name]] for name in images}
         self._service.take_images(images, deliveries)
         return [self._service.next_frame(observation)]
 
@@ -2675,7 +2678,28 @@ class TeleopModel(Model):
         self._open = False
 
     @staticmethod
+    def _observation(
+        state: Codec, settings: SessionParams, images: EncodeImages | EncodeVideo, *, touch: bool = False
+    ) -> Codec:
+        """The ``state`` and the image of each camera at ``VIEW_SIZE``. With an ``image_fps``, ``images`` encodes each
+        image here, on a thread for each camera. With ``touch``, the delivery count of a camera goes with its image."""
+
+        def resized(cameras: Sequence[str]) -> Codec:
+            codec = image_observation({name: (name, VIEW_SIZE) for name in cameras}, resample=Resample.LINEAR)
+            if touch:
+                deliveries = tuple(keys.camera_delivery(name) for name in cameras)
+                fields = SelectObservationFields({name: name for name in deliveries})
+                codec &= Metadata(observations_entry(deliveries)) | fields
+            return codec
+
+        if settings.image_fps is None:
+            return state & resized(settings.cameras)
+        backgrounds = (EncodeInBackground(resized((name,)) | images, settings.image_fps) for name in settings.cameras)
+        return reduce(and_, backgrounds, state)
+
+    @classmethod
     def _leader_stack(
+        cls,
         settings: SessionParams,
         joint_counts: Mapping[str | None, int],
         images: EncodeImages | EncodeVideo,
@@ -2692,14 +2716,14 @@ class TeleopModel(Model):
             grip = keys.arm_channel(CONTROL_GRIP if settings.takeover else keys.GRIP, arm)
             state[keys.arm_channel(GRIP, arm)] = {grip: 1}
             state[keys.arm_channel(STATUS, arm)] = {f'{arm_state}{keys.STATUS_SUFFIX}': 1}
-        observation = StateObservationCodec(state, task_field=TASK) & (
-            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.LINEAR)
-        )
+        observation = cls._observation(StateObservationCodec(state, task_field=TASK), settings, images)
         action = reduce(
             and_,
             (AbsoluteJointsAction(num_joints=joint_counts[arm], channel_suffix=arm) for arm in settings.arms.value),
         )
-        codec = (observation & action & EndCommand() & HelpFields()) | images
+        codec = observation & action & EndCommand() & HelpFields()
+        if settings.image_fps is None:
+            codec |= images
         if control_mode is not None:
             codec = SetControlMode(control_mode) | codec
         return Sequential(EndOnField(), HoldLatestCommands(fps, synchronous=settings.takeover), codec).to_spec()
@@ -2718,7 +2742,7 @@ class TeleopModel(Model):
         images of the robot, the targets as commands, and the end of the trial. The state of each arm also has the
         ``contact_fields`` (`CONTACT_FIELDS`). With ``leader_joints``, the joint count of each arm, the state of each
         arm is its joints, its grip and its status, and the targets are joint targets. Each arm command carries the
-        ``control_mode``."""
+        ``control_mode``. With an ``image_fps``, the image of each camera is encoded on a thread of its own."""
         # TODO: A sim run that does not charge inference time holds its clock during each call, so a person cannot
         #  control it. Refuse such a run.
         if settings.video_bitrate is None:
@@ -2742,16 +2766,12 @@ class TeleopModel(Model):
                 suffix, size = CONTACT_FIELDS[field]
                 state[keys.arm_channel(field, arm)] = {f'{arm_state}{suffix}': size}
             poses += [pose, f'{command}{keys.POSE_SUFFIX}', command]
-        observation = StateObservationCodec(state, task_field=TASK) & (
-            image_observation({name: (name, VIEW_SIZE) for name in settings.cameras}, resample=Resample.LINEAR)
-        )
-        if touch:
-            deliveries = tuple(keys.camera_delivery(name) for name in settings.cameras)
-            fields = SelectObservationFields({name: name for name in deliveries})
-            observation &= Metadata(observations_entry(deliveries)) | fields
+        observation = cls._observation(StateObservationCodec(state, task_field=TASK), settings, images, touch=touch)
         action = reduce(and_, (AbsolutePositionAction(channel_suffix=arm) for arm in settings.arms.value))
         frame = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), tuple(poses))
-        codec = frame | (observation & action & EndCommand() & HelpFields()) | images
+        codec = frame | (observation & action & EndCommand() & HelpFields())
+        if settings.image_fps is None:
+            codec |= images
         if control_mode is not None:
             codec = SetControlMode(control_mode) | codec
         return Sequential(

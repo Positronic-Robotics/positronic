@@ -18,6 +18,7 @@ from positronic.policy.codecs import (
     Codec,
     EncodeDepth,
     EncodeImages,
+    EncodeInBackground,
     EncodeVideo,
     EndCommand,
     FlipGrip,
@@ -70,6 +71,7 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
     for component in (
         EncodeDepth,
         EncodeImages,
+        EncodeInBackground,
         EncodeVideo,
         EndCommand,
         EndOnField,

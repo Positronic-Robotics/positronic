@@ -196,6 +196,7 @@ that path back into model values, such as an RTC prefix.
 | [`EncodeImages`](image.py) | Inference: JPEG-encodes images recursively, selecting uint8 RGB arrays automatically. Supports explicit paths, JPEG quality and the encoder library. `JpegEncoder.OPENCV` encodes the images on parallel threads and publishes version 2. | Reduce network payload size with lossy image compression after preparing the model inputs. |
 | [`EncodeVideo`](image.py) | Encodes the image at each path as one H.264 access unit. The receiver decodes each stream in encoding order with `AnnexBDecoder`. | Send the camera images of a run to a server that keeps a decoder for each stream, such as the teleop service. |
 | [`EncodeDepth`](image.py) | Inference: sends uint16 depth images as 16-bit PNG, each fitted to its size as `image_observation` fits an image. Its `meta` states the depth keys as needs. | Send the depth of a camera to a model that takes depth. |
+| [`EncodeInBackground`](image.py) | Inference: runs the encode of an inner codec on a thread of its own, at most `fps` times a second. An encode returns at once, with the newest result that no other encode returned, or with nothing. A stack with `EncodeVideo` or `ChangesOnly` in it still runs one call at a time. | Keep a slow image encode out of each call, when a call can go with no images, such as a teleop frame request. |
 
 Choose `ResizeMode.BOUND` to shrink within bounds, `PAD` to fit and pad to the exact size, or
 `STRETCH` to resize exactly, allowing distortion. Bilinear is the default interpolation;

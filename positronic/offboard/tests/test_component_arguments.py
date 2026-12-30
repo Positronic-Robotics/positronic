@@ -49,6 +49,7 @@ FROZEN: dict[tuple[str, int], Arguments] = {
     ('encode_depth', 1): _args(required=('depths',)),
     ('encode_images', 1): _args(optional=('paths', 'quality')),
     ('encode_images', 2): _args(optional=('paths', 'quality', 'encoder')),
+    ('encode_in_background', 1): _args(required=('codec', 'fps')),
     ('encode_video', 1): _args(required=('paths', 'bitrate', 'fps')),
     ('end_command', 1): _args(optional=('field',)),
     ('end_on_field', 1): _args(),
