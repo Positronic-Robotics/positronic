@@ -1,8 +1,8 @@
 """How the RoboDojo env drives RoboDojo's ``EvalEnv``, checked on a stand-in ``EvalEnv`` with no Isaac."""
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from types import SimpleNamespace
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -161,14 +161,15 @@ class _EvalEnv:
         layout_set: int,
         num_envs: int,
         *,
-        unstable: Collection[int],
+        unstable: Mapping[int, int],
         succeed_at: dict[int, int],
         unstable_at: dict[int, int],
         robots: list[SimpleNamespace],
         objects: _Objects,
     ):
         self.task, self.layout_set, self.num_envs = task, layout_set, num_envs
-        self.unstable, self.succeed_at, self.unstable_at = unstable, succeed_at, unstable_at
+        # The count of resets that each layout still fails.
+        self.unstable, self.succeed_at, self.unstable_at = dict(unstable), succeed_at, unstable_at
         self.robot_manager = _RobotManager(robots, num_envs)
         self.scene_manager = SimpleNamespace(layout_manager=_LayoutManager(objects, num_envs))
         self.seed_manager = _SeedManager()
@@ -203,7 +204,8 @@ class _EvalEnv:
         self.reward_manager = _RewardManager(self.num_envs)
         self.commands = [{} for _ in range(self.num_envs)]
         for slot, layout in enumerate(self.layouts):
-            if layout in self.unstable and not self.end_flag[slot]:
+            if self.unstable.get(layout, 0) > 0 and not self.end_flag[slot]:
+                self.unstable[layout] -= 1
                 self._mark_unstable(slot)
         if all(self.end_flag):
             raise _Unstable
@@ -296,7 +298,7 @@ def make_env() -> _MakeEnv:
 
     def make(
         *,
-        unstable: Collection[int] = (),
+        unstable: Mapping[int, int] = MappingProxyType({}),
         succeed_at: dict[int, int] | None = None,
         unstable_at: dict[int, int] | None = None,
         max_envs: int = 1,
@@ -531,8 +533,8 @@ def test_the_episode_ends_with_success_at_robodojos_verdict(make_env: _MakeEnv):
     ]
 
 
-def test_an_unstable_layout_ends_its_episode_at_the_first_step_with_a_fault(make_env: _MakeEnv):
-    env, built = make_env(unstable={3})
+def test_a_layout_that_is_unstable_in_each_attempt_ends_its_episode_at_the_first_step_with_a_fault(make_env: _MakeEnv):
+    env, built = make_env(unstable={3: 3})
 
     frame = env.reset(_token(), _draws(3))
     result = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))
@@ -540,8 +542,32 @@ def test_an_unstable_layout_ends_its_episode_at_the_first_step_with_a_fault(make
     assert protocol.FRAME_OBS in _slot(frame)
     assert result[protocol.FRAME_DONE] and not result[protocol.FRAME_SUCCESS]
     assert result[protocol.FRAME_FAULT] == keys.FAULT_UNSTABLE_LAYOUT
+    assert result[keys.LAYOUT_ATTEMPTS] == 3
     assert built[0].actions == []
     assert 'run_reward' not in built[0].calls
+
+
+def test_a_layout_that_fails_the_stability_check_is_reset_again_until_it_passes(make_env: _MakeEnv):
+    env, built = make_env(unstable={3: 2})
+
+    env.reset(_token(), _draws(3))
+    result = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))
+
+    assert not result[protocol.FRAME_DONE]
+    assert protocol.FRAME_FAULT not in result
+    assert result[keys.LAYOUT_ATTEMPTS] == 3
+    assert len(built[0].actions) == 1
+
+
+def test_each_episode_counts_its_own_attempts(make_env: _MakeEnv):
+    env, _ = make_env(unstable={3: 3})
+    counts = []
+
+    for layout in (3, 4):
+        env.reset(_token(), _draws(layout))
+        counts.append(_slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))[keys.LAYOUT_ATTEMPTS])
+
+    assert counts == [3, 1]
 
 
 def test_an_episode_that_robodojo_marks_unstable_after_a_step_ends_with_a_fault(make_env: _MakeEnv):
@@ -556,7 +582,7 @@ def test_an_episode_that_robodojo_marks_unstable_after_a_step_ends_with_a_fault(
 
 
 def test_the_next_layout_after_an_unstable_one_runs_its_episode(make_env: _MakeEnv):
-    env, _ = make_env(unstable={3})
+    env, _ = make_env(unstable={3: 3})
     env.reset(_token(), _draws(3))
     env.reset(_token(), _draws(4))
 
@@ -761,7 +787,7 @@ def test_each_frame_records_the_last_gripper_command_of_each_arm_with_1_for_open
 
 
 def test_a_layout_that_fails_the_stability_check_records_no_gripper_command(make_env: _MakeEnv):
-    env, _ = make_env(unstable={3})
+    env, _ = make_env(unstable={3: 3})
 
     obs = _slot(env.reset(_token(), _draws(3)))[protocol.FRAME_OBS]
 
@@ -879,7 +905,7 @@ def test_an_action_for_a_slot_that_ended_does_not_reach_robodojo(make_env: _Make
 
 
 def test_one_unstable_layout_of_a_batch_ends_its_slot_alone(make_env: _MakeEnv):
-    env, built = make_env(unstable={3}, max_envs=2, env_class=_Interact)
+    env, built = make_env(unstable={3: 3}, max_envs=2, env_class=_Interact)
 
     env.reset(_token(), _batch_draws(3, 4), slots=2)
     slots = env.step(_hold_still(0, 1))[protocol.SLOTS]
@@ -890,8 +916,19 @@ def test_one_unstable_layout_of_a_batch_ends_its_slot_alone(make_env: _MakeEnv):
     assert [call for call in built[0].calls if call.startswith('query')] == ['query_support_arm_traj 1']
 
 
+def test_a_batch_is_reset_again_for_one_unstable_layout_and_each_slot_counts_its_own_attempts(make_env: _MakeEnv):
+    env, built = make_env(unstable={3: 1}, max_envs=2)
+
+    env.reset(_token(), _batch_draws(3, 4), slots=2)
+    slots = env.step(_hold_still(0, 1))[protocol.SLOTS]
+
+    assert [slot[protocol.FRAME_DONE] for slot in slots] == [False, False]
+    assert [slot[keys.LAYOUT_ATTEMPTS] for slot in slots] == [2, 1]
+    assert built[0].acted == [[0, 1]]
+
+
 def test_a_batch_with_no_stable_layout_ends_each_slot_with_a_fault(make_env: _MakeEnv):
-    env, built = make_env(unstable={3, 4}, max_envs=2)
+    env, built = make_env(unstable={3: 3, 4: 3}, max_envs=2)
 
     env.reset(_token(), _batch_draws(3, 4), slots=2)
     slots = env.step(_hold_still(0, 1))[protocol.SLOTS]

@@ -10,10 +10,10 @@ from positronic.drivers.roboarm.models import ARX_X5_FLANGE_FRAME
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.robodojo import keys as robodojo_keys
-from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
+from positronic.simulator.robodojo.adapter import CAMERAS, EVAL_LAYOUT_ATTEMPTS, RobodojoAdapter
 
 
-def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_its_action_period_and_its_layouts():
+def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_and_its_action_period():
     record = {
         robodojo_keys.RECORD_NAME: 'stack_bowls',
         protocol.TASK_INSTRUCTION: 'Stack the three bowls together.',
@@ -21,7 +21,6 @@ def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_its_actio
         robodojo_keys.RECORD_EVAL_NUMS: 25,
         robodojo_keys.RECORD_DIMENSION: 'generalization',
         robodojo_keys.RECORD_CONTROL_DT: 0.04,
-        robodojo_keys.RECORD_LAYOUTS: [30, 30, 29],
     }
 
     (params,) = RobodojoAdapter(CAMERAS).task_params([record])
@@ -31,7 +30,6 @@ def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_its_actio
         robodojo_keys.STEP_LIMIT: 800,
         robodojo_keys.EVAL_NUMS: 25,
         robodojo_keys.CONTROL_DT: 0.04,
-        robodojo_keys.LAYOUTS: [30, 30, 29],
     }
 
 
@@ -130,10 +128,10 @@ def test_a_step_that_goes_on_has_no_terminal():
     assert RobodojoAdapter(CAMERAS).terminal(result) is None
 
 
-def test_the_terminal_is_robodojos_verdict():
-    result = {protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: True}
+def test_the_terminal_is_robodojos_verdict_and_the_attempts_of_the_reset():
+    result = {protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: True, robodojo_keys.LAYOUT_ATTEMPTS: 2}
 
-    assert RobodojoAdapter(CAMERAS).terminal(result) == {eval_keys.SUCCESS: True}
+    assert RobodojoAdapter(CAMERAS).terminal(result) == {eval_keys.SUCCESS: True, EVAL_LAYOUT_ATTEMPTS: 2}
 
 
 def test_a_fault_ends_the_trial_beside_a_failed_verdict():
@@ -141,9 +139,11 @@ def test_a_fault_ends_the_trial_beside_a_failed_verdict():
         protocol.FRAME_DONE: True,
         protocol.FRAME_SUCCESS: False,
         protocol.FRAME_FAULT: robodojo_keys.FAULT_UNSTABLE_LAYOUT,
+        robodojo_keys.LAYOUT_ATTEMPTS: 3,
     }
 
     assert RobodojoAdapter(CAMERAS).terminal(result) == {
         eval_keys.SUCCESS: False,
         eval_keys.FAULT: robodojo_keys.FAULT_UNSTABLE_LAYOUT,
+        EVAL_LAYOUT_ATTEMPTS: 3,
     }
