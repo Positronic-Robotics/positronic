@@ -133,6 +133,8 @@ A real rig uses wall time.
    Press **A** to resume from the current arm pose. Catch the grip again.
 5. To return control to the model, **tap B and release it**. The model can move the arm on release.
    Check for **Model selected**. You can hand back during a pause and take over again later.
+   If the headset shows **The robot holds still**, the rig waits for a command of the model near the arms.
+   Press **A** to take over again and move the arms closer to the last pose of the model.
 6. To end the trial yourself, hold **B** for Complete or press and hold the right stick for Give up.
    The default is 1 second.
    Keep holding until the trial ends. A short tap of **B** can start the model.
@@ -368,11 +370,12 @@ the change of the force or the lag. Set the values on the rig.
 
 A run can make the teleop service a helper of a selector, for example the manager of `Dagger`. The base of the
 selector can then ask for help (see [the help doc](../policy/docs/help.md)). `HelpFields` in `protocol.py` is a codec of
-the client stack. It records the hold state and carries two help fields:
+the client stack. It records the hold state and carries these fields:
 
 | Field | Direction | Value |
 |---|---|---|
 | `control.waiting_help` | frame request | The JSON of the `WaitingHelp`: the `Help` that waits and its number `n`. It is absent while no request waits. |
+| `control.held` | frame request | The name of the source whose commands `SwitchHold` keeps from the rig. It is absent outside a hold. |
 | `answer` | frame element | An `AnswerPress` with `answer` (`yes` or `no`), `time` and the `n` of the request. The commands keep it as the reserved field `answer`. |
 
 The headset and touch video show the request. On the headset, use the buttons in the controls table.

@@ -6,7 +6,8 @@ arm::
 
 Its policies also observe the grip command that each arm got last (``CONTROL_GRIP``), so a teleoperator that takes
 over during a grasp keeps the grip. While it holds, its outputs give the source ``none`` and the commands of the owner
-as its shadow. A ``hold`` event names the owner and the cause at each start of a hold, and at each switch during one.
+as its shadow, and its policies observe that owner (``CONTROL_HELD``) at the next step. A ``hold`` event names the owner
+and the cause at each start of a hold, and at each switch during one.
 """
 
 import logging
@@ -140,16 +141,20 @@ class _Hold:
 
     def offered(self, capabilities: Capabilities) -> Capabilities:
         feedback = {name for name, (_, measured) in self._grips.items() if measured in capabilities.observations}
-        return Capabilities(capabilities.observations | feedback)
+        # Only a channel with a step limit can start a hold
+        held = {control.CONTROL_HELD} if self._limited else set()
+        return Capabilities(capabilities.observations | feedback | held)
 
     def inputs(self, parent: Capabilities, child: Signature | None) -> Signature | None:
         if child is None:
             return None
-        measured = {name: grip for name, (_, grip) in self._grips.items()}
+        sources: dict[str, str | None] = {name: grip for name, (_, grip) in self._grips.items()}
+        if self._limited:
+            sources[control.CONTROL_HELD] = None
         limits = tuple(
             keys.arm_signal(key, arm) for arm in self._step_limits for key in (keys.JOINTS, keys.EE_POSE, keys.GRIP)
         )
-        return Signature.merge(parent, Signature.remap(child, measured), Signature(optional=limits))
+        return Signature.merge(parent, Signature.remap(child, sources), Signature(optional=limits))
 
     def grips(self, obs: Mapping[str, Any]) -> dict[str, float]:
         """The ``CONTROL_GRIP`` of each arm with a grip command channel and a grip in ``obs``: the grip command that the
@@ -227,7 +232,7 @@ class SwitchHold(Policy):
     """Run ``policy``, which names its owner in ``control.source``, and give the rig the commands of the owner.
     ``channels`` are the command channels of the rig. After a switch, the rig gets no command while the commands of the
     new owner are over the step limit of an arm in ``step_limits``, by the arm name of its channels, or while the new
-    owner has no command yet. ``policy`` also observes ``CONTROL_GRIP``."""
+    owner has no command yet. ``policy`` also observes ``CONTROL_GRIP``, and ``CONTROL_HELD`` during a hold."""
 
     def __init__(self, policy: Policy, channels: Collection[str], step_limits: Mapping[str | None, StepLimit]):
         self._policy = policy
@@ -240,15 +245,17 @@ class SwitchHold(Policy):
         unpack = UnpackSamples()
         with prepare(self._policy.run(runtime, hold.offered(capabilities))) as run:
             obs = yield hold.inputs(capabilities, run.signature)
+            held: dict[str, str] = {}
             while True:
                 values = unpack.encode(obs)
                 try:
-                    step = run.send(select(OverlayMapping(obs, add=hold.grips(values)), run.signature))
+                    step = run.send(select(OverlayMapping(obs, add={**hold.grips(values), **held}), run.signature))
                 except StopIteration as end:
                     return end.value
                 assert step is not None, 'a policy must yield a Step for each observation'
                 rig = hold.step(step.commands, step.outputs.get(control.CONTROL_SOURCE), values)
                 outputs = dict(step.outputs)
+                held = {} if rig.held_back is None else {control.CONTROL_HELD: rig.held_back}
                 if rig.held_back is not None:
                     outputs[control.CONTROL_SOURCE] = control.NO_SOURCE
                     outputs.update(control.shadow_values(rig.held_back, step.commands))

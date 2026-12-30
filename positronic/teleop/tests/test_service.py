@@ -66,11 +66,27 @@ from positronic.eval import Embodiment, InferenceCharge, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, LIVE_FRAME_TIMEOUT_S, InferenceClient
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import At, Capabilities, Policy, PolicyEnd, PolicyGenerator, PolicyRun, Runtime, Step
+from positronic.policy.base import (
+    At,
+    Capabilities,
+    Policy,
+    PolicyEnd,
+    PolicyGenerator,
+    PolicyRun,
+    Runtime,
+    Signature,
+    Step,
+)
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.image import opencv_jpeg
 from positronic.policy.codecs.metadata import ACTION
-from positronic.policy.control import CONTROL_LAST_HELP_ANSWER, CONTROL_SOURCE, CONTROL_WAITING_HELP, NO_SOURCE
+from positronic.policy.control import (
+    CONTROL_HELD,
+    CONTROL_LAST_HELP_ANSWER,
+    CONTROL_SOURCE,
+    CONTROL_WAITING_HELP,
+    NO_SOURCE,
+)
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor
@@ -836,6 +852,30 @@ def test_takeover_switches_from_model_to_operator_and_back_then_tracking_loss_fa
         with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
             _drive(run, 5.0)
         _until_cleared(service)
+
+
+def test_the_panel_tells_that_the_robot_holds_still_after_a_hand_back_to_a_model_far_from_it(
+    service: TeleopService, socket_path: Path, runtime: Executor
+):
+    model = _Grasp()
+    limit = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
+    policy = Dagger(model, _policy(socket_path, takeover=True))
+    holds = Badge('Model selected. The robot holds still. Press A to take over.', service.HELP_COLOUR)
+    drives = Badge('Model selected. Press A to take over.', service.CONTROL_OFF_COLOUR)
+    with _Headset(service) as headset:
+        with _press_in_ready_wait(service, headset, b=1.0):
+            run = start_policy(runtime, SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
+        _drive_until(run, lambda _: drives in service.view_text().lines)
+        headset.press(a=1.0)
+        _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER)
+        taken_grip, model.grip = model.grip, 0.4
+        headset.tap_b()
+        _drive_until(run, lambda _: holds in service.view_text().lines)
+        assert drives not in service.view_text().lines
+        model.grip = taken_grip
+        _drive_until(run, lambda _: drives in service.view_text().lines)
+        assert holds not in service.view_text().lines
+        run.close()
 
 
 class _AsksForHelp(Policy):
@@ -2905,6 +2945,11 @@ def test_the_client_stack_carries_the_waiting_help_request_to_the_service_and_th
     waiting = {CONTROL_WAITING_HELP: WaitingHelp(request=APPROVE, n=1).model_dump_json()}
     assert fields.encode({**OBS, **waiting}) == waiting
     assert fields.encode(OBS) == {}
+    held = {CONTROL_HELD: BASE}
+    assert fields.encode({**OBS, **waiting, **held}) == {**waiting, **held}
+    offered = Capabilities(frozenset({*OBS, *waiting, *held}))
+    assert fields.capabilities(offered) == Capabilities(frozenset({*waiting, *held}))
+    assert fields.signature(offered, None) == Signature(optional=(*waiting, *held))
     press = AnswerPress(answer=HelpAnswer.NO, time=7, n=1).to_commands()
     target = ROBOT_POSE.as_vector(geom.Rotation.Representation.QUAT).tolist()
     assert fields.decode([{**press, ACTION: target}, {ACTION: target}]) == [press, {}]

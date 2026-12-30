@@ -50,6 +50,9 @@ CONTROL_LAST_HELP_ANSWER = f'{CONTROL}.last_help_answer'
 # The observation key, for each arm by ``arm_channel``, that holds the grip command that the rig got last, or the
 # measured grip before the first one. A ``SwitchHold`` adds it, so a teleoperator that takes over keeps the grip.
 CONTROL_GRIP = f'{CONTROL}.grip'
+# The observation key that holds the name of the source whose commands the rig did not get at the last step, as during a
+# hold. It is absent when the rig got the commands of the picked source. A ``SwitchHold`` adds it.
+CONTROL_HELD = f'{CONTROL}.held'
 SHADOW = 'shadow'
 
 

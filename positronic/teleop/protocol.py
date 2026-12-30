@@ -21,7 +21,7 @@ from positronic_model_server.spec import NAME, VERSION
 from positronic import geom, keys, telemetry
 from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import Codec
-from positronic.policy.control import CONTROL_WAITING_HELP
+from positronic.policy.control import CONTROL_HELD, CONTROL_WAITING_HELP
 from positronic.policy.keys import ANSWER
 from positronic.utils import check_finite_positive, check_positive_int
 
@@ -47,19 +47,21 @@ TAKEOVER = 'takeover'
 
 
 class HelpFields(Codec):
-    """Send the waiting help request, return answer presses and record the hold state of each reply."""
+    """Send the waiting help request and the source that the rig holds back, return answer presses and record the hold
+    state of each reply."""
 
     WIRE_NAME = 'teleop_help_fields'
+    _SENT = (CONTROL_WAITING_HELP, CONTROL_HELD)
 
     def capabilities(self, parent: Capabilities) -> Capabilities:
-        return Capabilities(parent.observations.intersection({CONTROL_WAITING_HELP}))
+        return Capabilities(parent.observations.intersection(self._SENT))
 
     def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
         required = child.required if child is not None else ()
-        return Signature(required, optional=(CONTROL_WAITING_HELP,))
+        return Signature(required, optional=self._SENT)
 
     def encode(self, data: Obs) -> dict:
-        return {CONTROL_WAITING_HELP: data[CONTROL_WAITING_HELP]} if CONTROL_WAITING_HELP in data else {}
+        return {name: data[name] for name in self._SENT if name in data}
 
     def _decode_single(self, data: dict) -> dict:
         telemetry.append(HOLD, data.get(HOLD, False), lossless=True)
