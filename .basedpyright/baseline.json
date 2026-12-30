@@ -49808,22 +49808,6 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 90,
-                    "endColumn": 105,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 107,
-                    "endColumn": 115,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
                     "startColumn": 22,
                     "endColumn": 29,
                     "lineCount": 1

@@ -43,11 +43,12 @@ Keep three choices separate:
   to a request needs that request, not the latest control observation.
 - **Execution:** `Async` lets the caller continue and gives it an `Answer` instead of the value. The caller
   knows it gets an answer and decides how to wait. Ordinary processors need no executor to express their work.
-- **Placement:** `Remote` forwards a resumption to a session. The transport must support its inputs and outputs.
-  A network boundary alone does not make a call asynchronous.
+- **Placement:** which work runs on the client and which runs in a server session. The transport must support
+  the inputs and outputs that cross the boundary. A network boundary alone does not make a call asynchronous.
 
-For example, `Async(Remote(model))` and `Async(model)` should look alike to a scheduler. The server owns the
-loaded weights across runs. Opening a session starts a run; sending another request advances that same run.
+One possible design is a `Remote` processor that forwards a resumption to a session. In that design,
+`Async(Remote(model))` and `Async(model)` should look alike to a scheduler. The server owns the loaded
+weights across runs. Opening a session starts a run; sending another request advances that same run.
 Discarding an answer does not roll back a resumption. Drain work before closing resources it uses.
 
 ### How `Async` finds the executor
@@ -447,8 +448,8 @@ Keep changes to the public API separate from changes to measured latency.
 2. **Observation requirements.** Move requirements from `meta()` and `Runtime.set_metadata()` to run
    signatures. Check every declared dependency before the first command, including a suspended base.
    Test a selector with declared and unspecified children, and check replay. Preserve the published
-   [`needs` rules](needs.md): a server that names just its cameras may also read joints and grip.
-   Remove `positronic/policy/needs.py` once its callers have migrated.
+   [`needs` rules](../../offboard/README.md#observation-requirements): a server that names just its cameras
+   may also read joints and grip.
 3. **Pose frames and identification.** Move pose declarations separately. After removing
    `Runtime.set_metadata()`, separate policy and server identification from static telemetry. Remove
    `_EpisodeTelemetry.describe_policy()` once scalar statics reach the episode span directly. Preserve
@@ -464,15 +465,23 @@ Keep changes to the public API separate from changes to measured latency.
    retains one history.
    Test that a missing grip required by a scheduled state encoder fails before the first command,
    without moving encoding onto the control thread. Remove the remaining `Runtime` arguments separately.
-   Simplify telemetry: let `Async` own worker execution and `Remote` own the round trip. Rename
-   `policy.submit` at this boundary: it times execution, not submission. Preserve `charged_ms` and the
-   timing report's grouping of encodes by call.
+   Let `Async` measure worker execution and the client measure the round trip. Rename `policy.submit`
+   at this boundary: it times execution, not submission. Preserve `charged_ms` and the timing report's
+   grouping of encodes by call.
 7. **Processors inside servers.** Let a model session run a composition of processors around the loaded model.
    Try moving [DreamZero's frame history and prediction cadence](../../vendors/dreamzero/serving/server.py)
    into a processor. Verify that sessions share weights but not history, and that the same stack runs locally.
    Keep the server installation lightweight.
-8. **Remote execution.** Separate `Remote` from policy assembly. Forward resumptions to a session and compare
-   a stateful run locally and remotely, including codec placement. Preserve published wire contracts.
+8. **Client and server.** Compare a stateful run locally and remotely, including codec placement.
+   Decide whether forwarding resumptions warrants a separate `Remote` processor.
+
+   Revisit session preparation here. The server declares the client stack, so the client can prepare it
+   against local capabilities without changing the protocol. Try a model that requires a wrist image
+   and uses depth when available. Published `needs` makes depth mandatory if listed and withholds it
+   otherwise. Would an explicit list of required and optional inputs in the handshake suffice? Only
+   consider sending capabilities to the server if the server itself must choose based on what the rig
+   offers. Keep the wire format independent of the Python types and preserve existing deployments.
+
    Replace `Model.usage()` with generic telemetry propagation across the remote boundary. Start with
    cumulative usage; keep transcripts on the server. Decide which fields cross, how scopes compose and
    how to represent timestamps from different clocks.
