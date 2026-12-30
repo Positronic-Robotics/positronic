@@ -13,7 +13,7 @@ from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
 from positronic.simulator.robodojo.launcher import serve_robodojo
 
 # The layouts that RoboDojo finds unstable every time, by the task and the layout set.
-_UNSTABLE_LAYOUTS = {('general_pickup', 0): {29}, ('make_toast', 0): {46}}
+_UNSTABLE_LAYOUTS = {('general_pickup', 0): {29}}
 
 
 def _first_layouts(task: str, layout_set: int, count: int) -> list[int]:
