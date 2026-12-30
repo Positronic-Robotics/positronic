@@ -506,6 +506,12 @@ def test_the_abc_fingers_keep_the_boxes_and_jump_to_the_grip():
     assert all(collider.find('geometry/box') is not None for collider in colliders)
 
 
+def test_the_box_station_closes_at_the_speed_of_the_rig_and_opens_at_the_drive_limit():
+    ramp = spec.YAMBOX.fingers.ramp
+    assert ramp is not None
+    assert (ramp.close, ramp.open) == (0.0875, spec.YAMBOX.fingers.velocity)
+
+
 def test_a_grip_ramp_moves_at_its_speeds_and_stops_at_the_goal():
     ramp = spec.GripRamp(close=0.1, open=0.2)
     target = np.array([0.04, 0.04, 0.04, 0.04])

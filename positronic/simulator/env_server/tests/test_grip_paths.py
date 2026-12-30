@@ -248,7 +248,8 @@ def test_a_rig_finger_target_closes_at_the_ramp_and_a_reset_restarts_only_its_en
     server_module('robolab', 'yam_env', env=_robolab_env_module())
     spec, robot = sys.modules['yam_spec'], sys.modules['yam_robolab']
     cfg = robot.actions_cfg(spec.YAMBOX).left_gripper
-    asset = _FingerAsset([spec.FINGER_OPEN, spec.FINGER_OPEN])
+    measured = np.array([spec.FINGER_OPEN, (spec.FINGER_OPEN + spec.FINGER_CLOSED) / 2])
+    asset = _FingerAsset(list(measured))
     action = cfg.class_type(cfg, types.SimpleNamespace(num_envs=2, asset=asset, physics_dt=0.01))
     action.processed_actions = np.full((2, 1), spec.FINGER_CLOSED)
     step = cfg.ramp.close * 0.01
@@ -258,7 +259,7 @@ def test_a_rig_finger_target_closes_at_the_ramp_and_a_reset_restarts_only_its_en
     action.reset([1])
     action.apply_actions()
 
-    travel = spec.FINGER_OPEN - np.array(asset.targets)
+    travel = measured - np.array(asset.targets)
     np.testing.assert_allclose(travel, step * np.array([[1, 1], [2, 2], [3, 3], [4, 1]]), atol=1e-12)
 
 
