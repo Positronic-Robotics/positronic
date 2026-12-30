@@ -66,7 +66,7 @@ from positronic.eval import Embodiment, InferenceCharge, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, LIVE_FRAME_TIMEOUT_S, InferenceClient
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Policy, PolicyEnd, PolicyGenerator, PolicyRun, Runtime, Step
+from positronic.policy.base import Capabilities, Policy, PolicyEnd, PolicyGenerator, PolicyRun, Runtime, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.image import opencv_jpeg
 from positronic.policy.codecs.metadata import ACTION
@@ -727,7 +727,7 @@ def test_a_teleoperator_readies_takes_control_and_completes_a_trial(service, soc
 class _Grasp(Policy):
     grip = 0.8
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         while True:
             obs = yield Step({keys.TARGET_GRIP: self.grip}, obs[policy_keys.OBS.TIME_NS] + 10_000_000)
@@ -831,7 +831,7 @@ class _AsksForHelp(Policy):
         self._requests = requests
         self.results: list[HelpResult] = []
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         while True:
             seen = obs.get(CONTROL_LAST_HELP_ANSWER)
@@ -1306,7 +1306,7 @@ class _TwoGrips(Policy):
     def __init__(self, left, right):
         self.commands = {ARM_TARGET_GRIPS[keys.LEFT_ARM]: left, ARM_TARGET_GRIPS[keys.RIGHT_ARM]: right}
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         while True:
             obs = yield Step(self.commands, obs[policy_keys.OBS.TIME_NS] + 10_000_000)
@@ -5127,7 +5127,7 @@ class _Watching(Policy):
     def __init__(self):
         self.observations = 0
 
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         obs = yield
         while True:
             self.observations += 1

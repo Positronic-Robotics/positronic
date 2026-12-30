@@ -71,6 +71,13 @@ That dual structure is also why codecs **compose**. Each codec is a small piece 
 Sequential decoding runs in reverse order. For example, `BinarizeGripInference() | action`
 decodes the model output with `action` first, then thresholds the decoded grip.
 
+### Preparing a child processor
+
+If `encode` produces fields, implement `capabilities(parent)` with their possible names. Return
+`parent` for a name-preserving transform. The default describes the empty mapping that `Codec.encode`
+returns. Use the same mapping or layout as `encode`, without reading values or advancing codec state.
+A codec wrapped around a function runs on the calling thread, with no preparation exchange.
+
 ### Stateful inference codecs
 
 A codec may keep state between calls in a policy run. Its wire spec contains only the configuration needed to

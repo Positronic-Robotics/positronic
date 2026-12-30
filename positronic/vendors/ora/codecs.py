@@ -15,6 +15,7 @@ from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.policy import keys as policy_keys
+from positronic.policy.base import Capabilities
 from positronic.policy.codecs import Codec, EndCommand, bimanual_joints_state
 from positronic.utils import check_rgb_frame
 from positronic.vendors import ora
@@ -176,6 +177,9 @@ class OraObservationCodec(Codec):
         self._rig_name = rig
         self._rig = RIGS[rig]
         self._prompts = dict(prompts)
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return Capabilities(frozenset({ora.IMAGES, ora.JOINTS, ora.PROMPT, ora.RIG, ora.REPLAN, ora.CALL, ora.ELAPSED}))
 
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
         images = []

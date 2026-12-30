@@ -22,7 +22,7 @@ from positronic.eval import InferenceCharge
 from positronic.gui.video_stream import AnnexBDecoder
 from positronic.policy import keys as policy_keys
 from positronic.policy import spec, training
-from positronic.policy.base import Policy, Processor, Runtime, Step
+from positronic.policy.base import Capabilities, Policy, Processor, Runtime, Step
 from positronic.policy.codecs import (
     LEROBOT_FEATURES,
     Codec,
@@ -651,7 +651,7 @@ class TestTransformImages:
         class ReadNamed(Policy):
             """Command the fields that each input holds, and the values of the fields that it names under ``read``."""
 
-            def run(self, runtime: Runtime):
+            def run(self, runtime: Runtime, capabilities: Capabilities):
                 obs = yield
                 while True:
                     held = [name for name in ('left', 'right', 'state') if name in obs]
