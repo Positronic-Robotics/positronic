@@ -39,17 +39,39 @@ else:
 logger = logging.getLogger(__name__)
 
 
+def object_poses(native: Any, env: int) -> dict[str, np.ndarray]:
+    """The ``keys.OBJECT_POSE`` field of the episode in slot ``env`` of RoboDojo's ``native`` env: the pose of each
+    object of the layout, read as RoboDojo's checks read it."""
+    # The fields of an object's record in RoboDojo's layout. Clutter has no label.
+    label, instance = 'label', 'inst_name'
+    layout = native.scene_manager.layout_manager
+    poses: dict[str, np.ndarray] = {}
+    for records in layout.object_records_by_type.values():
+        for record in records.layout_records_by_env[env]:
+            name = f'.{record.get(label, record[instance])}'
+            if name in poses:
+                raise ValueError(f'two objects of the layout have the name {name[1:]!r}')
+            pos, quat = layout.get_instance_pose(env, inst_name=record[instance])
+            # RoboDojo gives no pose for a fluid or a dynamic object.
+            if pos is not None:
+                poses[name] = np.concatenate([pos, quat]).astype(np.float32)
+    return poses
+
+
 class RobodojoEnv(EnvProtocol):
     """RoboDojo's tasks, one episode at a time.
 
     ``eval_env`` builds RoboDojo's ``EvalEnv`` for a task and a layout set. The env builds one when a reset names
     another task or layout set than the env it holds. ``unstable_layout`` is the exception of RoboDojo's stability
-    check. A layout that fails the check ends its episode at the first step with ``keys.FAULT_UNSTABLE_LAYOUT``. An
-    episode that RoboDojo marks unstable after a step ends with the same fault.
+    check. The env resets a layout that fails the check again, up to ``_LAYOUT_ATTEMPTS`` attempts. A layout that fails
+    each attempt ends its episode at the first step with ``keys.FAULT_UNSTABLE_LAYOUT``. An episode that RoboDojo marks
+    unstable after a step ends with the same fault.
     """
 
     # The slot of the one episode that the env runs, as RoboDojo indexes its envs.
     _ENV = 0
+    # The most resets of one layout. The check can fail a layout in one reset and pass it in the next.
+    _LAYOUT_ATTEMPTS = 3
     # The fields of the result of RoboDojo's IK, and its status for a solution.
     _IK_STATUS, _IK_SOLVED, _IK_JOINTS = 'status', 'Success', 'joint_value'
 
@@ -60,6 +82,7 @@ class RobodojoEnv(EnvProtocol):
         self._key: tuple[str, int] | None = None
         self._native: Any = None
         self._fault: str | None = None
+        self._attempts = 0
         self._grips = self._open_grips()
 
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
@@ -134,23 +157,6 @@ class RobodojoEnv(EnvProtocol):
             opening = 1.0 - opening
         return float(np.clip(1.0 - opening, 0.0, 1.0))
 
-    def _object_poses(self) -> dict[str, np.ndarray]:
-        """The ``keys.OBJECT_POSE`` field: the pose of each object of the layout, read as RoboDojo's checks read it."""
-        # The fields of an object's record in RoboDojo's layout. Clutter has no label.
-        label, instance = 'label', 'inst_name'
-        layout = self._native.scene_manager.layout_manager
-        poses: dict[str, np.ndarray] = {}
-        for records in layout.object_records_by_type.values():
-            for record in records.layout_records_by_env[self._ENV]:
-                name = f'.{record.get(label, record[instance])}'
-                if name in poses:
-                    raise ValueError(f'two objects of the layout have the name {name[1:]!r}')
-                pos, quat = layout.get_instance_pose(self._ENV, inst_name=record[instance])
-                # RoboDojo gives no pose for a fluid or a dynamic object.
-                if pos is not None:
-                    poses[name] = np.concatenate([pos, quat]).astype(np.float32)
-        return poses
-
     def _checks(self) -> dict[str, Any]:
         """The ``keys.CHECKS`` field: the counters of RoboDojo's reward manager."""
         rewards, env = self._native.reward_manager, self._ENV
@@ -190,7 +196,7 @@ class RobodojoEnv(EnvProtocol):
         # The key of the camera frames in a RoboDojo observation, and of the colour image of each camera.
         vision, color = 'vision', 'color'
         payload: dict[str, Any] = {
-            keys.OBJECT_POSE: self._object_poses(),
+            keys.OBJECT_POSE: object_poses(self._native, self._ENV),
             keys.CHECKS: self._checks(),
             keys.PROCESS_SCORE: np.float32(self._native.reward_manager.get_score()[self._ENV]),
             keys.COMMANDED_GRIP: self._commanded_grips(obs),
@@ -224,21 +230,30 @@ class RobodojoEnv(EnvProtocol):
             mounts[signal] = protocol.mount(root[:3] - origin, root[3:7])
         return {protocol.MOUNTS: mounts}
 
+    def _reset_layout(self, native: Any, layout: int) -> None:
+        """Reset ``native`` to ``layout``, and again while RoboDojo finds it unstable. ``_fault`` holds the outcome."""
+        for attempt in range(1, self._LAYOUT_ATTEMPTS + 1):
+            self._attempts = attempt
+            # RoboDojo's eval closes the env after each episode, and the next reset launches the scene again.
+            if native.sim is not None:
+                native.close()
+            try:
+                native.reset(seed=[layout])
+            except self._unstable_layout:
+                self._fault = keys.FAULT_UNSTABLE_LAYOUT
+                logger.warning(f'layout {layout} is unstable in attempt {attempt} of {self._LAYOUT_ATTEMPTS}')
+            else:
+                self._fault = None
+                return
+
     @telemetry.traced(telemetry.SPAN_ENV_RESET)
     def reset(self, token: dict[str, Any], draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         # The key of the text that the layout draws, in a RoboDojo observation.
         instruction = 'instruction'
         native = self._native_env(token[keys.TOKEN_TASK], int(token[keys.TOKEN_LAYOUT_SET]))
-        # RoboDojo's eval closes the env after each episode, and the next reset launches the scene again.
-        if native.sim is not None:
-            native.close()
-        self._fault = None
         self._grips = self._open_grips()
-        try:
-            native.reset(seed=[int(draws[self._ENV][keys.DRAW_LAYOUT])])
-        except self._unstable_layout:
-            self._fault = keys.FAULT_UNSTABLE_LAYOUT
-        else:
+        self._reset_layout(native, int(draws[self._ENV][keys.DRAW_LAYOUT]))
+        if self._fault is None:
             self._start_episode(native)
         obs = native.get_obs_batch(env_idx_list=[self._ENV])[0]
         return {
@@ -347,6 +362,7 @@ class RobodojoEnv(EnvProtocol):
             protocol.FRAME_OBS: self._observe(native.get_obs_batch(env_idx_list=[self._ENV])[0]),
             protocol.FRAME_DONE: ended,
             protocol.FRAME_SUCCESS: ended and self._fault is None and bool(native.success[self._ENV]),
+            keys.LAYOUT_ATTEMPTS: self._attempts,
         }
         if self._fault is not None:
             slot[protocol.FRAME_FAULT] = self._fault

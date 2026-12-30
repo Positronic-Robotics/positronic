@@ -34,9 +34,12 @@ TOKEN_LAYOUT_SET = 'layout_set'
 # The field of a reset draw.
 DRAW_LAYOUT = 'layout'
 
-# The fault of an episode that RoboDojo finds unstable: at reset, the layout fails RoboDojo's stability check; after a
-# step, the task marks the episode unstable. RoboDojo's own eval leaves such a layout out of its count.
+# The fault of an episode that RoboDojo finds unstable: at reset, the layout fails RoboDojo's stability check in each
+# attempt; after a step, the task marks the episode unstable. RoboDojo's own eval leaves such a layout out of its count.
 FAULT_UNSTABLE_LAYOUT = 'unstable_layout'
+# The field of a step result that counts the attempts of the reset: 1 for a layout that passes RoboDojo's stability
+# check at once.
+LAYOUT_ATTEMPTS = 'layout_attempts'
 
 # The privileged fields of an observation. The eval records each one, and the policy never gets them.
 # The pose of each object as RoboDojo's checks read it: ``.<object>`` -> [x, y, z, qw, qx, qy, qz] in the env frame.

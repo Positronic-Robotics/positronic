@@ -1,15 +1,22 @@
-"""Which trials a RoboDojo eval runs: the adapter maps the env's records, and the config sweeps the layouts of each.
+"""Which trials a RoboDojo eval runs and which of them RoboDojo scores: the adapter maps the env's records, the config
+sweeps the layouts of each, and the score of a task is over its first stable layouts.
 
 The env server's task listing is a stand-in, since a real listing needs RoboDojo's checkout; ``e2e.py`` lists the
 real benchmark.
 """
 
+import importlib
+import json
+import runpy
+import subprocess
 from collections.abc import Iterator
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 
 import configuronic as cfn
 import numpy as np
+import pos3
 import pytest
 from eval_vocabulary.episode import (
     ROBODOJO_CHECKS_SIGNAL,
@@ -22,6 +29,8 @@ from eval_vocabulary.episode import (
 import pimm
 from positronic import keys
 from positronic.cfg.eval.sim import robodojo as robodojo_cfg
+from positronic.cli.eval.run import main
+from positronic.dataset.local_dataset import LocalDataset
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, bundled_arx_x5_model
@@ -31,7 +40,17 @@ from positronic.simulator.env_server.proxy import RemoteEnvControlSystem
 from positronic.simulator.env_server.server import EnvProtocol
 from positronic.simulator.env_server.tests.conftest import serve_env
 from positronic.simulator.robodojo import keys as robodojo_keys
-from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
+from positronic.simulator.robodojo import launcher
+from positronic.simulator.robodojo.adapter import CAMERAS, EVAL_LAYOUT_ATTEMPTS, RobodojoAdapter
+from positronic.simulator.robodojo.tests import parity, parity_record
+from positronic.simulator.robodojo.tests.parity import (
+    DemoPolicy,
+    EpisodeResult,
+    compare,
+    read_native,
+    read_positronic,
+    scored,
+)
 from positronic.tests.testing_coutils import drive_scheduler
 
 
@@ -126,6 +145,18 @@ def test_a_trial_count_runs_that_many_layouts_of_each_task_from_the_first(listin
     assert [layout for _, _, layout in _layouts(trials)] == [0, 1, 2, 3, 0, 1, 2, 3]
 
 
+@pytest.mark.parametrize(('layout_set', 'layouts'), [(0, [*range(29), 30]), (1, [*range(30)])])
+def test_the_next_layout_takes_the_place_of_one_that_is_unstable_every_time(
+    monkeypatch: pytest.MonkeyPatch, listing: _Listing, layout_set: int, layouts: list[int]
+):
+    record = _record('general_pickup', '', step_limit=200, eval_nums=30)
+    monkeypatch.setattr(listing, 'tasks', lambda selection: [record])
+
+    trials = list(robodojo_cfg.benchmark.override(layout_set=layout_set).instantiate().tasks())
+
+    assert [layout for _, _, layout in _layouts(trials)] == layouts
+
+
 def test_the_trials_of_one_task_share_a_token_and_draw_their_own_layouts(listing: _Listing):
     trials = list(robodojo_cfg.benchmark.override(layout_set=2, trial_count=2).instantiate().tasks())
     adapter = RobodojoAdapter(CAMERAS)
@@ -139,13 +170,14 @@ def test_the_trials_of_one_task_share_a_token_and_draw_their_own_layouts(listing
     assert draws == [{robodojo_keys.DRAW_LAYOUT: 0}, {robodojo_keys.DRAW_LAYOUT: 1}]
 
 
-def test_each_trial_records_its_task_its_layout_and_its_step_limit(listing: _Listing):
+def test_each_trial_records_its_task_its_layout_its_step_limit_and_the_episodes_of_robodojos_eval(listing: _Listing):
     (first, *_) = robodojo_cfg.benchmark.instantiate().tasks()
 
     assert first.meta[eval_keys.TASK] == 'stack_bowls'
     assert first.meta[robodojo_keys.LAYOUT_SET] == 0
     assert first.meta[robodojo_keys.LAYOUT] == 0
     assert first.meta[robodojo_keys.STEP_LIMIT] == 800
+    assert first.meta[robodojo_keys.EVAL_NUMS] == 3
 
 
 def test_each_trial_ends_10_s_after_the_step_limit_of_its_task(listing: _Listing):
@@ -188,6 +220,9 @@ class _ServedEnv(EnvProtocol):
 
     _STEP_LIMIT = 2
 
+    def __init__(self) -> None:
+        self.attempts = 1
+
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
         return [_record('stack_blocks_by_language', '', step_limit=self._STEP_LIMIT, eval_nums=1)]
 
@@ -219,7 +254,12 @@ class _ServedEnv(EnvProtocol):
     def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
         self._steps += 1
         done = self._steps >= self._STEP_LIMIT
-        slot = {protocol.FRAME_OBS: self._raw_obs(), protocol.FRAME_DONE: done, protocol.FRAME_SUCCESS: False}
+        slot = {
+            protocol.FRAME_OBS: self._raw_obs(),
+            protocol.FRAME_DONE: done,
+            protocol.FRAME_SUCCESS: False,
+            robodojo_keys.LAYOUT_ATTEMPTS: self.attempts,
+        }
         return {protocol.SLOTS: [slot], protocol.FRAME_CONTROL_DT: 0.04}
 
     def close(self) -> None:
@@ -227,15 +267,16 @@ class _ServedEnv(EnvProtocol):
 
 
 @pytest.fixture
-def served(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def served(monkeypatch: pytest.MonkeyPatch) -> Iterator[_ServedEnv]:
     """The eval's env server: a ``_ServedEnv`` on a local port in place of a RoboDojo process."""
-    with serve_env(_ServedEnv()) as address:
+    env = _ServedEnv()
+    with serve_env(env) as address:
         monkeypatch.setattr(robodojo_cfg, 'serve_robodojo', lambda: nullcontext(address))
-        yield
+        yield env
 
 
 @pytest.mark.timeout(60.0)
-def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_its_verdict(served: None):
+def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_its_verdict(served: _ServedEnv):
     ev = robodojo_cfg.stack_bowls.instantiate()
     (trial,) = ev.tasks()
     assert trial.instruction == ''
@@ -250,7 +291,7 @@ def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_
         assert instruction.value == _LAYOUT_TEXT
         drive_scheduler(scheduler, steps=10)
 
-        assert done.value == {eval_keys.SUCCESS: False}
+        assert done.value == {eval_keys.SUCCESS: False, EVAL_LAYOUT_ATTEMPTS: 1}
 
 
 def test_the_eval_records_the_privileged_signals_that_the_env_sends():
@@ -262,7 +303,7 @@ def test_the_eval_records_the_privileged_signals_that_the_env_sends():
 
 
 @pytest.mark.timeout(60.0)
-def test_the_privileged_signals_reach_the_eval_from_the_served_env(served: None):
+def test_the_privileged_signals_reach_the_eval_from_the_served_env(served: _ServedEnv):
     ev = robodojo_cfg.stack_bowls.instantiate()
     (trial,) = ev.tasks()
     with pimm.World(virtual_time=True) as world:
@@ -311,3 +352,157 @@ def test_the_embodiment_carries_the_x5_model_and_states_each_pose_signal_at_the_
     }
     assert set(static_meta[eval_keys.POSE_SIGNALS]) == pose_signals
     assert frames == dict.fromkeys(pose_signals, EEFrame(site=GRIPPER_SITE))
+
+
+def test_robodojo_scores_the_first_layouts_of_a_task_with_no_unstable_fault():
+    episodes = [
+        EpisodeResult(4, unstable=False),
+        EpisodeResult(0, unstable=True),
+        EpisodeResult(1, unstable=False),
+        EpisodeResult(2, unstable=True),
+        EpisodeResult(3, unstable=False),
+    ]
+
+    assert [episode.layout for episode in scored(episodes, 2)] == [1, 3]
+
+
+@pytest.mark.timeout(60.0)
+def test_a_recorded_episode_gives_the_verdict_the_score_and_the_actions_of_robodojos_eval(
+    served: _ServedEnv, tmp_path: Path
+):
+    with pos3.mirror():
+        main(policy=DemoPolicy(), evals=[robodojo_cfg.stack_bowls.instantiate()], output_dir=str(tmp_path))
+
+    (episode,) = read_positronic(tmp_path)
+    assert (episode.layout, episode.unstable, episode.success) == (0, False, False)
+    assert episode.actions == _ServedEnv._STEP_LIMIT
+    # A failed episode scores its process score / 100.
+    assert episode.score == pytest.approx(0.15)
+    np.testing.assert_allclose(episode.object_pose['.block_0'], _PRIVILEGED[robodojo_keys.OBJECT_POSE]['.block_0'])
+
+
+@pytest.mark.timeout(60.0)
+def test_a_layout_that_needed_a_second_attempt_is_unstable_for_the_parity_check(served: _ServedEnv, tmp_path: Path):
+    served.attempts = 2
+    with pos3.mirror():
+        main(policy=DemoPolicy(), evals=[robodojo_cfg.stack_bowls.instantiate()], output_dir=str(tmp_path))
+
+    (episode,) = read_positronic(tmp_path)
+    assert (episode.layout, episode.unstable) == (0, True)
+
+
+@pytest.mark.timeout(60.0)
+def test_the_demo_policy_sends_zero_joints_and_a_closed_gripper_to_each_arm(served: _ServedEnv, tmp_path: Path):
+    with pos3.mirror():
+        main(policy=DemoPolicy(), evals=[robodojo_cfg.stack_bowls.instantiate()], output_dir=str(tmp_path))
+
+    signals = LocalDataset(tmp_path)[0].signals
+    for arm in robodojo_keys.ARMS:
+        joints = signals[f'{keys.arm_channel(keys.ROBOT_COMMAND, arm)}{keys.JOINT_TARGETS_SUFFIX}']
+        grips = signals[keys.arm_channel(keys.TARGET_GRIP, arm)]
+        assert all(np.array_equal(value, np.zeros(6)) for value, _ in joints)
+        assert [value for value, _ in grips] == [1.0] * len(grips)
+
+
+def test_the_native_record_gives_each_episode_and_the_eval_result_gives_its_score(tmp_path: Path):
+    record, result = tmp_path / 'native.jsonl', tmp_path / '_result.json'
+    lines = [
+        {parity_record.LAYOUT: 0, parity_record.UNSTABLE: True},
+        {
+            parity_record.LAYOUT: 1,
+            parity_record.UNSTABLE: False,
+            parity_record.ACTIONS: 200,
+            parity_record.SUCCESS: False,
+            parity_record.OBJECT_POSE: {'.cube0': [0.1, 0.2, 0.8, 1.0, 0.0, 0.0, 0.0]},
+        },
+    ]
+    record.write_text(''.join(json.dumps(line) + '\n' for line in lines))
+    # RoboDojo's result file: its details by episode index, with the layout and the score of each episode.
+    result.write_text(json.dumps({'details': {'0': {'layout_id': 1, 'success': False, 'score': 0.15}}}))
+
+    unstable, episode = read_native(record, result)
+
+    assert (unstable.layout, unstable.unstable) == (0, True)
+    assert (episode.layout, episode.unstable, episode.success, episode.actions) == (1, False, False, 200)
+    assert episode.score == 0.15
+
+
+def _episode(layout: int, *, success: bool = False, actions: int = 200, score: float = 0.0, z: float = 0.8):
+    pose = np.array([0.1, 0.2, z, 1.0, 0.0, 0.0, 0.0])
+    return EpisodeResult(layout, False, success, actions, score, {'.cube0': pose})
+
+
+@pytest.mark.parametrize(
+    ('ours', 'difference'),
+    [
+        (_episode(1, success=True, score=1.0), 'success'),
+        (_episode(1, actions=150), 'actions'),
+        (_episode(1, score=0.15), 'score'),
+        (_episode(1, z=0.9), 'from its native pose'),
+        (EpisodeResult(1, unstable=True), 'unstable'),
+    ],
+)
+def test_the_parity_check_reports_each_difference_of_an_episode(ours: EpisodeResult, difference: str):
+    native = [EpisodeResult(0, unstable=True), _episode(1)]
+
+    assert list(compare(native, native, 1, 0.01, 0.05)) == []
+    (line, *_) = compare(native, [EpisodeResult(0, unstable=True), ours], 1, 0.01, 0.05)
+    assert difference in line
+
+
+def test_the_parity_check_accepts_a_sweep_that_leaves_an_unstable_layout_out():
+    native = [EpisodeResult(0, unstable=True), _episode(1)]
+
+    assert list(compare(native, [_episode(1)], 1, 0.01, 0.05)) == []
+    assert list(compare(native, [EpisodeResult(0, unstable=True)], 1, 0.01, 0.05)) != []
+
+
+class _Spawned(Exception):
+    """The command that a parity side gives to ``subprocess.run``, which the test stops there."""
+
+    def __init__(self, command: list[str], kwargs: dict[str, Any]):
+        super().__init__(command)
+        self.command, self.kwargs = command, kwargs
+
+
+def _stop_at(monkeypatch: pytest.MonkeyPatch, call: int) -> None:
+    """Make the ``call``-th ``subprocess.run`` raise ``_Spawned`` with its command, and the ones before it pass."""
+    calls = iter(range(call))
+
+    def run(command: list[str], **kwargs: Any):
+        if next(calls) == call - 1:
+            raise _Spawned(command, kwargs)
+
+    monkeypatch.setattr(subprocess, 'run', run)
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')
+def test_the_positronic_side_names_an_importable_policy_when_the_check_runs_as_a_script(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    _stop_at(monkeypatch, 1)
+    # ``python -m`` runs the module under another name than its import name.
+    run_positronic = runpy.run_module(parity.__name__, run_name='__as_a_script__')['run_positronic']
+
+    with pytest.raises(_Spawned) as spawned:
+        run_positronic('stack_bowls', 0, 1, tmp_path)
+
+    (policy,) = [arg.removeprefix('--policy=@') for arg in spawned.value.command if arg.startswith('--policy=@')]
+    module, name = policy.rsplit('.', 1)
+    assert getattr(importlib.import_module(module), name) is parity.demo_policy
+
+
+def test_the_native_side_gives_the_eval_an_absolute_record_path_for_a_relative_work_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(launcher, 'ensure_robodojo', lambda: Path('python'))
+    monkeypatch.setattr(launcher, 'ROBODOJO_SRC', tmp_path / 'robodojo')
+    monkeypatch.setattr(parity, '_policy_server', lambda *_: nullcontext(('localhost', 1)))
+    # The first call fetches XPolicyLab; the second runs the eval in the RoboDojo checkout.
+    _stop_at(monkeypatch, 2)
+
+    with pytest.raises(_Spawned) as spawned:
+        parity.run_native('stack_bowls', 0, 1, Path('work'))
+
+    assert spawned.value.kwargs['env'][parity_record.RECORD_ENV] == str(tmp_path / 'work' / 'native.jsonl')
