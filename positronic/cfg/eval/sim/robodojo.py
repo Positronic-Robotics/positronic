@@ -27,13 +27,18 @@ def _first_layouts(task: str, layout_set: int, count: int) -> list[int]:
 
 
 def _with_reruns(trials: list[Task], adapter: RobodojoAdapter) -> Iterator[Task]:
-    """Each of ``trials``, and again while its episode ends unstable and its layout has attempts left."""
+    """Each of ``trials``, and again while its episode ends unstable and its layout has attempts left.
+
+    A trial runs again only for a driver that runs its episode before it asks for the next trial. A driver that lists
+    the trials first gets each one once.
+    """
     for trial in trials:
         attempt = 1
         while attempt <= robodojo_keys.MAX_LAYOUT_ATTEMPTS:
             scene = {**trial.prepare_args[eval_keys.SCENE], robodojo_keys.LAYOUT_ATTEMPT: attempt}
+            # The episode of an earlier trial says nothing about this one.
+            adapter.unstable_attempts = None
             yield replace(trial, prepare_args={**trial.prepare_args, eval_keys.SCENE: scene})
-            # A driver asks for the next trial after the episode of this one ended.
             if adapter.unstable_attempts is None:
                 break
             attempt = adapter.unstable_attempts + 1

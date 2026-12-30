@@ -339,15 +339,6 @@ class EnvServer:
                 taken[index], slot.pending = slot.pending, None
         return taken
 
-    def _slots_on_batch_token(self, batch: list[int]) -> list[int]:
-        """The slots of ``batch`` whose parked reset asks for the token of the batch again."""
-        pending = [(index, self._slots[index].pending) for index in batch]
-        return [
-            index
-            for index, request in pending
-            if request is not None and protocol.encode(request.msg.get(protocol.TOKEN)) == self._batch_token
-        ]
-
     def _reset(self, indices: list[int]) -> None:
         """Reset the env for the slots ``indices``, which share one episode start."""
         requests = self._take_pending(indices)
@@ -392,6 +383,15 @@ class EnvServer:
             if frame[protocol.FRAME_DONE]:
                 self._slots[index].phase = _Phase.ENDED
             request.reply.put(frame)
+
+    def _slots_on_batch_token(self, batch: list[int]) -> list[int]:
+        """The slots of ``batch`` whose parked reset asks for the token of the batch again."""
+        pending = [(index, self._slots[index].pending) for index in batch]
+        return [
+            index
+            for index, request in pending
+            if request is not None and protocol.encode(request.msg.get(protocol.TOKEN)) == self._batch_token
+        ]
 
     def _advance(self) -> None:
         """Run the batch step or the batch reset, or start a batch, if every slot it waits for is ready."""

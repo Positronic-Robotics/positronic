@@ -241,12 +241,14 @@ _PRIVILEGED = {
 
 class _ServedEnv(EnvProtocol):
     """An env server with one task: its reset draws the text of the layout, and its episode ends at the step limit.
-    The first ``unstable`` attempts of each layout end with the fault of an unstable layout."""
+    The first ``unstable`` attempts of each layout end with the fault of an unstable layout. The first reset of the env
+    uses ``failed_resets`` attempts before the one that its episode runs."""
 
     _STEP_LIMIT = 2
 
     def __init__(self) -> None:
         self.unstable = 0
+        self.failed_resets = 0
 
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
         return [_record('stack_blocks_by_language', '', step_limit=self._STEP_LIMIT, eval_nums=1)]
@@ -268,7 +270,8 @@ class _ServedEnv(EnvProtocol):
 
     def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         self._steps = 0
-        self._attempt = next(iter(draws.values()))[robodojo_keys.DRAW_ATTEMPT]
+        self._attempt = next(iter(draws.values()))[robodojo_keys.DRAW_ATTEMPT] + self.failed_resets
+        self.failed_resets = 0
         slot = {protocol.FRAME_OBS: self._raw_obs(), protocol.FRAME_GOAL: _LAYOUT_TEXT}
         return {
             protocol.SLOTS: [slot],
@@ -347,6 +350,7 @@ class _SharedEnv(_ServedEnv):
     """``_ServedEnv`` with four slots, which keeps the draws and the slot count of each reset."""
 
     def __init__(self):
+        super().__init__()
         self.resets: list[tuple[dict[int, Any], int | None]] = []
 
     @property
@@ -499,23 +503,30 @@ def test_an_eval_runs_a_layout_again_while_its_episode_ends_unstable_up_to_3_att
     assert [s.get(eval_keys.FAULT) for s in statics] == [fault for _, fault in episodes] * 2
 
 
-def test_the_resets_of_an_unstable_episode_leave_fewer_attempts_for_its_layout(listing: _Listing):
+@pytest.mark.timeout(60.0)
+def test_the_resets_of_an_unstable_episode_leave_fewer_attempts_for_its_layout(served: _ServedEnv, tmp_path: Path):
+    served.unstable, served.failed_resets = 9, 1
+    with pos3.mirror():
+        main(policy=DemoPolicy(), evals=[robodojo_cfg.stack_bowls.instantiate()], output_dir=str(tmp_path))
+
+    statics = [episode.static for episode in LocalDataset(tmp_path)]
+    assert [s[EVAL_LAYOUT_ATTEMPTS] for s in statics] == [2, 3]
+    assert [s[eval_keys.FAULT] for s in statics] == [_UNSTABLE] * 2
+
+
+@pytest.mark.timeout(60.0)
+def test_a_driver_that_lists_the_trials_first_gets_each_one_once_after_an_unstable_episode(listing: _Listing):
     ev = robodojo_cfg.benchmark.instantiate()
     (proxy,) = ev.embodiment.control_systems
-    trials = iter(ev.tasks())
-    first = next(trials)
+    once = _layouts(list(ev.tasks()))
     proxy.adapter.terminal({
         protocol.FRAME_DONE: True,
         protocol.FRAME_SUCCESS: False,
         protocol.FRAME_FAULT: robodojo_keys.FAULT_UNSTABLE_LAYOUT,
-        robodojo_keys.LAYOUT_ATTEMPTS: 2,
+        robodojo_keys.LAYOUT_ATTEMPTS: 1,
     })
 
-    again = next(trials)
-
-    assert _layouts([again]) == _layouts([first])
-    assert again.meta == first.meta
-    assert again.prepare_args[eval_keys.SCENE][robodojo_keys.LAYOUT_ATTEMPT] == 3
+    assert _layouts(list(ev.tasks())) == once
 
 
 @pytest.mark.timeout(60.0)
