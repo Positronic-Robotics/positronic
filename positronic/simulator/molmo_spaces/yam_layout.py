@@ -8,8 +8,11 @@ from pathlib import Path
 from typing import Any
 
 if __package__:
+    from positronic.simulator.env_server.urdf_chain import UrdfChain
     from positronic.simulator.robolab import yam_spec
 else:
+    from urdf_chain import UrdfChain  # pyright: ignore[reportMissingImports]
+
     _ROBOLAB_DIR = Path(__file__).resolve().parents[1] / 'robolab'
 
     def _load_robolab_module(name: str) -> types.ModuleType:
@@ -27,7 +30,7 @@ else:
 
 
 def _joint2_above_base_frame() -> float:
-    pos, _, _ = yam_spec.UrdfChain(ET.parse(yam_spec.I2RT_URDF).getroot(), 'link2').kinematics([0.0, 0.0])
+    pos, _, _ = UrdfChain(ET.parse(yam_spec.I2RT_URDF).getroot(), 'link2').kinematics([0.0, 0.0])
     return float(pos[2])
 
 
