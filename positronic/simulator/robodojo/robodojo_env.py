@@ -65,7 +65,8 @@ def object_poses(native: Any, env: int) -> dict[str, np.ndarray]:
 @dataclass
 class _Slot:
     """What the env keeps of the episode in one slot. ``grips`` holds the last grip applied to each arm.
-    ``attempts`` counts the resets that its layout needed: a reset for the layout of another slot does not count."""
+    ``attempts`` is the number of the attempt that the slot is in: a reset for the layout of another slot does not
+    count."""
 
     obs: dict[str, Any] = field(default_factory=dict)
     fault: str | None = None
@@ -78,14 +79,13 @@ class RobodojoEnv(EnvProtocol):
 
     ``eval_env`` builds RoboDojo's ``EvalEnv`` for a task, a layout set and a count of slots. The env builds one when a
     reset asks for another of these than the env it holds. ``unstable_layout`` is the exception of RoboDojo's stability
-    check, which RoboDojo raises when no slot is stable. The env resets the batch again while a layout fails the check,
-    up to ``_LAYOUT_ATTEMPTS`` attempts. A layout that fails the last attempt ends its episode at the first step with
-    ``keys.FAULT_UNSTABLE_LAYOUT``. An episode that RoboDojo marks unstable after a step ends with the same fault. The
-    other slots go on.
+    check, which RoboDojo raises when no slot is stable. The check can fail a layout in one reset and pass it in the
+    next, so the env resets the batch again while a layout fails the check, up to ``keys.MAX_LAYOUT_ATTEMPTS`` resets.
+    An attempt of the draw above 1 leaves fewer. Each layout that fails the last reset ends its episode at the first
+    step with ``keys.FAULT_UNSTABLE_LAYOUT``. An episode that RoboDojo marks unstable after a step ends with the same
+    fault. The other slots go on.
     """
 
-    # The most resets of one batch. The check can fail a layout in one reset and pass it in the next.
-    _LAYOUT_ATTEMPTS = 3
     # The fields of the result of RoboDojo's IK, and its status for a solution.
     _IK_STATUS, _IK_SOLVED, _IK_JOINTS = 'status', 'Success', 'joint_value'
 
@@ -280,7 +280,7 @@ class RobodojoEnv(EnvProtocol):
 
     def _reset_layouts(self, native: Any, seeds: dict[int, _EpisodeSeed]) -> None:
         """Reset ``native`` to the layout of each slot, and the whole batch again while RoboDojo finds one unstable."""
-        for attempt in range(1, self._LAYOUT_ATTEMPTS + 1):
+        for attempt in range(max(self._slots[slot].attempts for slot in seeds), keys.MAX_LAYOUT_ATTEMPTS + 1):
             # RoboDojo's eval closes the env after each episode, and the next reset launches the scene again.
             if native.sim is not None:
                 native.close()
@@ -294,9 +294,9 @@ class RobodojoEnv(EnvProtocol):
             if not unstable:
                 return
             layouts = [seeds[slot].layout for slot in sorted(unstable)]
-            logger.warning(f'layouts {layouts} are unstable in attempt {attempt} of {self._LAYOUT_ATTEMPTS}')
+            logger.warning(f'layouts {layouts} are unstable in attempt {attempt} of {keys.MAX_LAYOUT_ATTEMPTS}')
             for slot in unstable:
-                if attempt < self._LAYOUT_ATTEMPTS:
+                if attempt < keys.MAX_LAYOUT_ATTEMPTS:
                     self._slots[slot].attempts += 1
                 else:
                     self._end_with_fault(slot, keys.FAULT_UNSTABLE_LAYOUT)
@@ -310,6 +310,8 @@ class RobodojoEnv(EnvProtocol):
             raise ValueError(f'{num_envs} slots asked for, but this server steps 1 to {self._max_envs}')
         native = self._native_env(token[keys.TOKEN_TASK], int(token[keys.TOKEN_LAYOUT_SET]), num_envs)
         self._slots = [_Slot() for _ in range(num_envs)]
+        for slot, draw in draws.items():
+            self._slots[slot].attempts = draw[keys.DRAW_ATTEMPT]
         self._reset_layouts(
             native,
             {slot: self._EpisodeSeed(draw[keys.DRAW_SEED], draw[keys.DRAW_LAYOUT]) for slot, draw in draws.items()},

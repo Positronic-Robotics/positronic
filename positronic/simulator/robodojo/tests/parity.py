@@ -204,14 +204,14 @@ def read_positronic(dataset: Path) -> list[EpisodeResult]:
     """The episodes that a RoboDojo eval recorded under ``dataset``."""
     # The signal of each object's pose: the privileged signal and the object's name.
     pose_prefix = f'{robodojo_keys.OBJECT_POSE}.'
-    episodes = []
+    episodes, unstable = [], set()
     for episode in LocalDataset(dataset):
         static, signals = episode.static, episode.signals
         layout = int(static[robodojo_keys.LAYOUT])
-        # RoboDojo's own eval gives an unstable layout no second attempt.
+        # RoboDojo's own eval gives an unstable layout no second attempt, so each episode of the layout says the same.
         first_unstable = static[EVAL_LAYOUT_ATTEMPTS] > 1
         if first_unstable or static.get(eval_keys.FAULT) == robodojo_keys.FAULT_UNSTABLE_LAYOUT:
-            episodes.append(EpisodeResult(layout, unstable=True))
+            unstable.add(layout)
             continue
         success = bool(static.get(eval_keys.SUCCESS, False))
         process_score = float(_last(signals[robodojo_keys.PROCESS_SCORE]))
@@ -229,6 +229,7 @@ def read_positronic(dataset: Path) -> list[EpisodeResult]:
                 },
             )
         )
+    episodes += [EpisodeResult(layout, unstable=True) for layout in unstable]
     return sorted(episodes, key=lambda e: e.layout)
 
 
@@ -294,7 +295,8 @@ def _summary(episodes: list[EpisodeResult], count: int) -> str:
         return 'no scored episode'
     success_rate = sum(e.success for e in chosen) / len(chosen)
     score = 100.0 * sum(e.score or 0.0 for e in chosen) / len(chosen)
-    return f'{len(chosen)} scored, success rate {success_rate:.3f}, score {score:.2f}'
+    unstable = sum(e.unstable for e in episodes)
+    return f'{len(chosen)} scored, {unstable} unstable, success rate {success_rate:.3f}, score {score:.2f}'
 
 
 def _table(native: list[EpisodeResult], ours: list[EpisodeResult]) -> Iterator[str]:

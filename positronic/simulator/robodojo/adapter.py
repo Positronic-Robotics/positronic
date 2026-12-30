@@ -22,7 +22,8 @@ CAMERAS = {
     keys.WRIST_RIGHT_IMAGE: robodojo_keys.RIGHT_WRIST_CAMERA,
 }
 
-# The attempts of the reset of an episode, in its statics. A count above 1 marks a layout that RoboDojo found unstable.
+# The attempts of the layout of a trial up to an episode, in its statics. A count above 1 marks a layout that RoboDojo
+# found unstable.
 EVAL_LAYOUT_ATTEMPTS = f'{eval_keys.NAMESPACE}.{robodojo_keys.LAYOUT_ATTEMPTS}'
 
 
@@ -30,6 +31,8 @@ class RobodojoAdapter(WireCommandAdapter):
     def __init__(self, camera_dict: dict[str, str]):
         super().__init__(dict.fromkeys(robodojo_keys.ARMS, ARX_X5_FLANGE_FRAME))
         self._camera_dict = camera_dict  # logical observation name -> the RoboDojo camera name
+        # The attempts of the layout, when the episode of the last reset ended unstable.
+        self.unstable_attempts: int | None = None
 
     def task_params(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [
@@ -49,9 +52,11 @@ class RobodojoAdapter(WireCommandAdapter):
         }
 
     def reset_draw(self, params: dict[str, Any]) -> Any:
+        self.unstable_attempts = None
         return {
             robodojo_keys.DRAW_LAYOUT: params[robodojo_keys.LAYOUT],
             robodojo_keys.DRAW_SEED: params[eval_keys.SEED],
+            robodojo_keys.DRAW_ATTEMPT: params[robodojo_keys.LAYOUT_ATTEMPT],
         }
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
@@ -79,4 +84,6 @@ class RobodojoAdapter(WireCommandAdapter):
         }
         if protocol.FRAME_FAULT in result:
             payload[eval_keys.FAULT] = result[protocol.FRAME_FAULT]
+            if result[protocol.FRAME_FAULT] == robodojo_keys.FAULT_UNSTABLE_LAYOUT:
+                self.unstable_attempts = result[robodojo_keys.LAYOUT_ATTEMPTS]
         return payload
