@@ -989,16 +989,16 @@ def _upgrade_then_read(conn: socket.socket) -> None:
         pass
 
 
-def test_a_send_with_a_timeout_does_not_wait_for_a_busy_thread_of_the_process():
+def test_a_send_with_a_timeout_waits_for_a_busy_thread_no_longer_than_one_without():
     stopped = threading.Event()
 
     def spin() -> None:
         while not stopped.is_set():
             pass
 
-    def timed_send(connection: wire.ClientConnection) -> float:
+    def seconds_to_send(connection: wire.ClientConnection, timeout: float | None) -> float:
         started = time.monotonic()
-        connection.send(b'observation', timeout=_LONG_CLOSE_S)
+        connection.send(b'observation', timeout=timeout)
         return time.monotonic() - started
 
     # The time that a thread waits for the GIL while another one computes.
@@ -1009,13 +1009,15 @@ def test_a_send_with_a_timeout_does_not_wait_for_a_busy_thread_of_the_process():
         with _tcp_session(_upgrade_then_read) as connection:
             sys.setswitchinterval(gil_wait_s)
             busy.start()
-            median_s = statistics.median(timed_send(connection) for _ in range(21))
+            pairs = [(seconds_to_send(connection, None), seconds_to_send(connection, _LONG_CLOSE_S)) for _ in range(21)]
             stopped.set()
             connection.close(timeout=_SHORT_CLOSE_S)
     finally:
         stopped.set()
         sys.setswitchinterval(default_wait_s)
-    assert median_s < gil_wait_s
+    without_timeout_s, with_timeout_s = (statistics.median(times) for times in zip(*pairs, strict=True))
+    # Each write lets the busy thread run or not, by chance, so one wait is no difference between the two.
+    assert with_timeout_s - without_timeout_s < 1.5 * gil_wait_s
 
 
 def test_a_send_times_out_at_its_own_timeout_after_a_send_with_a_longer_one():

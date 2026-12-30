@@ -55,6 +55,7 @@ class _Deadlines:
         with self._changed:  # One dict write, atomic with the comparison to the wake time of the thread.
             self._guarded[expired] = deadline
             if deadline < self._wakes_at:
+                self._wakes_at = deadline
                 self._changed.notify()
         try:
             yield expired
@@ -75,6 +76,9 @@ class _Deadlines:
         with self._changed:
             while not self._closed:
                 now = time.monotonic()
+                if now < self._wakes_at:
+                    self._changed.wait(None if self._wakes_at == math.inf else self._wakes_at - now)
+                    continue
                 passed = [expired for expired, deadline in self._guarded.items() if deadline <= now]
                 for expired in passed:
                     del self._guarded[expired]
@@ -82,7 +86,6 @@ class _Deadlines:
                 if passed:
                     self._shut_down()
                 self._wakes_at = min(self._guarded.values(), default=math.inf)
-                self._changed.wait(None if self._wakes_at == math.inf else self._wakes_at - now)
 
     def _shut_down(self) -> None:
         try:
