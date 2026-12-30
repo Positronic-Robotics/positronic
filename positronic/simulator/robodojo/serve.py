@@ -22,6 +22,7 @@ from server import EnvServer
 parser = argparse.ArgumentParser(description='Serve RoboDojo over the env-server protocol.')
 parser.add_argument('--host', default='localhost')
 parser.add_argument('--port', type=int)
+parser.add_argument('--max-envs', type=int, default=1, help='the most episodes this server steps at once')
 AppLauncher.add_app_launcher_args(parser)
 args = parser.parse_args()
 # The Kit extensions that RoboDojo's eval script enables.
@@ -72,6 +73,7 @@ from utils.load_file import load_yaml  # noqa: E402  # pyright: ignore[reportMis
 from utils.pipeline_utils import (  # noqa: E402  # pyright: ignore[reportMissingImports]
     process_config,
     process_randomization,
+    resolve_random_task_num_envs,
 )
 
 
@@ -79,16 +81,16 @@ def _config_file(*parts: str) -> Any:
     return load_yaml(os.path.join(ENV_CONFIG_PATH, *parts))
 
 
-def _eval_env(task: str, layout_set: int) -> Any:
-    """RoboDojo's ``EvalEnv`` for one episode at a time of ``task`` on ``layout_set``, with the config that RoboDojo's
-    eval assembles."""
+def _eval_env(task: str, layout_set: int, num_envs: int) -> Any:
+    """RoboDojo's ``EvalEnv`` for ``num_envs`` episodes at a time of ``task`` on ``layout_set``, with the config that
+    RoboDojo's eval assembles."""
     # The policy name in RoboDojo's eval config, which names its result directory. The env server writes no results.
     policy_name = 'positronic'
     eval_cfg = _config_file(f'{keys.EVAL_CONFIG}.yml')
     eval_cfg.update({
         'task_name': task,
-        'num_envs': 1,
-        'eval_batch': False,
+        'num_envs': num_envs,
+        'eval_batch': num_envs > 1,
         'policy_name': policy_name,
         'additional_info': '',
         'seed': layout_set,
@@ -105,12 +107,15 @@ def _eval_env(task: str, layout_set: int) -> Any:
         # ``EvalEnv`` asks for a policy server's port, and the stand-in client ignores it.
         'deploy_cfg': {'policy_name': policy_name, 'port': 0, 'host': 'localhost'},
     })
-    OmegaConf.update(config, 'sim.scene.num_envs', 1, force_add=True)
+    # RoboDojo limits the envs of a cluttered task, and its own eval lowers its count to that limit.
+    if (limit := resolve_random_task_num_envs(task, num_envs, config.sim)) < num_envs:
+        raise ValueError(f'RoboDojo steps at most {limit} episodes of {task} at once, not {num_envs}')
+    OmegaConf.update(config, 'sim.scene.num_envs', num_envs, force_add=True)
     config = process_randomization(config)
     config, _eval_num = process_config(config, task_name=task)
     collect_freq = eval_cfg[keys.EVAL_CONFIG_OBSERVATION].get(keys.EVAL_CONFIG_COLLECT_FREQ, 0)
     OmegaConf.update(config, 'camera.default_frequency', collect_freq, force_add=True)
-    config.sim.seed = [0]
+    config.sim.seed = [0] * num_envs
     env = create_eval_env(config, simulation_app)
     # The env streams no video and writes no resume file.
     env._stream_vision = lambda env_idx, frame: None
@@ -119,7 +124,7 @@ def _eval_env(task: str, layout_set: int) -> Any:
 
 
 def robodojo_env() -> RobodojoEnv:
-    return RobodojoEnv(Path(ROOT_DIR).resolve(), _eval_env, UnStableError)
+    return RobodojoEnv(Path(ROOT_DIR).resolve(), _eval_env, UnStableError, args.max_envs)
 
 
 def main() -> None:

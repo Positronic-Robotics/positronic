@@ -64,19 +64,21 @@ class _RobotManager:
         return np.asarray(values, dtype=np.float32).view(_Tensor)
 
     @classmethod
-    def _articulation(cls, root: np.ndarray) -> SimpleNamespace:
-        limits = np.tile([-3.0, 3.0], (1, _JOINTS + 2, 1))
+    def _articulation(cls, root: np.ndarray, origins: np.ndarray) -> SimpleNamespace:
+        num_envs = len(origins)
         return SimpleNamespace(
-            joint_pos=cls._tensor(np.zeros((1, _JOINTS + 2))),
-            joint_vel=cls._tensor(np.zeros((1, _JOINTS + 2))),
-            joint_pos_limits=cls._tensor(limits),
-            root_link_pose_w=cls._tensor([[*(root + _ENV_ORIGIN), *_ROOT_QUAT]]),
+            joint_pos=cls._tensor(np.zeros((num_envs, _JOINTS + 2))),
+            joint_vel=cls._tensor(np.zeros((num_envs, _JOINTS + 2))),
+            joint_pos_limits=cls._tensor(np.tile([-3.0, 3.0], (num_envs, _JOINTS + 2, 1))),
+            root_link_pose_w=cls._tensor([[*(root + origin), *_ROOT_QUAT] for origin in origins]),
         )
 
-    def __init__(self, robots: list[SimpleNamespace]):
+    def __init__(self, robots: list[SimpleNamespace], num_envs: int):
+        self.num_envs = num_envs
         self.robot_list = robots
-        self.robot_key = [SimpleNamespace(data=self._articulation(_ROOTS[robot.arm_name])) for robot in robots]
-        self.scene = SimpleNamespace(env_origins=self._tensor([_ENV_ORIGIN]))
+        origins = np.array([(slot + 1) * _ENV_ORIGIN for slot in range(num_envs)])
+        self.robot_key = [SimpleNamespace(data=self._articulation(_ROOTS[robot.arm_name], origins)) for robot in robots]
+        self.scene = SimpleNamespace(env_origins=self._tensor(origins))
         self.ik_targets: list[np.ndarray] = []
 
     @staticmethod
@@ -85,14 +87,15 @@ class _RobotManager:
 
     def get_real_endpose(self, robot: SimpleNamespace, env_idx_list: list[int], is_relative: bool) -> dict:
         assert is_relative
-        return {0: np.array([0.1, 0.2, 0.3, 1.0, 0.0, 0.0, 0.0])}
+        # Link 6 of slot 1 is 0.1 m above that of slot 0, and so on.
+        return {slot: np.array([0.1, 0.2, 0.3 + 0.1 * slot, 1.0, 0.0, 0.0, 0.0]) for slot in env_idx_list}
 
     def data(self, robot: SimpleNamespace) -> SimpleNamespace:
         return self.robot_key[self.robot_list.index(robot)].data
 
     def solve_ik(self, target_pose: Any, env_idx: int, robot: SimpleNamespace) -> dict[str, Any]:
         """A stand-in for RoboDojo's IK: the first three joints at the target position, and no solution past 1 m."""
-        assert env_idx == 0
+        assert env_idx in range(self.num_envs)
         self.ik_targets.append(np.asarray(target_pose))
         if np.linalg.norm(target_pose[:3]) > 1.0:
             return {'status': 'Fail'}
@@ -103,30 +106,44 @@ _Objects = dict[str, list[dict[str, str]]]
 
 
 class _LayoutManager:
-    """Stands in for RoboDojo's ``LayoutManager``: an object at x = its index, and no pose for a fluid."""
+    """Stands in for RoboDojo's ``LayoutManager``: an object at x = its index and z = its slot, and no pose for
+    a fluid."""
 
-    def __init__(self, objects: _Objects):
-        self.object_records_by_type = {kind: SimpleNamespace(layout_records_by_env=[r]) for kind, r in objects.items()}
+    def __init__(self, objects: _Objects, num_envs: int):
+        self.object_records_by_type = {
+            kind: SimpleNamespace(layout_records_by_env=[records] * num_envs) for kind, records in objects.items()
+        }
         self._fluids = {record['inst_name'] for record in objects.get('Fluid', [])}
         self._index = {record['inst_name']: i for i, record in enumerate(sum(objects.values(), []))}
 
     def get_instance_pose(self, env_idx: int, inst_name: str) -> tuple[Any, Any]:
-        assert env_idx == 0
         if inst_name in self._fluids:
             return None, None
-        return np.array([self._index[inst_name], 0.5, 0.8], dtype=np.float32), np.array([1.0, 0.0, 0.0, 0.0])
+        position = np.array([self._index[inst_name], 0.5, env_idx], dtype=np.float32)
+        return position, np.array([1.0, 0.0, 0.0, 0.0])
 
 
 class _RewardManager:
     """Stands in for RoboDojo's ``RewardManager`` after its reset: no check, no query and a process score of 0."""
 
-    def __init__(self):
-        self.check_list, self.trigger_check_list, self.final_check_list = [[]], [[]], [[]]
-        self.query_list, self.trigger_query_list = [[]], [[]]
-        self.score = 0.0
+    def __init__(self, num_envs: int):
+        self.check_list, self.trigger_check_list, self.final_check_list = ([[] for _ in range(num_envs)] for _ in 'abc')
+        self.query_list, self.trigger_query_list = ([[] for _ in range(num_envs)] for _ in 'ab')
+        self.scores = [0.0] * num_envs
 
     def get_score(self) -> list[float]:
-        return [self.score]
+        return self.scores
+
+
+class _SeedManager:
+    """Stands in for RoboDojo's ``SeedManager``: one layout file per number, from 0."""
+
+    _LAYOUT_COUNT = 50
+
+    def get_seed_scene_info(self, seed: int) -> dict[str, Any]:
+        if seed not in range(self._LAYOUT_COUNT):
+            raise ValueError(f'Seed {seed} not found in seed list.')
+        return {'layout': int(seed)}
 
 
 class _EvalEnv:
@@ -134,107 +151,132 @@ class _EvalEnv:
     lands the joints that RoboDojo's IK solves, and an arm whose pose has no solution keeps its joints.
 
     The task has two check stages and one query. Each action passes a stage, adds 15 to the process score, and counts
-    the query once.
+    the query once. ``unstable`` holds the layouts that fail the stability check. ``succeed_at`` and ``unstable_at``
+    give, by layout, the action at which the episode succeeds or becomes unstable.
     """
 
     def __init__(
         self,
         task: str,
         layout_set: int,
+        num_envs: int,
         *,
         unstable: Mapping[int, int],
-        succeed_at: int | None,
-        unstable_at: int | None,
+        succeed_at: dict[int, int],
+        unstable_at: dict[int, int],
         robots: list[SimpleNamespace],
         objects: _Objects,
     ):
-        self.task, self.layout_set = task, layout_set
+        self.task, self.layout_set, self.num_envs = task, layout_set, num_envs
         # The count of resets that each layout still fails.
         self.unstable, self.succeed_at, self.unstable_at = dict(unstable), succeed_at, unstable_at
-        self.robot_manager = _RobotManager(robots)
-        self.scene_manager = SimpleNamespace(layout_manager=_LayoutManager(objects))
-        self.reward_manager = _RewardManager()
-        self.commands: dict[str, list[float]] = {}
+        self.robot_manager = _RobotManager(robots, num_envs)
+        self.scene_manager = SimpleNamespace(layout_manager=_LayoutManager(objects, num_envs))
+        self.seed_manager = _SeedManager()
+        self.reward_manager = _RewardManager(num_envs)
+        self.commands: list[dict[str, list[float]]] = [{} for _ in range(num_envs)]
         self.obs_manager = SimpleNamespace(collect_interval=10.0)
         self.dt = 0.004
         self.step_lim = _STEP_LIMIT
         self.sim: object | None = None
         self.calls: list[str] = []
         self.actions: list[dict] = []
+        self.acted: list[list[int]] = []
 
     def close(self) -> None:
         assert self.sim is not None, 'RoboDojo closes only a launched scene'
         self.calls.append('close')
         self.sim = None
 
-    def reset(self, seed: list[int]) -> None:
+    def reset(self, seed: list[int | None]) -> None:
         self.calls.append('reset')
         self.sim = object()
-        self.end_flag, self.success, self.count = [False], [True], 0
+        assert len(seed) == self.num_envs
+        # RoboDojo loads the first layout in a slot with no seed, and ends the slot.
+        first = next(s for s in seed if s is not None)
+        seeds = [s if s is not None else first for s in seed]
+        self.layouts = [self.seed_manager.get_seed_scene_info(s)['layout'] for s in seeds]
+        self.env_seeds = [int(s) for s in seeds]
+        self.end_flag = [s is None for s in seed]
+        self.success = [s is not None for s in seed]
+        self.counts = [0] * self.num_envs
         self.unstable_envs: set[int] = set()
-        self.reward_manager, self.commands = _RewardManager(), {}
-        if self.unstable.get(seed[0], 0) > 0:
-            self.unstable[seed[0]] -= 1
-            self.end_flag, self.success = [True], [False]
+        self.reward_manager = _RewardManager(self.num_envs)
+        self.commands = [{} for _ in range(self.num_envs)]
+        for slot, layout in enumerate(self.layouts):
+            if self.unstable.get(layout, 0) > 0 and not self.end_flag[slot]:
+                self.unstable[layout] -= 1
+                self._mark_unstable(slot)
+        if all(self.end_flag):
             raise _Unstable
         # The robot's initial state: each gripper open.
         manager = self.robot_manager
-        self.commands = {manager.process_name(robot.gripper_name): [1.0] for robot in manager.robot_list}
+        for commands in self.commands:
+            commands.update({manager.process_name(robot.gripper_name): [1.0] for robot in manager.robot_list})
+
+    def _mark_unstable(self, slot: int) -> None:
+        self.end_flag[slot], self.success[slot] = True, False
+        self.unstable_envs.add(slot)
 
     def run_reward(self) -> None:
         self.calls.append('run_reward')
-        self.reward_manager.check_list = [[['stage 0 checks'], ['stage 1 checks']]]
-        self.reward_manager.query_list = [[[['query checks'], 1, 0]]]
+        self.reward_manager.check_list = [[['stage 0 checks'], ['stage 1 checks']] for _ in range(self.num_envs)]
+        self.reward_manager.query_list = [[[['query checks'], 1, 0]] for _ in range(self.num_envs)]
 
     def get_score(self) -> None:
         self.calls.append('get_score')
 
     def get_obs_batch(self, env_idx_list: list[int]) -> list[dict]:
-        frame = np.zeros((480, 640, 3), dtype=np.uint8)
         return [
             {
-                'vision': {_CAMERA: {'color': frame}},
-                'action': dict(self.commands),
-                'instruction': _INSTRUCTION,
-                'env_idx': 0,
+                'vision': {_CAMERA: {'color': np.full((480, 640, 3), self.layouts[slot], dtype=np.uint8)}},
+                'action': dict(self.commands[slot]),
+                'instruction': _INSTRUCTION if self.layouts[slot] == 0 else f'{_INSTRUCTION} {self.layouts[slot]}',
+                'env_idx': slot,
             }
+            for slot in env_idx_list
         ]
 
-    def take_action_batch(self, actions: list[dict], env_idx_list: list[int]) -> None:
-        (action,) = actions
-        self.actions.append(action)
-        if self.end_flag[0]:
-            return
-        self.count += 1
+    def take_action_batch(self, actions_list: list[dict], env_idx_list: list[int]) -> None:
+        for action in actions_list:
+            for name, value in action.items():
+                if not np.isfinite(value).all():
+                    raise ValueError(f'{name} must contain only finite values')
+        self.acted.append(list(env_idx_list))
+        for action, slot in zip(actions_list, env_idx_list, strict=True):
+            self.actions.append(action)
+            if not self.end_flag[slot]:
+                self._act(action, slot)
+
+    def _act(self, action: dict, slot: int) -> None:
+        self.counts[slot] += 1
         manager = self.robot_manager
         for robot in manager.robot_list:
             joints = manager.data(robot).joint_pos
             pose = action.get(_pose_key(robot.arm_name.split('_')[0]))
             if pose is None:
-                joints[0, :_JOINTS] = action[manager.process_name(robot.arm_name)]
-            elif (result := manager.solve_ik(target_pose=pose, env_idx=0, robot=robot))['status'] == 'Success':
-                joints[0, :_JOINTS] = result['joint_value']
-            (opening,) = action[manager.process_name(robot.gripper_name)]
+                joints[slot, :_JOINTS] = action[manager.process_name(robot.arm_name)]
+            elif (result := manager.solve_ik(target_pose=pose, env_idx=slot, robot=robot))['status'] == 'Success':
+                joints[slot, :_JOINTS] = result['joint_value']
+            command = action[manager.process_name(robot.gripper_name)]
+            (opening,) = command
             if robot.gripper_move['sign'] != 1:
                 opening = 1.0 - opening
-            joints[0, _JOINTS] = opening * (_GRIPPER_HIGH - _GRIPPER_LOW) + _GRIPPER_LOW
-            self.commands[manager.process_name(robot.gripper_name)] = list(
-                action[manager.process_name(robot.gripper_name)]
-            )
+            joints[slot, _JOINTS] = opening * (_GRIPPER_HIGH - _GRIPPER_LOW) + _GRIPPER_LOW
+            self.commands[slot][manager.process_name(robot.gripper_name)] = list(command)
         rewards = self.reward_manager
-        if rewards.check_list[0]:
-            rewards.check_list[0].pop(0)
-            rewards.score += 15.0
-        for query in rewards.query_list[0]:
+        if rewards.check_list[slot]:
+            rewards.check_list[slot].pop(0)
+            rewards.scores[slot] += 15.0
+        for query in rewards.query_list[slot]:
             query[2] += 1
-        if self.count == self.unstable_at:
-            # RoboDojo's ``mark_env_unstable``.
-            self.end_flag, self.success = [True], [False]
-            self.unstable_envs.add(0)
-        elif self.count == self.succeed_at:
-            self.end_flag = [True]
-        elif self.count >= self.step_lim:
-            self.end_flag, self.success = [True], [False]
+        layout, count = self.layouts[slot], self.counts[slot]
+        if count == self.unstable_at.get(layout):
+            self._mark_unstable(slot)
+        elif count == self.succeed_at.get(layout):
+            self.end_flag[slot] = True
+        elif count >= self.step_lim:
+            self.end_flag[slot], self.success[slot] = True, False
 
 
 # RoboDojo's layout records of each object type: two labelled bowls, a piece of clutter with no label, and a fluid.
@@ -257,29 +299,31 @@ def make_env() -> _MakeEnv:
     def make(
         *,
         unstable: Mapping[int, int] = MappingProxyType({}),
-        succeed_at: int | None = None,
-        unstable_at: int | None = None,
+        succeed_at: dict[int, int] | None = None,
+        unstable_at: dict[int, int] | None = None,
+        max_envs: int = 1,
         env_class: type[_EvalEnv] = _EvalEnv,
         robots: list[SimpleNamespace] | None = None,
         objects: _Objects = _OBJECTS,
     ):
         built: list[_EvalEnv] = []
 
-        def build(task: str, layout_set: int) -> _EvalEnv:
+        def build(task: str, layout_set: int, num_envs: int) -> _EvalEnv:
             arms = robots if robots is not None else [_robot('left'), _robot('right')]
             native = env_class(
                 task,
                 layout_set,
+                num_envs,
                 unstable=unstable,
-                succeed_at=succeed_at,
-                unstable_at=unstable_at,
+                succeed_at=succeed_at or {},
+                unstable_at=unstable_at or {},
                 robots=arms,
                 objects=objects,
             )
             built.append(native)
             return native
 
-        return RobodojoEnv(Path('/robodojo'), build, _Unstable), built
+        return RobodojoEnv(Path('/robodojo'), build, _Unstable, max_envs), built
 
     return make
 
@@ -288,8 +332,8 @@ def _token(task: str = 'stack_bowls', layout_set: int = 0) -> dict[str, Any]:
     return {keys.TOKEN_TASK: task, keys.TOKEN_LAYOUT_SET: layout_set}
 
 
-def _draws(layout: int = 0) -> dict[int, Any]:
-    return {0: {keys.DRAW_LAYOUT: layout}}
+def _draws(layout: int = 0, seed: int = 0) -> dict[int, Any]:
+    return {0: {keys.DRAW_LAYOUT: layout, keys.DRAW_SEED: seed}}
 
 
 def _joint_action(q: np.ndarray, grip: float) -> dict[str, Any]:
@@ -340,10 +384,19 @@ def test_a_reset_records_the_root_of_each_arm_in_the_env_frame_as_its_mount(make
     np.testing.assert_allclose(mounts['robot_state.right.q'], [0.0, -0.3, 0.75, *_ROOT_QUAT], atol=1e-6)
 
 
-def test_a_reset_reads_the_layout_of_the_draw_and_starts_the_task_as_robodojo_does(make_env: _MakeEnv):
+@pytest.mark.parametrize('seed', [7, 1007])
+def test_an_episode_takes_its_layout_file_and_its_seed_from_the_draw(make_env: _MakeEnv, seed: int):
     env, built = make_env()
 
-    env.reset(_token(), _draws(7))
+    env.reset(_token(), _draws(7, seed))
+
+    assert (built[0].layouts, built[0].env_seeds) == ([7], [seed])
+
+
+def test_a_reset_starts_the_task_as_robodojo_does(make_env: _MakeEnv):
+    env, built = make_env()
+
+    env.reset(_token(), _draws())
 
     assert built[0].calls == ['reset', 'run_reward', 'get_score']
 
@@ -469,7 +522,7 @@ def test_the_episode_ends_at_the_step_limit_with_no_success(make_env: _MakeEnv):
 
 
 def test_the_episode_ends_with_success_at_robodojos_verdict(make_env: _MakeEnv):
-    env, _ = make_env(succeed_at=2)
+    env, _ = make_env(succeed_at={0: 2})
     env.reset(_token(), _draws())
 
     results = [_slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)})) for _ in range(2)]
@@ -518,7 +571,7 @@ def test_each_episode_counts_its_own_attempts(make_env: _MakeEnv):
 
 
 def test_an_episode_that_robodojo_marks_unstable_after_a_step_ends_with_a_fault(make_env: _MakeEnv):
-    env, _ = make_env(unstable_at=2)
+    env, _ = make_env(unstable_at={0: 2})
     env.reset(_token(), _draws())
 
     results = [_slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)})) for _ in range(2)]
@@ -660,8 +713,8 @@ def test_each_frame_records_the_pose_of_each_object_under_its_label_in_the_layou
 
     poses = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))[protocol.FRAME_OBS][keys.OBJECT_POSE]
 
-    np.testing.assert_allclose(poses['.bowl0'], [0.0, 0.5, 0.8, 1.0, 0.0, 0.0, 0.0])
-    np.testing.assert_allclose(poses['.bowl1'], [1.0, 0.5, 0.8, 1.0, 0.0, 0.0, 0.0])
+    np.testing.assert_allclose(poses['.bowl0'], [0.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0])
+    np.testing.assert_allclose(poses['.bowl1'], [1.0, 0.5, 0.0, 1.0, 0.0, 0.0, 0.0])
     assert poses['.bowl0'].dtype == np.float32
 
 
@@ -761,3 +814,204 @@ def test_a_reset_and_a_step_each_write_their_span_under_timing(make_env: _MakeEn
 
     spans = positronic_telemetry.read_spans(tmp_path / f'{telemetry.ENV_PROCESS}{telemetry.SPANS_SUFFIX}')
     assert [span.name for span in spans] == [telemetry.SPAN_ENV_RESET, telemetry.SPAN_ENV_STEP]
+
+
+def _batch_draws(*layouts: int) -> dict[int, Any]:
+    """The draw of each slot: its layout, and a seed 1000 above the layout."""
+    return {slot: _draws(layout, 1000 + layout)[0] for slot, layout in enumerate(layouts)}
+
+
+def test_each_slot_of_a_batch_runs_its_own_layout_with_its_own_seed(make_env: _MakeEnv):
+    env, built = make_env(max_envs=3)
+
+    slots = env.reset(_token(), _batch_draws(4, 0, 2), slots=3)[protocol.SLOTS]
+
+    assert env.num_slots == 3
+    assert (built[0].layouts, built[0].env_seeds) == ([4, 0, 2], [1004, 1000, 1002])
+    assert [slot[protocol.FRAME_GOAL] for slot in slots] == [f'{_INSTRUCTION} 4', _INSTRUCTION, f'{_INSTRUCTION} 2']
+    assert [slot[protocol.FRAME_OBS][_CAMERA].max() for slot in slots] == [4, 0, 2]
+
+
+def test_two_slots_with_one_seed_run_their_own_layouts(make_env: _MakeEnv):
+    env, built = make_env(max_envs=2)
+
+    env.reset(_token(), {0: _draws(3, 9)[0], 1: _draws(5, 9)[0]}, slots=2)
+
+    assert (built[0].layouts, built[0].env_seeds) == ([3, 5], [9, 9])
+
+
+def test_each_slot_of_a_batch_takes_its_own_action_and_observes_its_own_state(make_env: _MakeEnv):
+    env, _ = make_env(max_envs=2)
+    env.reset(_token(), _batch_draws(0, 1), slots=2)
+    actions = {0: _joint_action(np.full(_JOINTS, 0.1), 1.0), 1: _joint_action(np.full(_JOINTS, 0.2), 0.0)}
+
+    observations = [slot[protocol.FRAME_OBS] for slot in env.step(actions)[protocol.SLOTS]]
+
+    for slot, obs in enumerate(observations):
+        np.testing.assert_allclose(obs[protocol.arm_channel(protocol.OBS_JOINT_POS, 'left')], 0.1 * (slot + 1))
+        np.testing.assert_allclose(
+            obs[protocol.arm_channel(protocol.OBS_EEF_POS, 'left')], [0.1, 0.2, 0.3 + 0.1 * slot]
+        )
+        assert obs[protocol.arm_channel(protocol.OBS_GRIP, 'left')] == pytest.approx(1.0 - slot, abs=1e-5)
+        assert obs[keys.OBJECT_POSE]['.bowl0'][2] == slot
+        assert obs[keys.COMMANDED_GRIP]['.left'] == slot
+
+
+def test_the_mounts_of_a_batch_are_in_the_frame_of_each_slot(make_env: _MakeEnv):
+    env, _ = make_env(max_envs=2)
+
+    mounts = env.reset(_token(), _batch_draws(0, 1), slots=2)[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
+
+    np.testing.assert_allclose(mounts['robot_state.left.q'], [0.0, 0.3, 0.75, *_ROOT_QUAT], atol=1e-6)
+
+
+def test_a_pose_delta_moves_the_arm_of_its_slot_from_the_pose_of_that_slot(make_env: _MakeEnv):
+    env, built = make_env(max_envs=2)
+    env.reset(_token(), _batch_draws(0, 1), slots=2)
+    delta = _pose_command([0.0, 0.0, 0.05], kind=protocol.CARTESIAN_DELTA)
+    move = _with_command(_with_command(_joint_action(np.zeros(_JOINTS), 0.0), 'left', delta), 'right', delta)
+
+    env.step({0: move, 1: move})
+
+    assert [action[_pose_key('left')][2] for action in built[0].actions] == pytest.approx([0.35, 0.45])
+
+
+def _hold_still(*slots: int) -> dict[int, Any]:
+    return {slot: _joint_action(np.zeros(_JOINTS), 0.0) for slot in slots}
+
+
+def test_a_slot_that_ends_repeats_its_last_frame_while_the_others_go_on(make_env: _MakeEnv):
+    env, built = make_env(succeed_at={1: 1}, max_envs=2)
+    env.reset(_token(), _batch_draws(0, 1), slots=2)
+
+    first = env.step(_hold_still(0, 1))[protocol.SLOTS]
+    second = env.step(_hold_still(0))[protocol.SLOTS]
+
+    assert [slot[protocol.FRAME_DONE] for slot in first] == [False, True]
+    assert [slot[protocol.FRAME_DONE] for slot in second] == [False, True]
+    assert second[1][protocol.FRAME_SUCCESS] and protocol.FRAME_FAULT not in second[1]
+    assert [slot[protocol.FRAME_OBS][keys.PROCESS_SCORE] for slot in second] == [30.0, 15.0]
+    assert built[0].acted == [[0, 1], [0]]
+
+
+def test_an_action_for_a_slot_that_ended_does_not_reach_robodojo(make_env: _MakeEnv):
+    env, built = make_env(succeed_at={1: 1}, max_envs=2)
+    env.reset(_token(), _batch_draws(0, 1), slots=2)
+
+    for _ in range(2):
+        env.step(_hold_still(0, 1))
+
+    assert built[0].acted == [[0, 1], [0]]
+
+
+def test_one_unstable_layout_of_a_batch_ends_its_slot_alone(make_env: _MakeEnv):
+    env, built = make_env(unstable={3: 3}, max_envs=2, env_class=_Interact)
+
+    env.reset(_token(), _batch_draws(3, 4), slots=2)
+    slots = env.step(_hold_still(0, 1))[protocol.SLOTS]
+
+    assert slots[0][protocol.FRAME_DONE] and slots[0][protocol.FRAME_FAULT] == keys.FAULT_UNSTABLE_LAYOUT
+    assert not slots[1][protocol.FRAME_DONE] and protocol.FRAME_FAULT not in slots[1]
+    assert built[0].acted == [[1]]
+    assert [call for call in built[0].calls if call.startswith('query')] == ['query_support_arm_traj 1']
+
+
+def test_a_batch_is_reset_again_for_one_unstable_layout_and_each_slot_counts_its_own_attempts(make_env: _MakeEnv):
+    env, built = make_env(unstable={3: 1}, max_envs=2)
+
+    env.reset(_token(), _batch_draws(3, 4), slots=2)
+    slots = env.step(_hold_still(0, 1))[protocol.SLOTS]
+
+    assert [slot[protocol.FRAME_DONE] for slot in slots] == [False, False]
+    assert [slot[keys.LAYOUT_ATTEMPTS] for slot in slots] == [2, 1]
+    assert built[0].acted == [[0, 1]]
+
+
+def test_a_batch_with_no_stable_layout_ends_each_slot_with_a_fault(make_env: _MakeEnv):
+    env, built = make_env(unstable={3: 3, 4: 3}, max_envs=2)
+
+    env.reset(_token(), _batch_draws(3, 4), slots=2)
+    slots = env.step(_hold_still(0, 1))[protocol.SLOTS]
+
+    assert [slot[protocol.FRAME_FAULT] for slot in slots] == [keys.FAULT_UNSTABLE_LAYOUT] * 2
+    assert built[0].acted == []
+
+
+@pytest.mark.parametrize('broken', [1e9, np.nan])
+def test_an_arm_fault_ends_its_slot_alone_with_the_last_observation(make_env: _MakeEnv, broken: float):
+    class _Broken(_EvalEnv):
+        def _act(self, action: dict, slot: int) -> None:
+            super()._act(action, slot)
+            if slot == 1:
+                self.robot_manager.robot_key[0].data.joint_pos[slot, 0] = broken
+
+        def get_obs_batch(self, env_idx_list: list[int]) -> list[dict]:
+            # RoboDojo fails on a pose that is not finite.
+            for slot in env_idx_list:
+                assert np.isfinite(self.robot_manager.robot_key[0].data.joint_pos[slot]).all()
+            return super().get_obs_batch(env_idx_list)
+
+    env, built = make_env(env_class=_Broken, max_envs=2)
+    env.reset(_token(), _batch_draws(0, 1), slots=2)
+
+    faults = [env.step(_hold_still(0, 1))[protocol.SLOTS] for _ in range(2)][-1]
+
+    fault = protocol.FAULT_NONFINITE_ARM if np.isnan(broken) else protocol.FAULT_ARM_OUT_OF_RANGE
+    assert faults[1][protocol.FRAME_DONE] and not faults[1][protocol.FRAME_SUCCESS]
+    assert faults[1][protocol.FRAME_FAULT] == fault
+    np.testing.assert_allclose(faults[1][protocol.FRAME_OBS][protocol.arm_channel(protocol.OBS_JOINT_POS, 'left')], 0.0)
+    assert not faults[0][protocol.FRAME_DONE]
+    assert built[0].acted == [[0, 1], [0]]
+
+
+def test_a_slot_that_no_client_drives_ends_at_once_with_no_fault(make_env: _MakeEnv):
+    env, built = make_env(max_envs=3)
+    draws = _batch_draws(5, 6)
+
+    env.reset(_token(), {0: draws[0], 2: draws[1]}, slots=3)
+    slots = env.step(_hold_still(0, 2))[protocol.SLOTS]
+
+    assert [slot[protocol.FRAME_DONE] for slot in slots] == [False, True, False]
+    assert protocol.FRAME_FAULT not in slots[1] and not slots[1][protocol.FRAME_SUCCESS]
+    assert built[0].acted == [[0, 2]]
+
+
+def test_a_batch_of_another_size_gets_its_own_eval_env(make_env: _MakeEnv):
+    env, built = make_env(max_envs=3)
+
+    env.reset(_token(), _batch_draws(0, 1, 2), slots=3)
+    env.reset(_token(), _batch_draws(3, 4), slots=2)
+    env.reset(_token(), _batch_draws(5, 6), slots=2)
+
+    assert [native.num_envs for native in built] == [3, 2]
+    assert built[0].sim is None
+
+
+def test_a_reset_with_no_batch_size_builds_every_slot(make_env: _MakeEnv):
+    env, built = make_env(max_envs=3)
+
+    env.reset(_token(), _batch_draws(0))
+
+    assert built[0].num_envs == 3
+
+
+@pytest.mark.parametrize('slots', [0, 3])
+def test_a_batch_that_the_server_cannot_step_is_refused(make_env: _MakeEnv, slots: int):
+    env, built = make_env(max_envs=2)
+
+    with pytest.raises(ValueError, match='this server steps 1 to 2'):
+        env.reset(_token(), _batch_draws(0), slots=slots)
+    assert built == []
+
+
+def test_an_arm_keeps_its_last_grip_on_a_grip_that_is_not_finite_and_the_batch_goes_on(make_env: _MakeEnv):
+    env, built = make_env(max_envs=2)
+    env.reset(_token(), _batch_draws(0, 1), slots=2)
+    zeros = np.zeros(_JOINTS)
+
+    env.step({0: _joint_action(zeros, 0.75), 1: _joint_action(zeros, np.nan)})
+    env.step({0: _joint_action(zeros, np.nan), 1: _joint_action(zeros, 0.5)})
+
+    # RoboDojo opens a gripper at a command of 1, and an episode starts with open grippers.
+    grips = [action['left_ee_joint_state'][0] for action in built[0].actions]
+    assert grips == [0.25, 1.0, 0.25, 0.5]

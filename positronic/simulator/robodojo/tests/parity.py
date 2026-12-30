@@ -237,6 +237,8 @@ def run_positronic(task: str, layout_set: int, layouts: int, output_dir: Path) -
     ``DemoPolicy``."""
     command = [str(Path(sys.executable).parent / 'positronic'), 'eval', 'run', '--eval=.sim.robodojo.benchmark']
     command += [f'--eval.task={task}', f'--eval.layout_set={layout_set}', f'--eval.trial_count={layouts}']
+    # RoboDojo's own eval seeds each episode with the number of its layout.
+    command += ['--eval.seed=0']
     # ``python -m`` runs this module as ``__main__``; the spec keeps its import name.
     command += [f'--policy=@{__spec__.name}.demo_policy', f'--output_dir={output_dir}']
     subprocess.run(command, check=True)
