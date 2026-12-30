@@ -207,10 +207,13 @@ class RobodojoEnv(EnvProtocol):
         manager = self._native.robot_manager
         grips = {}
         for arm, robot in self._arms():
-            command = commands.get(manager.process_name(robot.gripper_name))
-            # RoboDojo has no command before the robot's initial state, which a layout that fails the check never gets.
-            # A policy still gets the observation of that layout, so it holds the measured opening.
-            opening = command[0] if command is not None else 1.0 - self._measured_grip(robot, slot)
+            name = manager.process_name(robot.gripper_name)
+            if self._native.end_flag[slot] and name not in commands:
+                # RoboDojo has no command before the robot's initial state, which a layout that fails the check never
+                # gets. A policy still gets the observation of that layout, so it holds the measured opening.
+                opening = 1.0 - self._measured_grip(robot, slot)
+            else:
+                opening = commands[name][0]
             grips[f'.{arm}'] = np.float32(opening)
         return grips
 
