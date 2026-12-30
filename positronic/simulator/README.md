@@ -73,9 +73,10 @@ A reset has two parts, and the adapter states both:
 - **The draw** (`EnvAdapter.reset_draw`) is what one trial alone draws in that scene, such as its episode index and its
   seed.
 
-The slots that reset together are one batch. The server refuses a batch whose slots send different tokens. Each slot
-sends its own draw, so trials that differ only in their draw can share a batch. An env that reads no draw, such as
-RoboLab, has the draw `None`, and its client sends none.
+The slots that reset together are one batch. The server refuses a batch whose slots send different tokens. In a
+later reset of the batch, the slots that send its token again go first, and the others wait. Each slot sends its
+own draw, so trials that differ only in their draw can share a batch. An env that reads no draw, such as RoboLab,
+has the draw `None`, and its client sends none.
 
 For each adapter, write a test that two trials of one scene give the same token.
 

@@ -27,6 +27,8 @@ CONTROL_DT = 'robodojo.control_dt'
 # The trial params that the eval config owns: the layout set (0, 1 or 2) and the layout in that set.
 LAYOUT_SET = 'robodojo.layout_set'
 LAYOUT = 'robodojo.layout'
+# The attempt that an episode of the trial starts with (``DRAW_ATTEMPT``).
+LAYOUT_ATTEMPT = 'robodojo.layout_attempt'
 
 # The fields of a reset token.
 TOKEN_TASK = 'task'
@@ -34,13 +36,18 @@ TOKEN_LAYOUT_SET = 'layout_set'
 # The fields of a reset draw: the layout in the layout set, and the seed of RoboDojo's random choices in the episode.
 DRAW_LAYOUT = 'layout'
 DRAW_SEED = 'seed'
+# The number of the attempt that the reset starts with, from 1. A trial that runs a layout again counts on.
+DRAW_ATTEMPT = 'attempt'
 
 # The fault of an episode that RoboDojo finds unstable: at reset, the layout fails RoboDojo's stability check in each
 # attempt; after a step, the task marks the episode unstable. RoboDojo's own eval leaves such a layout out of its count.
 FAULT_UNSTABLE_LAYOUT = 'unstable_layout'
-# The field of a step result that counts the attempts of the reset: 1 for a layout that passes RoboDojo's stability
-# check at once.
+# The field of a step result that counts the attempts of the layout so far: 1 for a layout that passes RoboDojo's
+# stability check at once in the first episode of its trial.
 LAYOUT_ATTEMPTS = 'layout_attempts'
+# The most attempts of a layout in one trial. A reset that fails the stability check and an episode that the task marks
+# unstable use one attempt each. The env resets again, and the eval runs the episode again, up to this limit.
+MAX_LAYOUT_ATTEMPTS = 3
 
 # The privileged fields of an observation. The eval records each one, and the policy never gets them.
 # The pose of each object as RoboDojo's checks read it: ``.<object>`` -> [x, y, z, qw, qx, qy, qz] in the env frame.

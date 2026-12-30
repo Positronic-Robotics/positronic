@@ -647,6 +647,26 @@ def test_slots_that_ask_for_different_resets_are_refused():
 
 
 @pytest.mark.timeout(60.0)
+def test_a_slot_that_repeats_the_scene_of_its_batch_goes_before_a_slot_that_moves_on():
+    env = _ClonedScene(ends_at=[1, 1])
+    with _clients(env) as (first, second), ThreadPoolExecutor(1) as pool:
+        _together(lambda: first.reset('one scene', 1), lambda: second.reset('one scene', 2))
+        _together(lambda: first.step(_action(0.0)), lambda: second.step(_action(0.0)))
+
+        moves_on = pool.submit(second.reset, 'next scene', 4)
+        assert _held_back(moves_on)
+        first.reset('one scene', 3)
+        first.step(_action(0.0))
+        assert _held_back(moves_on)
+        first.reset('next scene', 5)
+        moves_on.result(timeout=10.0)
+
+    assert env.resets == ['one scene', 'one scene', 'next scene']
+    assert env.draws == [{0: 1, 1: 2}, {0: 3}, {0: 5, 1: 4}]
+    assert env.stepped == [{0, 1}, {0}]
+
+
+@pytest.mark.timeout(60.0)
 def test_slots_of_one_token_reset_together_each_with_its_own_draw():
     """The client on slot 0 never resets, so the clients on slots 1 and 2 drive clones 0 and 1."""
     env = _ClonedScene(ends_at=[9, 9, 9])

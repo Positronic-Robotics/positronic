@@ -33,19 +33,24 @@ def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_and_its_a
     }
 
 
-def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_the_layout_and_the_seed():
+def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_the_layout_the_seed_and_the_attempt():
     params = {
         eval_keys.TASK: 'stack_bowls',
         robodojo_keys.STEP_LIMIT: 800,
         robodojo_keys.LAYOUT_SET: 1,
         robodojo_keys.LAYOUT: 12,
         eval_keys.SEED: 512,
+        robodojo_keys.LAYOUT_ATTEMPT: 2,
     }
 
     adapter = RobodojoAdapter(CAMERAS)
 
     assert adapter.reset_token(params) == {robodojo_keys.TOKEN_TASK: 'stack_bowls', robodojo_keys.TOKEN_LAYOUT_SET: 1}
-    assert adapter.reset_draw(params) == {robodojo_keys.DRAW_LAYOUT: 12, robodojo_keys.DRAW_SEED: 512}
+    assert adapter.reset_draw(params) == {
+        robodojo_keys.DRAW_LAYOUT: 12,
+        robodojo_keys.DRAW_SEED: 512,
+        robodojo_keys.DRAW_ATTEMPT: 2,
+    }
 
 
 def _raw_obs() -> dict:
@@ -129,7 +134,7 @@ def test_a_step_that_goes_on_has_no_terminal():
     assert RobodojoAdapter(CAMERAS).terminal(result) is None
 
 
-def test_the_terminal_is_robodojos_verdict_and_the_attempts_of_the_reset():
+def test_the_terminal_is_robodojos_verdict_and_the_attempts_of_the_layout():
     result = {protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: True, robodojo_keys.LAYOUT_ATTEMPTS: 2}
 
     assert RobodojoAdapter(CAMERAS).terminal(result) == {eval_keys.SUCCESS: True, EVAL_LAYOUT_ATTEMPTS: 2}
