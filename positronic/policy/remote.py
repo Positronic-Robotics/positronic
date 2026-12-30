@@ -36,7 +36,7 @@ from positronic.offboard.client import (
 from positronic.policy import keys as policy_keys
 from positronic.utils.lazy import OverlayMapping
 
-from .base import Obs, Policy, PolicyGenerator, PolicyRun, Processor, Runtime, Step
+from .base import Capabilities, Policy, PolicyGenerator, PolicyRun, Processor, Runtime, Step
 from .codecs import PolicyCommandError
 from .codecs.action import JointPositionAction
 from .compatibility import value_only_stack, without_legacy_defaults
@@ -335,16 +335,18 @@ class RemotePolicy(Policy):
         return stack
 
     @staticmethod
-    def _without_unasked(obs: Obs, asked: Needs) -> Obs:
-        """``obs`` without each observation that travels on ask and that ``asked`` does not name, and, where ``asked``
-        names a camera, without each camera that it does not name."""
+    def _unasked(names: cabc.Iterable[str], asked: Needs) -> frozenset[str]:
+        """Extra outputs travel on request. Naming a camera also restricts primary images to those named."""
         names_a_camera = any(keys.is_camera(name) for name in asked.observations)
-        on_ask = [name for name in obs if keys.travels_on_ask(name) or (names_a_camera and keys.is_camera(name))]
-        unasked = [name for name in on_ask if name not in asked.observations]
-        return OverlayMapping(obs, remove=unasked) if unasked else obs
+        return frozenset(
+            name
+            for name in names
+            if name not in asked.observations
+            and (keys.travels_on_ask(name) or (names_a_camera and keys.is_camera(name)))
+        )
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, /, *args: Any, **kwargs: Any) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities, /, *args: Any, **kwargs: Any) -> PolicyGenerator:
         session = self._client.new_session(args=args, kwargs=kwargs)
         del args, kwargs
         execution = None
@@ -388,11 +390,13 @@ class RemotePolicy(Policy):
 
             recorded_usage = None
             infer = _RecordedInference(runtime, session, compress_images, self._jpeg_quality)
-            run = PolicyRun(value_only_stack(stack).run(execution, infer))
+            offered = capabilities.observations - self._unasked(capabilities.observations, asked)
+            run = PolicyRun(value_only_stack(stack).run(execution, Capabilities(offered), infer))
             obs = yield run.signature
             while True:
                 try:
-                    step = run.send(self._without_unasked(obs, asked))
+                    unasked = self._unasked(obs, asked)
+                    step = run.send(OverlayMapping(obs, remove=unasked) if unasked else obs)
                     if isinstance(step, Step):
                         self._require_robot_commands(step)
                 except StopIteration as end:

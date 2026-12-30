@@ -22,7 +22,7 @@ import numpy as np
 from positronic import geom, keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms import image
-from positronic.policy.base import Obs
+from positronic.policy.base import Capabilities, Obs
 from positronic.policy.codecs import CartesianDeltaAction, Codec, Metadata, SelectObservationFields
 from positronic.policy.codecs.observation import TASK_FIELD, RenameObservationFields
 from positronic.policy.needs import observations_entry
@@ -133,6 +133,12 @@ class LiberoModelInput(Codec):
 
     def __init__(self, image_size: tuple[int, int] = (224, 224)):
         self._image_size = image_size
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        names = {openpi.STATE, openpi.WRIST_IMAGE, openpi.IMAGE}
+        if keys.TASK in parent.observations:
+            names.add(openpi.PROMPT)
+        return Capabilities(frozenset(names))
 
     def encode(self, data: Obs) -> dict[str, Any]:
         model_input = {

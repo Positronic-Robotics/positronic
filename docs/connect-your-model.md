@@ -95,7 +95,7 @@ How the client fills the delay and merges successive predictions is a swappable 
 
 ## The pieces
 
-A `Policy` is a reusable processor definition. Each episode starts its `run(runtime)`
+A `Policy` is a reusable processor definition. Each episode starts its `run(runtime, capabilities)`
 generator, which receives observations and yields commands plus the next requested
 wake-up time. Generator locals hold episode state.
 

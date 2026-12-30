@@ -24,11 +24,13 @@ SELECT_TASKS = 'tasks'
 TASK_NAME = 'name'
 
 TOKEN_TASK = 'task'
-TOKEN_SEED = 'seed'
 TOKEN_CAMERA_HEIGHT = 'camera_height'
 TOKEN_CAMERA_WIDTH = 'camera_width'
 TOKEN_CAMERA_VIEW = 'camera_view'
 TOKEN_EPISODE_STEPS = 'episode_steps'
+
+# In a reset draw: the seed of the episode, or None for a random scene.
+DRAW_SEED = 'seed'
 
 
 class CameraView(enum.StrEnum):

@@ -38,7 +38,7 @@ from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import Embodiment, InferenceCharge, Task, only_keep_written_signals
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun, Sample
+from positronic.policy.base import Answer, Capabilities, Commands, Obs, Policy, PolicyEnd, PolicyRun, Sample
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus
@@ -61,7 +61,7 @@ class Rollout:
     """One trial, its policy definition, its unopened recording writer, and the cap on the rate of its clock.
 
     The harness creates and owns the runtime and the generator returned by
-    ``policy.run(runtime)``. The policy supplies its own dependencies.
+    ``policy.run(runtime, capabilities)``. The policy supplies its own dependencies.
     A ``writer`` of ``None`` records nothing. ``max_real_time_factor`` is the most seconds the trial's clock advances
     per wall second; ``None`` lets a sim run as fast as the machine allows, and a real rig ignores it.
     Opening waits can poll ``cancelled`` until the policy first yields. If the rollout crosses a process boundary,
@@ -1155,6 +1155,22 @@ class Harness(pimm.ControlSystem):
             payload = dict(_ENDING_FAULTS[fault.kind])
         return payload
 
+    def _capabilities(self) -> Capabilities:
+        """Describe possible inputs before sampling. Pose delivery still requires a frame declaration."""
+        names = {keys.DESCRIPTOR, keys.TASK, *OBS.TIME_KEYS}
+        cameras = self._statics().get(CAMERAS, {})
+        if self._arm_statics().get(WORKSPACE_BOUNDS) is not None:
+            names.add(WORKSPACE_BOUNDS)
+        for name, observation in self._embodiment.observations.items():
+            if name in cameras:
+                names.add(keys.camera_meta_of(name))
+            for suffix in observation.suffixes:
+                signal = name + suffix
+                names.add(signal)
+                if keys.camera_of(name) is not None and keys.camera_of(signal) is not None:
+                    names.add(keys.camera_delivery(signal))
+        return Capabilities(frozenset(names))
+
     def _pose_signals(self) -> frozenset[str]:
         """Every pose signal of the rig."""
         # The embodiment lists every pose its serializers write; an arm with no model states none of them.
@@ -1201,7 +1217,7 @@ class Harness(pimm.ControlSystem):
             policy_run = None
             try:
                 with cancel_opening_if(rollout.cancelled), telemetry.records_to(log):
-                    policy_run = PolicyRun(rollout.policy.run(runtime))
+                    policy_run = PolicyRun(rollout.policy.run(runtime, self._capabilities()))
                 stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
                 needs = policy_needs(rollout.policy, runtime)

@@ -116,7 +116,12 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
         conn = self._connect()
         for _, receiver in self.commands.items():
             receiver.read()
-        self._frame = conn.reset(self._adapter.reset_token(params), self._batch_size, refill=self._refill)
+        self._frame = conn.reset(
+            self._adapter.reset_token(params),
+            self._adapter.reset_draw(params),
+            batch_size=self._batch_size,
+            refill=self._refill,
+        )
         self._adapter.check_reset(params, self._frame)
         self._active = True
         self.robot_meta.emit(self._frame[protocol.FRAME_ROBOT_META])
@@ -181,7 +186,10 @@ def remote_embodiment(
     commanded = [keys.arm_channel(keys.ROBOT_COMMAND, arm) for arm in arms]
     target_grips = [keys.arm_channel(keys.TARGET_GRIP, arm) for arm in grip_arms]
     observations = {
-        **{name: Observation(proxy.observations[name], Serializers.robot_state) for name in states},
+        **{
+            name: Observation(proxy.observations[name], Serializers.robot_state, Serializers.ARM_STATE)
+            for name in states
+        },
         **{name: Observation(proxy.observations[name], None) for name in grips},
         **{logical: Observation(proxy.observations[logical], Serializers.camera_images) for logical in camera_dict},
     }

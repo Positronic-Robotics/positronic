@@ -29,14 +29,21 @@ class EnvAdapter(ABC):
 
     @abstractmethod
     def task_params(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """The env's own task records -> one trial params dict per task; the mirror of ``reset_token``."""
+        """The env's own task records -> one trial params dict per task; the mirror of the reset."""
 
     @abstractmethod
     def reset_token(self, params: dict[str, Any]) -> Any:
-        """The environment's reset token for the trial parameters.
+        """The scene of the trial parameters, as the environment's reset token.
 
+        It is a function of the eval's config and its arguments, so the trials of one scene give one token and their
+        slots can share a batch. What differs between those trials belongs in ``reset_draw``.
         Called at each trial start; clear any per-trial command state here.
         """
+
+    @abstractmethod
+    def reset_draw(self, params: dict[str, Any]) -> Any:
+        """What the trial alone draws in its scene, such as its episode index and its seed. ``None`` for an env that
+        reads no draw."""
 
     @property
     @abstractmethod
@@ -144,8 +151,8 @@ class WireCommandAdapter(EnvAdapter):
     arrives. A joint delta becomes the absolute target ``q + delta`` at the measured joints and is held the same
     way, as the arm's driver holds it. A Cartesian delta fires once. All action *encoding* — how the tagged
     command becomes the env's native action — stays server-side with the env's own model. Subclasses implement
-    ``_reset_token`` (the base clears the per-trial command state around it) and keep the task, observation and
-    terminal mappings to themselves.
+    ``_reset_token`` (the base clears the per-trial command state around it) and keep the draw and the task, observation
+    and terminal mappings to themselves.
     """
 
     def __init__(

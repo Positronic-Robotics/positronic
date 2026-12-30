@@ -28,7 +28,7 @@ from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy import spec
-from positronic.policy.base import Answer, NotAnswered, Policy, PolicyEnd, QueueFull, Sample, Step
+from positronic.policy.base import Answer, Capabilities, NotAnswered, Policy, PolicyEnd, QueueFull, Sample, Step
 from positronic.policy.codecs import (
     ACTION,
     BinarizeGripInference,
@@ -86,7 +86,7 @@ from positronic.policy.processors import (
     Waypoint,
 )
 from positronic.policy.sequential import Sequential
-from positronic.policy.tests.fakes import DueAnswer, start_policy
+from positronic.policy.tests.fakes import DueAnswer, ScriptedPolicy, start_policy
 from positronic.utils.versions import Deprecation, Version
 
 MOTOR = 'motor'
@@ -94,7 +94,7 @@ POSITION = 'position'
 
 
 class Echo(Policy):
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         while True:
             obs = yield Step(obs, obs[OBS.TIME_NS] + 100_000_000)
@@ -528,13 +528,8 @@ def test_schedule_retries_after_another_branch_releases_runtime_capacity(rtc):
 def test_end_on_field_returns_what_its_inner_run_returned(execution):
     runtime, _ = execution
 
-    def inner():
-        yield
-        return PolicyEnd.COMPLETE
-
-    inner_run = inner()
-    next(inner_run)
-    run = start_policy(runtime, EndOnField(), inner_run)
+    child = ScriptedPolicy(Mock(side_effect=StopIteration(PolicyEnd.COMPLETE)))
+    run = start_policy(runtime, EndOnField(), child)
     with pytest.raises(StopIteration) as end:
         run.send({MOTOR: 1})
     assert end.value.value is PolicyEnd.COMPLETE
@@ -738,7 +733,7 @@ def _play_trajectories(
 ) -> list[Step]:
     """Feed successive updates when the player asks for them, at the given control ticks."""
     runtime, clock = execution
-    inner = Mock(send=Mock(side_effect=updates))
+    inner = ScriptedPolicy(send=Mock(side_effect=updates))
     steps = []
     with closing(start_policy(runtime, TrajectoryPlayer(record_stats=record_stats), inner)) as run:
         for now_ms in ticks_ms:
@@ -989,7 +984,7 @@ def test_charged_simulation_refuses_synchronous_polls_before_the_first_call(char
     ):
         for execution in (runtime, remote):
             with pytest.raises(ValueError, match='InferenceCharge.NONE'):
-                next(HoldLatestCommands(fps=10, synchronous=True).run(execution, infer))
+                next(HoldLatestCommands(fps=10, synchronous=True).run(execution, Capabilities(), infer))
         infer.assert_not_called()
 
 
@@ -1182,7 +1177,9 @@ def test_hold_latest_commands_polls_a_pending_reply_on_its_own_deadlines(executi
 
 def test_player_waypoint_wakeups_do_not_advance_the_inner_run(execution):
     runtime, clock = execution
-    inner_run = Mock(send=Mock(return_value=Step(_trajectory([0, 1, 2]), 500_000_000, outputs={'sample': 42})))
+    inner_run = ScriptedPolicy(
+        send=Mock(return_value=Step(_trajectory([0, 1, 2]), 500_000_000, outputs={'sample': 42}))
+    )
     run = start_policy(runtime, TrajectoryPlayer(), inner_run)
     try:
         assert run.send({}) == Step({MOTOR: 0}, 100_000_000, outputs={'sample': 42})
@@ -1201,12 +1198,11 @@ def test_player_waypoint_wakeups_do_not_advance_the_inner_run(execution):
         assert inner_run.send.call_count == 2
     finally:
         run.close()
-    inner_run.close.assert_not_called()
 
 
 def test_player_checks_global_readiness_once_without_spinning(execution, monkeypatch):
     runtime, clock = execution
-    inner_run = Mock(send=Mock(return_value=Step({}, 500_000_000)))
+    inner_run = ScriptedPolicy(send=Mock(return_value=Step({}, 500_000_000)))
     run = start_policy(runtime, TrajectoryPlayer(), inner_run)
     try:
         run.send({})
@@ -1223,7 +1219,7 @@ def test_player_preserves_earlier_commands_when_a_future_update_replaces_the_tai
     runtime, clock = execution
     first = _trajectory(['a0', 'a1', 'a2', 'a3'])
     second = _trajectory(['b0', 'b1'], 200_000_000, fps=20)
-    inner_run = Mock(
+    inner_run = ScriptedPolicy(
         send=Mock(side_effect=[Step(first, 50_000_000), Step(second, 250_000_000), Step({}, 1_000_000_000)])
     )
     run = start_policy(runtime, TrajectoryPlayer(plan_key=policy_keys.PLAN), inner_run)
@@ -1248,7 +1244,7 @@ def test_player_preserves_earlier_commands_when_a_future_update_replaces_the_tai
 @pytest.mark.parametrize('start_ns', [100_000_000, 0])
 def test_player_starts_late_trajectories_at_the_latest_due_command(execution, start_ns):
     runtime, clock = execution
-    inner_run = Mock(
+    inner_run = ScriptedPolicy(
         send=Mock(
             side_effect=[
                 Step(_trajectory(['a0', 'a1', 'a2', 'a3']), 350_000_000),
@@ -1268,7 +1264,9 @@ def test_player_starts_late_trajectories_at_the_latest_due_command(execution, st
 @pytest.mark.parametrize('update', [{}, _trajectory([], 200_000_000)])
 def test_player_distinguishes_no_update_from_removing_the_future_plan(execution, update):
     runtime, clock = execution
-    inner_run = Mock(send=Mock(side_effect=[Step(_trajectory([0, 1, 2]), 50_000_000), Step(update, 1_000_000_000)]))
+    inner_run = ScriptedPolicy(
+        send=Mock(side_effect=[Step(_trajectory([0, 1, 2]), 50_000_000), Step(update, 1_000_000_000)])
+    )
     run = start_policy(runtime, TrajectoryPlayer(), inner_run)
     try:
         run.send({})
@@ -1286,7 +1284,7 @@ def test_player_context_is_one_remaining_plan_with_exact_replacement_times(execu
     runtime, clock = execution
     first = _trajectory([0, 1, 2, 3])
     second = _trajectory([4, 5], 250_000_000)
-    inner_run = Mock(
+    inner_run = ScriptedPolicy(
         send=Mock(side_effect=[Step(first, 50_000_000), Step(second, 100_000_000), Step({}, 1_000_000_000)])
     )
     player = TrajectoryPlayer(plan_key='remaining', record_stats=False)
@@ -1313,7 +1311,7 @@ def test_player_context_is_one_remaining_plan_with_exact_replacement_times(execu
 
 def test_player_context_includes_the_current_action_without_reissuing_it(execution):
     runtime, clock = execution
-    inner_run = Mock(
+    inner_run = ScriptedPolicy(
         send=Mock(
             side_effect=[
                 Step(_trajectory([0, 1, 2]), 50_000_000),
@@ -1347,7 +1345,7 @@ def test_player_context_includes_the_current_action_without_reissuing_it(executi
 
 def test_player_context_keeps_the_plan_at_observation_time(execution):
     runtime, clock = execution
-    inner_run = Mock(
+    inner_run = ScriptedPolicy(
         send=Mock(
             side_effect=[Step(_trajectory([0, 1, 2]), 50_000_000), Step(_trajectory([9], 100_000_000), 500_000_000)]
         )
@@ -1369,7 +1367,7 @@ def test_player_context_keeps_the_plan_at_observation_time(execution):
 
 def test_player_context_holds_the_previous_command_across_a_gap(execution):
     runtime, clock = execution
-    inner_run = Mock(
+    inner_run = ScriptedPolicy(
         send=Mock(
             side_effect=[
                 Step(_trajectory([1]), 50_000_000),
@@ -1401,7 +1399,7 @@ def test_player_context_holds_the_previous_command_across_a_gap(execution):
 
 def test_player_interprets_inner_commands_and_returns_its_end(execution):
     runtime, _ = execution
-    inner_run = Mock(send=Mock(side_effect=[Step(_trajectory([42]), 0), StopIteration(PolicyEnd.COMPLETE)]))
+    inner_run = ScriptedPolicy(send=Mock(side_effect=[Step(_trajectory([42]), 0), StopIteration(PolicyEnd.COMPLETE)]))
     run = start_policy(runtime, TrajectoryPlayer(), inner_run)
     assert run.send({}) == Step({MOTOR: 42}, 0)
     with pytest.raises(StopIteration) as end:
@@ -1415,7 +1413,7 @@ def test_trajectory_rejects_invalid_timing(execution, fps):
     update: dict[str, Any] = {'commands': [{MOTOR: 1}], 'start_ns': 0, 'fps': fps, 'end_ns': PERIOD_NS}
     with pytest.raises(ValueError):
         Trajectory(**update)
-    inner_run = Mock(send=Mock(return_value=Step(update, 0)))
+    inner_run = ScriptedPolicy(send=Mock(return_value=Step(update, 0)))
     run = start_policy(runtime, TrajectoryPlayer(), inner_run)
     with pytest.raises(ValueError):
         run.send({})
@@ -1476,14 +1474,10 @@ def test_existing_codecs_decode_wire_arrays_and_timing_for_the_player(execution)
     }
     outputs = {'next_inference_ns': 1_000_000_000}
 
-    def predictions():
-        yield
-        yield Step(serialization.deserialise(serialization.serialise(response)), 1_000_000_000, outputs=outputs)
-
-    inner_run = predictions()
-    next(inner_run)
-    decoded_run = codec.wrap(inner_run)
-    run = start_policy(runtime, TrajectoryPlayer(), decoded_run)
+    predictions = ScriptedPolicy(
+        lambda obs: Step(serialization.deserialise(serialization.serialise(response)), 1_000_000_000, outputs=outputs)
+    )
+    run = start_policy(runtime, Sequential(TrajectoryPlayer(), codec, predictions))
     try:
         first_step = run.send({})
         assert first_step == Step({}, 50_000_000, outputs=outputs)
@@ -1499,8 +1493,6 @@ def test_existing_codecs_decode_wire_arrays_and_timing_for_the_player(execution)
         assert second.resume_at_ns == 1_000_000_000
     finally:
         run.close()
-        decoded_run.close()
-        inner_run.close()
     assert codec.wrap(lambda obs: None)({}) is None
 
 
@@ -1783,7 +1775,7 @@ def test_player_requests_replanning_only_at_the_start_of_recovery(
     execution: tuple, status: RobotStatus | Sample[RobotStatus]
 ):
     runtime, clock = execution
-    inner = Mock(send=Mock(return_value=Step({}, PERIOD_NS)))
+    inner = ScriptedPolicy(send=Mock(return_value=Step({}, PERIOD_NS)))
     run = start_policy(runtime, TrajectoryPlayer(replan_on_error=True), inner)
     fault = {keys.ROBOT_STATUS: status}
     try:
@@ -2972,7 +2964,7 @@ def _ending(motor):
 def test_end_on_field_sends_the_other_commands_and_returns_at_the_next_observation(execution):
     runtime, clock = execution
     trajectory = Trajectory([{MOTOR: 1}, _ending(2)], 0, 10, 2 * PERIOD_NS)
-    inner = Mock(send=Mock(return_value=Step(asdict(trajectory, recurse=False), 2 * PERIOD_NS)))
+    inner = ScriptedPolicy(send=Mock(return_value=Step(asdict(trajectory, recurse=False), 2 * PERIOD_NS)))
     run = start_policy(runtime, Sequential(EndOnField(), TrajectoryPlayer()), inner)
     try:
         assert run.send({}).commands == {MOTOR: 1}
@@ -2989,13 +2981,8 @@ def test_end_on_field_preserves_auxiliary_outputs_on_the_final_step(execution):
     runtime, clock = execution
     outputs = {'sample': object()}
 
-    def inner():
-        yield
-        yield Step(_ending(42), 123, outputs=outputs)
-
-    inner_run = inner()
-    next(inner_run)
-    run = start_policy(runtime, EndOnField(), inner_run)
+    child = ScriptedPolicy(Mock(return_value=Step(_ending(42), 123, outputs=outputs)))
+    run = start_policy(runtime, EndOnField(), child)
     try:
         assert run.send({}) == Step({MOTOR: 42}, clock.now_ns(), outputs=outputs)
         with pytest.raises(StopIteration) as end:
@@ -3003,7 +2990,6 @@ def test_end_on_field_preserves_auxiliary_outputs_on_the_final_step(execution):
         assert end.value.value is PolicyEnd.COMPLETE
     finally:
         run.close()
-        inner_run.close()
 
 
 def test_a_schedule_passes_end_up_as_a_command(execution, monkeypatch):
@@ -3057,7 +3043,7 @@ def test_a_declared_end_on_field_ends_a_declared_stack(execution, monkeypatch):
 
 def test_end_on_field_refuses_a_malformed_end_when_its_element_plays(execution):
     runtime, _ = execution
-    inner = Mock(send=Mock(return_value=Step({MOTOR: 1, END: 'done'}, 0)))
+    inner = ScriptedPolicy(send=Mock(return_value=Step({MOTOR: 1, END: 'done'}, 0)))
     run = start_policy(runtime, EndOnField(), inner)
     try:
         with pytest.raises(ValueError):

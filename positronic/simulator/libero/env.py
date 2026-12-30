@@ -35,9 +35,9 @@ payloads. The control mode in the reset token selects the controller LIBERO uses
 Cartesian, ``JOINT_POSITION``/``JOINT_VELOCITY`` for joints — and any command is bridged into it: a Cartesian
 goal is solved to joints with damped-least-squares IK and a joint goal is turned into an OSC pose delta with
 forward kinematics, both on the MuJoCo site Jacobian OSC itself computes. The reset token carries the task spec
-(suite, task_id, camera resolution, control mode) plus the per-trial seed; the env builds that task on the first
-reset and caches it, rebuilding only when the spec changes. The seed selects a saved init-state and re-randomizes
-object positions; a ``None`` seed draws one at random.
+(suite, task_id, camera resolution, control mode); the env builds that task on the first reset and caches it,
+rebuilding only when the spec changes. The reset draw carries the per-trial seed, which selects a saved init-state and
+re-randomizes object positions; a ``None`` seed draws one at random.
 """
 
 import argparse
@@ -86,8 +86,8 @@ class LiberoEnv(EnvProtocol):
     """A LIBERO task behind the ``tasks``/``reset``/``step``/``close`` the env server serves.
 
     Built from the reset token's task spec (suite, task_id, resolution, control mode) and cached; ``reset``
-    rebuilds when the spec changes, then re-seeds and selects a saved init-state (drawing the seed when the token
-    carries ``None``), or restores an exact recorded full state when the token carries one (demo replay).
+    rebuilds when the spec changes, then re-seeds and selects a saved init-state (picking a random seed when the draw
+    carries ``None``), or restores an exact recorded full state when the draw carries one (demo replay).
     ``step`` maps the forwarded command into the active controller's action (FK/IK bridging pose<->joint) and
     returns LIBERO's raw obs plus the full physics state — the privileged ground truth, so success is
     recomputable downstream — and ``done``.
@@ -182,12 +182,13 @@ class LiberoEnv(EnvProtocol):
         gripper_jids = [self._sim.model.joint_name2id(j) for j in robot.gripper.joints]
         self._grip_open_aperture = float(np.sum(np.diff(self._sim.model.jnt_range[gripper_jids], axis=1)))
 
-    def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
+    def reset(self, token: dict[str, Any], draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         key = (token['suite'], token['task_id'], token['camera_resolution'], token['control_mode'])
         if key != self._key:
             self._build(*key)
             self._key = key
-        state = token.get('state')
+        draw = draws[0]
+        state = draw.get(keys.DRAW_STATE)
         if state is not None:
             # Exact-state replay: restore a recorded full physics state (a demo's own scene). The seed/init-state
             # selection is moot — ``set_init_state`` overwrites the whole state.
@@ -195,7 +196,8 @@ class LiberoEnv(EnvProtocol):
             raw = self._env.set_init_state(np.asarray(state))
         else:
             # An absent seed draws a fresh scene, matching ``MujocoSim.reset(seed=None)``.
-            seed = int(token['seed']) if token['seed'] is not None else random.randrange(2**31)
+            drawn = draw[keys.DRAW_SEED]
+            seed = int(drawn) if drawn is not None else random.randrange(2**31)
             self._env.seed(seed)
             self._env.reset()
             raw = self._env.set_init_state(self._init_states[seed % len(self._init_states)])

@@ -274,10 +274,8 @@ explicit which data reaches each component and which transformations it applies.
 
 ![Composed runs across time](docs/chain.svg)
 
-- Sequential composition nests components from outermost to innermost. It is
-  itself a processor definition; starting it creates the component runs.
-- Dependencies are supplied explicitly when starting a run: live inner runs or
-  ordinary callables. Sequential passes each inner run or callable to the component outside it.
+- Sequential composition nests components from outermost to innermost. Each
+  processor that starts another tells it which observations it can supply.
 - The outer processor decides what input its inner run receives, whether to call it,
   and how often. A custom processor may use several inner runs. Calls at the same
   clock time are allowed; code must not assume a positive time step.
@@ -430,9 +428,13 @@ PolicyGenerator = ProcessorGenerator[Obs, Step, PolicyEnd]
 PolicyRun = ProcessorRun[Obs, Step, PolicyEnd]
 ```
 
-`policy.run(runtime)` returns a native `PolicyGenerator`. Its first yield is a `Signature` or `None`.
+At the start of an episode, `capabilities.observations` tells the policy which
+observations the rig can supply. The policy can choose a camera before the
+first frame arrives.
+
+`policy.run(runtime, capabilities)` returns a native `PolicyGenerator`. Its first yield is a `Signature` or `None`.
 Each observation then produces a `Step` or ends the run with a `PolicyEnd`. Delegate the entire exchange
-with `return (yield from child.run(runtime))`.
+with `return (yield from child.run(runtime, capabilities))`.
 
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
@@ -446,11 +448,11 @@ preserving outputs and the requested wake-up time.
 
 ### Preparing a child from its signature
 
-To drive a child, enter `with prepare(child.run(runtime)) as run:`. Entry reads the first yield into
+To drive a child, enter `with prepare(child.run(runtime, capabilities)) as run:`. Entry reads the first yield into
 `run.signature`. A bare `obs = yield` leaves input selection to the parent; `obs = yield Signature()`
-selects nothing. `run.signature.resolve(offered)` rejects missing required names and selects the requested
-names the parent offers, without reading values. The parent chooses which optional inputs to supply and
-how to produce them. The harness checks [declared needs](docs/needs.md) independently.
+selects nothing. `run.signature.resolve(capabilities.observations)` selects the requested names the
+parent offers, without reading values. It raises if a required name is missing. The parent chooses
+which optional inputs to supply and how to produce them. The harness checks [declared needs](docs/needs.md) independently.
 
 The prepared `PolicyRun` exposes the generator's `send`, `throw` and `close` methods. `run.send(obs)`
 returns a `Step` or raises `StopIteration` with the final `PolicyEnd` in `value`.
@@ -566,7 +568,9 @@ class Runtime(ABC):
 
 ```python
 class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
-    def run(self, runtime: Runtime, *args: Any, **kwargs: Any) -> ProcessorGenerator[InputT, OutputT, ReturnT]: ...
+    def run(
+        self, runtime: Runtime, capabilities: Capabilities, *args: Any, **kwargs: Any
+    ) -> ProcessorGenerator[InputT, OutputT, ReturnT]: ...
 
     def meta(self) -> dict[str, Any]: ...
 
@@ -583,12 +587,12 @@ name, version, and plain-data constructor arguments; compositions contain nested
 A minimal policy yields no commands and asks to be called in 100 ms:
 
 ```python
-from positronic.policy.base import Policy, PolicyGenerator, Runtime, Step
+from positronic.policy.base import Capabilities, Policy, PolicyGenerator, Runtime, Step
 from positronic.policy.keys import OBS
 
 
 class Hold(Policy):
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         obs = yield
         while True:
             obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
@@ -598,6 +602,8 @@ class Hold(Policy):
 
 ```python
 class Codec:
+    def capabilities(self, parent: Capabilities) -> Capabilities: ...
+
     def encode(self, data: Obs) -> Obs: ...
 
     # `data` may be a list of commands; the codec decodes each one.
@@ -611,11 +617,13 @@ class Codec:
 `encode` and the wrapped function receive read-only mappings, not private dictionaries. A codec can return
 its input or a lazy view of it. Materialize a dictionary only where needed, for example at serialization.
 
-For example, priming `Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20)).run(runtime, infer)`
-passes the inference callable into the scheduler, and the scheduler's live run
-into `TrajectoryPlayer`. The caller sends observations to the returned run.
+`Sequential` gives each outer processor the rest of the sequence as its child.
+For example, in `Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=20))`,
+`TrajectoryPlayer` starts the scheduler. The scheduler receives the inference
+function, with any codecs around it, as an ordinary callable.
 
-Codecs compose with `|` for sequential conversion and `&` for parallel conversion.
+`Codec.capabilities` describes the observations the child can receive after
+encoding. Codecs compose with `|` for sequential conversion and `&` for parallel conversion.
 `Sequential.meta()` flattens and combines component metadata, with later
 components winning on shared keys.
 

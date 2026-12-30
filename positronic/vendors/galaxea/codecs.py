@@ -8,7 +8,7 @@ import numpy as np
 
 from positronic import keys
 from positronic.cfg import codecs
-from positronic.policy.base import Obs
+from positronic.policy.base import Capabilities, Obs
 from positronic.policy.codecs import (
     BinarizeGripInference,
     Codec,
@@ -84,6 +84,11 @@ class GalaxeaModelInput(Codec):
         if image.ndim != 3 or image.shape[-1] != 3 or image.dtype != np.uint8 or min(image.shape) == 0:
             raise ValueError(f'{name} must be a nonempty uint8 HWC RGB image, got {image.shape}, {image.dtype}')
         return np.ascontiguousarray(image.transpose(2, 0, 1))
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return Capabilities(
+            frozenset({protocol.IMAGES, protocol.STATE, protocol.TASK, protocol.FREQUENCY, protocol.EMBODIMENT_TYPE})
+        )
 
     def encode(self, data: Obs) -> dict[str, Any]:
         grip = self._vector(data[GRIP], 1, GRIP)

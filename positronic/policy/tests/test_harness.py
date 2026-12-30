@@ -63,6 +63,7 @@ from positronic.policy import executor as executor_module
 from positronic.policy import harness as harness_module
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import (
+    Capabilities,
     Obs,
     Policy,
     PolicyEnd,
@@ -108,7 +109,7 @@ class StubPolicy(Policy):
         self.target_grip = target_grip
         self.observations = []
 
-    def run(self, runtime) -> PolicyGenerator:
+    def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
         unpack = UnpackSamples()
         obs = yield
         while True:
@@ -136,12 +137,13 @@ class FramedPolicy(StubPolicy):
 class RemoteStubPolicy(StubPolicy):
     """Exercise round-trip telemetry without a network or model dependency."""
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         answer = [{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]
         reply = Mock(return_value=Reply(answer, b''))
         session = Mock(infer_reply=reply, served_timing={}, wire_timing={}, sent_alone=True)
         return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10), UnpackSamples()).run(
             runtime,
+            capabilities,
             lambda obs: cast(list[dict[str, Any]], round_trip(session, obs, compress_images=False).reply.result),
         )
 
@@ -189,7 +191,7 @@ def observed_harness():
     calls = []
 
     class Observe(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 calls.append(obs)
@@ -217,7 +219,7 @@ def observed_harness():
             receiver._bind(physical_receiver)
         harness.deadline_ns._bind(Trace(world.clock), clock=world.clock)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-        with prepare(Observe().run(runtime)) as policy_run, closing(runtime):
+        with prepare(Observe().run(runtime, Capabilities())) as policy_run, closing(runtime):
             step = partial(
                 harness._step, frozenset(), frozenset(), Needs(), runtime, policy_run, None, _GcSteps(harness._gc)
             )
@@ -514,12 +516,37 @@ def repair_harness():
         yield ports
 
 
+def test_preparation_offers_all_declared_fields_without_serializing_a_sample(episode_harness: SimpleNamespace):
+    h = episode_harness
+    h.embodiment.observations[POSITION].suffixes = ('', '.extra')
+    seen = []
+
+    class Observe(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            h.serializer.assert_not_called()
+            assert capabilities.observations == {
+                POSITION,
+                POSITION + '.extra',
+                keys.TASK,
+                keys.DESCRIPTOR,
+                *OBS.TIME_KEYS,
+            }
+            seen.append((yield))
+            return PolicyEnd.COMPLETE
+
+    h.observation.emit({'': 1, '.extra': None})
+    answer = h.caller(Rollout(Task('test', 1.0), Observe(), None))
+    _until_answered(h, answer)
+    assert POSITION in seen[0] and POSITION + '.extra' not in seen[0]
+    h.serializer.assert_called_once()
+
+
 def test_episode_completion_then_shutdown_with_fresh_observations(episode_harness):
     h = episode_harness
     observations, closed = [], []
 
     class Observe(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             try:
                 obs = yield
                 while True:
@@ -575,7 +602,7 @@ def test_episode_deadline_uses_the_done_signal_timestamp(episode_harness, done_a
     h = episode_harness
 
     class Wait(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
@@ -604,7 +631,7 @@ class EndAfter(Policy):
         self.slow_to_ns = slow_to_ns
         self.calls = 0
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         while True:
             self.calls += 1
@@ -635,7 +662,7 @@ def test_a_parent_can_rename_an_observation_requested_by_a_child(episode_harness
         return PolicyEnd.COMPLETE
 
     class Parent(Policy):
-        def run(self, runtime: Runtime) -> PolicyGenerator:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             sources = {keys.JOINTS: POSITION}
             with prepare(child()) as run:
                 inputs = sources.keys() if run.signature is None else run.signature.resolve(sources)
@@ -693,7 +720,7 @@ def test_a_return_that_is_not_a_policy_end_fails_the_episode(episode_harness, re
     h = episode_harness
 
     class ReturnsSomethingElse(Processor[Obs, Step, object]):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             yield
             return returned
 
@@ -708,7 +735,7 @@ def test_nested_policy_sees_rollout_cancellation_only_until_first_yield(episode_
     observed = []
 
     class ReadCancellation(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             signal = opening_cancellation()
             at_start = signal is not None and signal()
             startup_context = copy_context()
@@ -730,7 +757,7 @@ def test_a_failed_episode_closes_the_generator_answers_its_call_and_the_next_cal
     closed = []
 
     class Failing(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             try:
                 if failure == 'startup':
                     raise ValueError('startup failed')
@@ -765,7 +792,7 @@ def test_an_episode_that_does_not_fail_on_its_own_answers_handler_stopped(episod
     h = episode_harness
 
     class Interrupted(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             yield
             raise KeyboardInterrupt
 
@@ -792,7 +819,7 @@ class Positions(Policy):
         self.observations = []
         self.closed = False
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         try:
             obs = yield
             while True:
@@ -901,7 +928,7 @@ ENDED_BY_ESTOP = {eval_keys.ENDED_BY: eval_keys.EndedBy.OPERATOR, eval_keys.TERM
 class Counts(Policy):
     """Command ``MOTOR`` with the count of its steps, one step each 100 ms."""
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         count = 0
         while True:
@@ -1114,14 +1141,15 @@ def test_completion_chains_reenter_the_stack_without_advancing_time():
     results = []
 
     class Outer(Policy):
-        def run(self, runtime, inner):
-            obs = yield
-            while True:
-                calls.append(obs)
-                obs = yield inner.send(obs)
+        def run(self, runtime, capabilities: Capabilities, child: Policy):
+            with prepare(child.run(runtime, capabilities)) as inner:
+                obs = yield inner.signature
+                while True:
+                    calls.append(obs)
+                    obs = yield inner.send(obs)
 
     class Chain(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             for i in range(50):
                 answer = runtime.submit(lambda value=i: (time.sleep(0.001), value)[1])
@@ -1145,7 +1173,7 @@ def test_an_unread_completion_does_not_wake_again_on_later_ticks():
     calls = []
 
     class IgnoreResult(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             runtime.submit(lambda: 42)
             while True:
@@ -1164,7 +1192,7 @@ def test_real_completion_wakes_before_the_policy_deadline():
     calls = []
 
     class Waiting(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             answer = runtime.submit(lambda: (release.wait(timeout=2), 42)[1])
             answers.append(answer)
@@ -1200,7 +1228,7 @@ def test_charged_completion_waits_for_its_simulated_time(monkeypatch):
         return 42
 
     class Waiting(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             answer = runtime.submit(infer)
             answers.append(answer)
@@ -1229,7 +1257,7 @@ def test_uncharged_failures_reach_the_policy_at_the_same_time():
         raise ValueError('model failed')
 
     class Waiting(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             answer = runtime.submit(infer)
             calls.append(obs[OBS.TIME_NS])
@@ -1251,14 +1279,14 @@ def test_simulated_act_cadence_and_uncharged_boundaries(delay, prepare):
     requests = []
 
     class CompletePolicy(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             def infer(obs):
                 requests.append((world.clock.now_ns(), obs[POSITION].value))
                 time.sleep(delay)
                 return [{MOTOR: i} for i in range(1, 51)]
 
             return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=15, horizon_sec=1.0)).run(
-                runtime, infer
+                runtime, capabilities, infer
             )
 
     definition = CompletePolicy()
@@ -1320,7 +1348,7 @@ def test_simulated_act_cadence_and_uncharged_boundaries(delay, prepare):
 
 
 class Hold(Policy):
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         while True:
             obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
@@ -1363,7 +1391,7 @@ class ReadInstruction(Policy):
     def __init__(self):
         self.instructions: list[str | None] = []
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         while True:
             self.instructions.append(obs.get(keys.TASK))
@@ -1510,7 +1538,7 @@ def test_run_metadata_overrides_definition_and_is_snapshotted_before_cleanup(epi
         def meta(self):
             return {'config.name': 'record', 'config.status': 'initial'}
 
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             events = []
             runtime.set_metadata('config', {'status': 'active'})
             try:
@@ -1542,7 +1570,7 @@ def test_run_metadata_overrides_definition_and_is_snapshotted_before_cleanup(epi
 @pytest.mark.parametrize('record', [False, True])
 def test_timeout_keeps_the_last_schedule_summary_before_cleanup(episode_harness: Any, tmp_path: Path, record: bool):
     class Report(Policy):
-        def run(self, runtime: Runtime) -> PolicyGenerator:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             telemetry.set_static(eval_keys.SCHEDULE, {eval_keys.EMITTED: 0})
             try:
                 obs = yield
@@ -1571,9 +1599,9 @@ def test_timeout_keeps_the_last_schedule_summary_before_cleanup(episode_harness:
 
 def test_policy_cleanup_failure_keeps_recording_and_next_episode_inputs(episode_harness, tmp_path):
     class FailsOnClose(Hold):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             try:
-                yield from super().run(runtime)
+                yield from super().run(runtime, capabilities)
             finally:
                 raise RuntimeError('policy cleanup failed')
 
@@ -1923,7 +1951,7 @@ def test_episode_spans_include_reset_and_recorder_flush(episode_harness, tmp_pat
 class SetsServerMetaOnFirstStep(Hold):
     """Sets runtime metadata once it runs, as a remote policy does when its session opens."""
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         runtime.set_metadata(policy_keys.SERVER, {policy_keys.TYPE: 'stub', 'stack': [{'name': 'x'}]})
         while True:
@@ -1931,9 +1959,9 @@ class SetsServerMetaOnFirstStep(Hold):
 
 
 class FailsOnCloseAfterServerMeta(SetsServerMetaOnFirstStep):
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         try:
-            yield from super().run(runtime)
+            yield from super().run(runtime, capabilities)
         finally:
             raise RuntimeError('policy cleanup failed')
 
@@ -1996,7 +2024,7 @@ def test_the_episode_span_counts_its_late_steps_and_its_slow_encodes_in_the_poli
         encoded.set()
 
     class EncodesInAWorker(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             runtime.submit(encode_twice)
             assert encoded.wait(5.0)
@@ -2044,7 +2072,7 @@ def test_the_episode_span_counts_an_encode_that_the_policy_submits_before_its_fi
         encoded.set()
 
     class EncodesAtStart(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             runtime.submit(encode)
             assert encoded.wait(5.0)
             obs = yield
@@ -2085,7 +2113,7 @@ def test_an_encode_that_outlives_its_episode_does_not_count_for_the_next_episode
                 raise RuntimeError('the metadata fails at the cleanup')
             return {}
 
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             self.running = True
             runtime.submit(encode_when_released)
@@ -2093,7 +2121,7 @@ def test_an_encode_that_outlives_its_episode_does_not_count_for_the_next_episode
                 obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 10_000_000)
 
     class EveryTenMs(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 10_000_000)
@@ -2124,7 +2152,7 @@ def test_each_episode_span_counts_only_its_own_late_steps(episode_harness, tmp_p
     h = episode_harness
 
     class EveryTenMs(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 10_000_000)
@@ -2152,7 +2180,7 @@ def test_the_harness_records_its_step_spans_only_at_the_step_level(episode_harne
     h = episode_harness
 
     class EveryTenMs(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 10_000_000)
@@ -2184,7 +2212,7 @@ def test_step_spans_carry_the_step_durations_and_parent_the_policy(episode_harne
 
     class EveryTenMs(Policy):
         @telemetry.instrument(profile=telemetry.Level.STEP)
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 10_000_000)
@@ -2233,7 +2261,7 @@ def test_step_spans_carry_the_collections_before_and_inside_the_step(episode_har
     h = episode_harness
 
     class CollectOnThirdCall(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             calls = 0
             while True:
@@ -2282,7 +2310,7 @@ class CollectingDataset(MemoryDataset):
 class HoldAfterCollecting(Policy):
     """A policy that runs a full collection before it takes its first observation."""
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         gc.collect()
         obs = yield
         while True:
@@ -2396,9 +2424,9 @@ def test_the_harness_stops_counting_collections_when_it_stops(episode_harness, t
 
 def test_the_timing_report_reads_the_account_of_the_schedule_from_the_episode_span(tmp_path):
     class Move(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             return Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)).run(
-                runtime, lambda obs: [{MOTOR: 1}, {MOTOR: 2}]
+                runtime, capabilities, lambda obs: [{MOTOR: 1}, {MOTOR: 2}]
             )
 
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-schedule'):
@@ -2491,7 +2519,7 @@ def test_a_harness_refuses_an_image_observation_that_is_no_camera_and_no_output_
 
 def test_two_observations_that_give_one_key_fail_the_first_step():
     class Move(Policy):
-        def run(self, runtime: Runtime) -> PolicyGenerator:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             obs = yield
             while True:
                 obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 100_000_000)
@@ -2508,7 +2536,7 @@ def test_two_observations_that_give_one_key_fail_the_first_step():
 
 def test_a_step_span_carries_the_age_of_each_camera_frame_in_two_parts(tmp_path):
     class EveryTenMs(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 obs = yield Step({}, obs[OBS.TIME_NS] + 10_000_000)
@@ -2575,7 +2603,7 @@ def test_each_step_gets_each_output_of_one_grab_of_a_camera_and_the_record_stamp
         def __init__(self) -> None:
             self.observations: list[Obs] = []
 
-        def run(self, runtime: Runtime) -> PolicyGenerator:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             obs = yield
             while True:
                 self.observations.append(obs)
@@ -2616,7 +2644,7 @@ class KeepsItsArrays(Policy):
         self.overwrite = overwrite
         self.kept: list[tuple[np.ndarray, np.ndarray]] = []
 
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         number = np.zeros(1, np.int64)
         obs = yield
         while True:
@@ -2700,7 +2728,7 @@ def _frame_counts(episode) -> dict[str, Any]:
 @pytest.mark.parametrize('level', list(telemetry.Level))
 def test_the_episode_span_counts_each_frame_read_and_the_driver_time_of_each_new_frame(tmp_path, level):
     class EveryTenMs(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 obs = yield Step({}, obs[OBS.TIME_NS] + 10_000_000)
@@ -2750,7 +2778,7 @@ def test_the_episode_span_counts_each_frame_read_and_the_driver_time_of_each_new
 
 def test_a_frame_that_the_recording_reads_first_counts_its_driver_time_once(tmp_path):
     class EveryHundredMs(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
@@ -2867,7 +2895,7 @@ def test_shutdown_drains_work_before_closing_policy_resources(episode_harness):
     order = []
 
     class Pending(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             def infer():
                 started.set()
                 assert release.wait(timeout=2)
@@ -2905,12 +2933,14 @@ def test_rollout_records_commands_and_the_state_they_produce(tmp_path, record_pr
     observations = []
 
     class Move(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             def infer(obs):
                 observations.append(obs)
                 return [{MOTOR: 1}, {MOTOR: 2}]
 
-            return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)).run(runtime, infer)
+            return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)).run(
+                runtime, capabilities, infer
+            )
 
     with pimm.World(virtual_time=True) as world:
         motion = Motion()
@@ -3038,7 +3068,7 @@ def test_a_recording_only_camera_records_its_color_and_exact_depth_and_the_polic
 @pytest.mark.parametrize('factor', [None, 1.0])
 def test_a_sim_episode_runs_no_faster_than_its_cap_on_the_clock_rate_and_records_the_cap(tmp_path, factor):
     class Hold(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 obs = yield Step({}, obs[OBS.TIME_NS] + 50_000_000)
@@ -3094,7 +3124,7 @@ def test_a_capped_sim_paces_each_tick_before_the_policy_steps_at_it(tmp_path):
     steps: list[tuple[int, float]] = []
 
     class Record(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 steps.append((obs[OBS.TIME_NS], time.monotonic()))
@@ -3140,7 +3170,7 @@ def test_wiring_rejects_privileged_names_shared_with_policy_signals(episode_harn
 
 def test_a_command_without_a_device_records_simulation_timestamps(tmp_path):
     class Move(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 100_000_000)
@@ -3181,7 +3211,7 @@ def test_policy_completion_resets_the_sampling_deadline(episode_harness):
     observations = []
 
     class Await(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             answers.append(runtime.submit(release.wait))
             while True:
@@ -3390,7 +3420,7 @@ def test_every_command_is_recorded_when_completions_reenter_at_one_simulated_ins
     h = episode_harness
 
     class Chain(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             for value in range(5):
                 answer = runtime.submit(lambda: None)
@@ -3423,7 +3453,7 @@ def test_the_design_example_labels_the_commands_of_a_dagger_record_with_an_empty
     h = episode_harness
 
     class Manager(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             for commands in ({}, {MOTOR: 42}, {MOTOR: 43}, {}):
                 obs = yield Step(commands, obs[OBS.TIME_NS] + 5_000_000)
@@ -3450,7 +3480,7 @@ def test_the_design_example_labels_the_commands_of_a_dagger_record_with_an_empty
 
 def test_rollout_records_the_outputs_of_both_dagger_children_under_their_roles(episode_harness, tmp_path):
     class Manager(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             obs = yield Step({}, obs[OBS.TIME_NS], outputs={'error': 0.3})
             obs = yield Step({MOTOR: 42}, obs[OBS.TIME_NS], outputs={'error': 0.2})
@@ -3471,7 +3501,7 @@ def test_rollout_records_the_outputs_of_both_dagger_children_under_their_roles(e
 
 def test_an_output_that_is_a_mapping_fails_the_step(episode_harness):
     class Nested(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS], outputs={'plan': {'x': 1}, 'error': 0.1})
             return PolicyEnd.COMPLETE
@@ -3505,7 +3535,7 @@ def test_a_suspended_harness_does_not_capture_records_from_its_caller(episode_ha
 
 def test_a_run_and_its_submitted_function_record_series_with_the_timelines_of_an_output(episode_harness, tmp_path):
     class Record(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             telemetry.append('plan', {'id': 1, 'chunk': np.ones(3)})
             runtime.submit(telemetry.append, 'call.answer', b'\x01\x02')
@@ -3532,7 +3562,7 @@ def test_a_run_and_its_submitted_function_record_series_with_the_timelines_of_an
 
 def test_a_logged_array_in_another_byte_order_is_recorded_with_its_values(episode_harness, tmp_path):
     class Record(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             telemetry.append('vector', np.array([1.5, -2.0], dtype='>f8'))
             obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 1_000_000)
@@ -3549,7 +3579,7 @@ def test_a_logged_array_in_another_byte_order_is_recorded_with_its_values(episod
 
 def test_a_logged_value_that_the_recording_refuses_is_counted_and_the_episode_goes_on(episode_harness, tmp_path):
     class Record(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             telemetry.append('chunk', np.zeros(3))
             telemetry.append('chunk', np.zeros(4))
@@ -3581,7 +3611,7 @@ def test_an_invalid_lossless_value_from_a_worker_fails_the_recording(episode_har
         telemetry.append('labels', {'bad': object()}, lossless=True)
 
     class Record(Policy):
-        def run(self, runtime: Runtime) -> PolicyGenerator:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             obs = yield
             runtime.submit(record)
             obs = yield Step({}, obs[OBS.TIME_NS] + 1_000_000)
@@ -3597,7 +3627,7 @@ def test_an_invalid_lossless_value_from_a_worker_fails_the_recording(episode_har
 
 def test_a_writer_refusal_aborts_the_episode_for_a_lossless_series(episode_harness: Any, tmp_path: Path):
     class Record(Policy):
-        def run(self, runtime: Runtime) -> PolicyGenerator:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             obs = yield
             telemetry.append('chunk', np.zeros(3), lossless=True)
             telemetry.append('chunk', np.zeros(4), lossless=True)
@@ -3616,7 +3646,7 @@ def test_each_loop_pass_moves_logged_values_within_its_budget_and_the_episode_en
     episode_harness, monkeypatch
 ):
     class Record(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             count = 0
             while True:
@@ -3654,7 +3684,7 @@ def test_each_loop_pass_moves_logged_values_within_its_budget_and_the_episode_en
 @pytest.mark.parametrize('name', [policy_keys.LOG, f'{policy_keys.LOG}.plan'])
 def test_an_output_named_for_the_policy_log_fails_the_step(episode_harness, name):
     class Shadow(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS], outputs={name: 1})
             return PolicyEnd.COMPLETE
@@ -3669,7 +3699,7 @@ def test_an_output_named_for_the_policy_log_fails_the_step(episode_harness, name
 
 def test_a_dagger_source_records_its_log_series_under_its_name(episode_harness, tmp_path):
     class Manager(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             telemetry.append('started', True)
             obs = yield
             telemetry.append('plan.id', 7)
@@ -3694,7 +3724,7 @@ def test_a_dagger_source_records_its_log_series_under_its_name(episode_harness, 
 
 def test_output_and_command_can_share_a_local_name(episode_harness, tmp_path):
     class Move(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS], outputs={MOTOR: 7})
             return PolicyEnd.COMPLETE
@@ -3723,7 +3753,7 @@ def test_inputs_are_written_before_the_policy_and_commands_after_emission(episod
     calls = []
 
     class Move(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 inputs = [record for record in h.dataset.episodes[0].records if record[0] != eval_keys.INSTRUCTION]
@@ -3774,7 +3804,7 @@ def test_an_input_that_the_harness_reads_between_two_steps_goes_with_the_next_st
     calls = []
 
     class Move(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 calls.append(obs[POSITION])
@@ -3802,7 +3832,7 @@ def test_a_step_records_each_output_once_before_its_commands_with_the_number_of_
     h = episode_harness
 
     class Report(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             count = 0
             while True:
@@ -3835,7 +3865,7 @@ def test_a_done_payload_that_names_an_item_outside_the_trial_namespace_fails_the
     h = episode_harness
 
     class Wait(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
@@ -3855,7 +3885,7 @@ def test_recorded_arrays_do_not_change_when_the_policy_mutates_inputs(episode_ha
     observations = []
 
     class Normalize(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 observations.append(obs[POSITION].value)
@@ -4184,7 +4214,7 @@ def test_a_policy_whose_needs_the_run_gives_gets_each_observation():
 
 def test_dagger_checks_the_observations_its_base_needs_before_the_first_command():
     class Idle(Policy):
-        def run(self, runtime: Runtime) -> PolicyGenerator:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             obs = yield
             while True:
                 obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
@@ -4209,9 +4239,9 @@ class RecordingNeedsPolicy(StubPolicy):
         super().__init__(command)
         self.needs = needs
 
-    def run(self, runtime) -> PolicyGenerator:
+    def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
         runtime.set_metadata(policy_keys.NEEDS, needs_entry(self.needs)[policy_keys.NEEDS])
-        return (yield from super().run(runtime))
+        return (yield from super().run(runtime, capabilities))
 
 
 @pytest.mark.parametrize('in_sequence', [False, True])
@@ -4253,7 +4283,7 @@ class ArmPolicy(FramedPolicy):
         super().__init__(frames)
         self.channel = channel
 
-    def run(self, runtime) -> PolicyGenerator:
+    def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
         obs = yield
         while True:
             self.observations.append(obs)
@@ -4347,7 +4377,7 @@ class ExtraChannelPolicy(StubPolicy):
         super().__init__(command=JointPosition(positions=np.zeros(7)))
         self.channel = channel
 
-    def run(self, runtime) -> PolicyGenerator:
+    def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
         obs = yield
         while True:
             obs = yield Step({keys.ROBOT_COMMAND: self.command, self.channel: 0.0}, obs[OBS.TIME_NS] + 100_000_000)
@@ -4381,9 +4411,9 @@ class RecordingFramesPolicy(StubPolicy):
         super().__init__()
         self.frames = frames
 
-    def run(self, runtime) -> PolicyGenerator:
+    def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
         runtime.set_metadata(roboarm_keys.EE_FRAMES, ee_frames_entry(self.frames)[roboarm_keys.EE_FRAMES])
-        return (yield from super().run(runtime))
+        return (yield from super().run(runtime, capabilities))
 
 
 def test_a_run_that_records_the_rig_site_as_it_starts_sees_only_the_poses_it_states():
@@ -4460,14 +4490,14 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
     now = [0]
 
     class Slow(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             yield
             now[0] = 500_000_000
             yield Step({}, requested_ns)
             return PolicyEnd.COMPLETE
 
     runtime = Executor(lambda: now[0], simulated=False, charge=InferenceCharge.NONE)
-    with prepare(Slow().run(runtime)) as run, closing(runtime):
+    with prepare(Slow().run(runtime, Capabilities())) as run, closing(runtime):
         assert (
             h.harness._step(frozenset(), frozenset(), Needs(), runtime, run, None, _GcSteps(h.harness._gc))
             == expected_ns
@@ -4499,7 +4529,7 @@ def test_robot_observation_serialization_and_typed_command_emission():
         emitter.emit(state)
         policy = FramedPolicy(RIG_FRAMES)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-        with prepare(policy.run(runtime)) as run, closing(runtime):
+        with prepare(policy.run(runtime, Capabilities())) as run, closing(runtime):
             harness._step(frozenset(), frozenset(RIG_FRAMES), Needs(), runtime, run, None, _GcSteps(harness._gc))
         obs = policy.observations[0]
         np.testing.assert_allclose(obs[keys.EE_POSE][:3], state.ee_pose.translation)
@@ -4698,7 +4728,7 @@ def test_real_sleep_stops_at_episode_deadline(episode_harness):
     h.observation.emit(1)
 
     class SlowPoll(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 obs = yield Step({}, obs[OBS.TIME_NS] + 10**9)
@@ -4720,7 +4750,7 @@ def test_a_missing_observation_is_read_again_after_one_poll_period(episode_harne
     observed_at = []
 
     class Record(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             while True:
                 observed_at.append(obs[OBS.TIME_NS])

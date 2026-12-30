@@ -11,7 +11,7 @@ import numpy as np
 
 from positronic.drivers.roboarm import command
 from positronic.offboard.spec import PolicyDeployment
-from positronic.policy.base import Obs
+from positronic.policy.base import Capabilities, Obs
 from positronic.policy.codecs import Codec
 from positronic.policy.spec import from_spec
 
@@ -56,6 +56,8 @@ def snapshot(deployment: PolicyDeployment, obs: dict[str, Any], output: Any) -> 
 
     assert deployment.codec is not None and deployment.server_codec is not None and deployment.model_input is not None
     result = served(deployment.server_codec)
+    offered = deployment.server_codec.capabilities(Capabilities(frozenset(obs))).observations
+    assert result['model_input'].keys() <= offered, 'the codec encodes a field that it does not offer'
     declared = from_spec(json.loads(json.dumps(deployment.codec.to_spec())))
     assert isinstance(declared, Codec)
     assert served(declared | deployment.model_input) == result, 'the declared codec differs from the codec'

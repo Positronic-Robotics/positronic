@@ -30,7 +30,7 @@ from positronic_model_server import termination
 from positronic import geom
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
-from positronic.simulator.libero.keys import OSC_SCALE
+from positronic.simulator.libero.keys import DRAW_STATE, OSC_SCALE
 from positronic.simulator.libero.launcher import serve_libero
 
 _ROTMAT = geom.Rotation.Representation.ROTATION_MATRIX
@@ -71,15 +71,15 @@ def _step_command(obs: dict, delta: np.ndarray, command_mode: str) -> dict:
 def _replay_episode(
     conn: EnvConnection, actions: np.ndarray, init_state: np.ndarray, scene: dict, *, command_mode: str
 ) -> bool:
-    # Exact-state reset: the token carries the task spec plus the demo's own recorded full state to restore.
-    obs = conn.reset({**scene, 'state': init_state})['obs']
+    # Exact-state reset: the draw is the demo's own recorded full state to restore.
+    obs = conn.reset(scene, {DRAW_STATE: init_state})[protocol.FRAME_OBS]
     for _ in range(_SETTLE_STEPS):
         obs = conn.step(protocol.single_arm_action({protocol.COMMAND_TYPE: protocol.HOLD}, 0.0))[protocol.FRAME_OBS]
     success = False
     for action in actions:
         grip = (float(action[6]) + 1.0) / 2.0  # robosuite gripper [-1, 1] -> positronic [0, 1]
         out = conn.step(protocol.single_arm_action(_step_command(obs, action[:6], command_mode), grip))
-        obs = out['obs']
+        obs = out[protocol.FRAME_OBS]
         success = success or out['done']
     return success
 
@@ -101,7 +101,7 @@ def run_replay(
 ) -> float:
     """Replay every episode in ``fixture_path`` through the env server; return the success rate."""
     episodes = _load_fixture(fixture_path)
-    # The task spec rides every reset token now; the demo replay drives the ``ee``/OSC_POSE controller.
+    # The demo replay drives the ``ee``/OSC_POSE controller.
     scene = {'suite': suite, 'task_id': task_id, 'camera_resolution': camera_resolution, 'control_mode': 'ee'}
     successes = 0
     with serve_libero() as (host, port):
