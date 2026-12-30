@@ -1085,7 +1085,8 @@ def test_a_press_at_the_end_of_a_long_connection_counts_while_the_page_clock_run
     seen = []
     for count, sent_ms, received_ms in zip(counts, sent, received, strict=True):
         state = webxr.ControllerButtons((0.0,) * 6, (0, 0, 0, 0, count, 0))
-        right = presses.counted({webxr.RIGHT: state}, delay.is_stale(sent_ms, received_ms))[webxr.RIGHT]
+        stale = delay.add(sent_ms, received_ms) is webxr._Arrival.STALE
+        right = presses.counted({webxr.RIGHT: state}, stale)[webxr.RIGHT]
         assert right is not None
         seen.append(right.presses[4])
     assert seen == counts
@@ -2045,15 +2046,18 @@ async def test_a_page_whose_socket_closed_has_no_control_while_its_channel_is_st
             async with _page_socket(base) as page, _peer_of_page(page) as (_track, _timing, controllers):
                 replies: asyncio.Queue[str] = asyncio.Queue()
                 controllers.on('message', replies.put_nowait)
-                await _open(controllers)
-                controllers.send(_sample(1.0, 10.0))
-                await asyncio.wait_for(replies.get(), 10)
-                await page.close()
-                await _emitted(positions, 2)
-                controllers.send(_sample(2.0, 20.0))
-                # The reply shows that the service got the message
-                await asyncio.wait_for(replies.get(), 10)
-                finish.set()
+                try:
+                    await _open(controllers)
+                    controllers.send(_sample(1.0, 10.0))
+                    await asyncio.wait_for(replies.get(), 10)
+                    await page.close()
+                    await _emitted(positions, 2)
+                    controllers.send(_sample(2.0, 20.0))
+                    # The reply shows that the service got the message
+                    await asyncio.wait_for(replies.get(), 10)
+                finally:
+                    # The peer of the page waits for this too, so set it before the peer closes
+                    finish.set()
     finally:
         finish.set()
     assert _xs(positions) == [1.0, None]

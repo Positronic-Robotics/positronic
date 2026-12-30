@@ -396,6 +396,13 @@ def _build_access_url(host: str, port: int, use_https: bool) -> str:
 _DELAY_BASE_RISE = 1e-3
 
 
+class _Arrival(StrEnum):
+    """Whether a message came with no more than the usual delay of its connection."""
+
+    FRESH = 'fresh'
+    STALE = 'stale'
+
+
 class _ConnectionDelay:
     """The delay history of one connection on ``/ws``.
 
@@ -412,16 +419,16 @@ class _ConnectionDelay:
         self._fresh_delay_ms = math.inf
         self._last_received_ms = 0.0
 
-    def is_stale(self, sent_ms: float, received_ms: float) -> bool:
-        """Add a message to the history. Return whether it is stale."""
+    def add(self, sent_ms: float, received_ms: float) -> _Arrival:
+        """Add a message to the history."""
         delay_ms = received_ms - sent_ms
         risen_ms = self._delay_base_ms + _DELAY_BASE_RISE * (received_ms - self._last_received_ms)
         self._delay_base_ms = min(risen_ms, self._fresh_delay_ms, delay_ms)
         self._last_received_ms = received_ms
-        stale = delay_ms - self._delay_base_ms > self._stale_ms
-        if not stale:
-            self._fresh_delay_ms = delay_ms
-        return stale
+        if delay_ms - self._delay_base_ms > self._stale_ms:
+            return _Arrival.STALE
+        self._fresh_delay_ms = delay_ms
+        return _Arrival.FRESH
 
 
 class _HolderPresses:
@@ -677,7 +684,7 @@ class _ControllerStream:
         controller_positions, buttons = parse_controller_message(data)
         if self._closed:
             return
-        stale = self._delay.is_stale(sent_ms, received_ms)
+        stale = self._delay.add(sent_ms, received_ms) is _Arrival.STALE
         holder = self._control.take(self)
         if holder is None:
             return

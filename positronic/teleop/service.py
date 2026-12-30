@@ -1320,6 +1320,7 @@ class TeleopService:
     @property
     def has_ready_trial(self) -> bool:
         """Whether the teleoperator gave Ready for a trial that did not end."""
+        # The expiry and the read are one step, so an expired trial never counts. Both only compare and set fields.
         with self._locked():
             self._forget_what_expired()
             return self._phase is Phase.RUNNING or (
