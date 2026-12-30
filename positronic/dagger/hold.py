@@ -234,9 +234,6 @@ class SwitchHold(Policy):
         self._channels = tuple(channels)
         self._step_limits = dict(step_limits)
 
-    def meta(self) -> dict[str, Any]:
-        return self._policy.meta()
-
     @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         hold = _Hold(self._channels, self._step_limits)

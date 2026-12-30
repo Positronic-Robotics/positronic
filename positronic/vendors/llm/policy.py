@@ -40,7 +40,7 @@ from positronic import geom, keys, telemetry
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Capabilities, Policy, PolicyEnd, PolicyGenerator, Runtime, Step
+from positronic.policy.base import Capabilities, Policy, PolicyEnd, PolicyGenerator, Runtime, Signature, Step
 from positronic.policy.codecs import SetControlMode, UnpackSamples
 from positronic.policy.keys import OBS
 from positronic.utils import check_finite_nonnegative, check_finite_positive, flatten_dict
@@ -595,13 +595,19 @@ class LLMPolicy(Policy):
             if tool is not Tool.REVEAL_FRAMES or images is Images.ON_DEMAND
         ]
 
-    def meta(self) -> dict[str, Any]:
+    def _frames(self) -> dict[str, EEFrame]:
         # The model reads the measured pose and moves the hand in the frame the rig reports it in.
         signals = [keys.arm_signal(keys.EE_POSE, arm) for arm in self.arms] + [
             keys.arm_signal(keys.TARGET_EE_POSE, arm) for arm in self.arms
         ]
-        frames = ee_frames_entry(dict.fromkeys(signals, EEFrame(site=GRIPPER_SITE)))
-        return frames | flatten_dict({
+        return dict.fromkeys(signals, EEFrame(site=GRIPPER_SITE))
+
+    def meta(self) -> dict[str, Any]:
+        """Settings and pose frames published by the LLM server."""
+        return ee_frames_entry(self._frames()) | self._settings()
+
+    def _settings(self) -> dict[str, Any]:
+        return flatten_dict({
             policy_keys.TYPE: policy_keys.LLM_TYPE,
             policy_keys.MODEL: self.endpoint.model_id,
             'settings': dict(self.endpoint.settings),
@@ -625,10 +631,12 @@ class LLMPolicy(Policy):
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+        for name, value in self._settings().items():
+            telemetry.set_static(name, value)
         with self.endpoint.open() as request:
             conversation = Conversation(self)
             unpack = UnpackSamples()
-            obs = yield
+            obs = yield Signature(optional=capabilities.observations, ee_frames=self._frames())
             while True:
                 messages = conversation.request(unpack.encode(obs), obs[OBS.TIME_NS])
                 if isinstance(messages, PolicyEnd):

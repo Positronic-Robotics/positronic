@@ -43,6 +43,10 @@ class ChangeEEFrame(CommandsPathCodec):
         self._frame = frame
         self._keys = tuple(keys)
 
+    @property
+    def _frames(self) -> dict[str, EEFrame]:
+        return dict.fromkeys(self._keys, self._frame)
+
     @classmethod
     def from_spec_args(cls, **args: Any) -> Self:
         # A wire spec carries the frame as ``site`` and, as ``transform``, the ``offset`` vector of ``EEFrame``.
@@ -55,8 +59,10 @@ class ChangeEEFrame(CommandsPathCodec):
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return parent
 
-    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
-        return child
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        if child is not None and (both := child.ee_frames.keys() & self._keys):
+            raise ValueError(f'Only one component in a sequence may convert the frame of {sorted(both)}')
+        return Signature.merge(parent, Signature(ee_frames=self._frames), child)
 
     def encode(self, data: Obs) -> Obs:
         moved = self._moved(data, self._frame.offset)
@@ -75,7 +81,7 @@ class ChangeEEFrame(CommandsPathCodec):
         return training.ChangeEEFrame(self._frame, self._keys)
 
     def meta(self):
-        return ee_frames_entry(dict.fromkeys(self._keys, self._frame))
+        return ee_frames_entry(self._frames)
 
     def to_spec(self):
         # Lists, not tuples, so the spec is identical before and after a wire round-trip.

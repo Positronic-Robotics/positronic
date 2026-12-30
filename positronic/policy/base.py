@@ -6,12 +6,15 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import Executor as WorkerExecutor
 from contextlib import closing, contextmanager
+from types import MappingProxyType
 from typing import Any, ClassVar, Final, Generic, ParamSpec, Self, cast, overload
 
 from attr import dataclass, field
 from eval_vocabulary.episode import PolicyEnd
 from typing_extensions import TypeAliasType, TypeVar
 
+from positronic.drivers.roboarm.models import EEFrame
+from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
 
 
@@ -86,14 +89,18 @@ class Capabilities:
 class Signature:
     """The interface a run asks of its parent: which inputs it may read and which outputs the parent must accept.
 
-    Only observation names are represented today. The parent must supply the required observations
-    and may withhold any of the optional ones. The run reads no others.
+    The run reads only required and optional observations. ``ee_frames`` states the frame of
+    each pose it reads or commands. Stating a frame does not request the observation.
     """
 
     required: frozenset[str] = field(default=frozenset(), converter=frozenset)
     optional: frozenset[str] = field(default=frozenset(), converter=frozenset)
 
+    # TODO(#638): Describe frames with the signals that carry poses.
+    ee_frames: Mapping[str, EEFrame] = field(factory=dict, hash=False)
+
     def __attrs_post_init__(self) -> None:
+        object.__setattr__(self, 'ee_frames', MappingProxyType(dict(self.ee_frames)))
         if not self.optional.isdisjoint(self.required):
             object.__setattr__(self, 'optional', self.optional - self.required)
 
@@ -111,7 +118,7 @@ class Signature:
 
         An input is required if any run requires it. With a mix of declared and unspecified
         inputs, the remaining fields the parent offers are optional. If no run declares
-        its inputs, return ``None``.
+        its inputs, return ``None``. Shared poses must agree on their frame.
 
         >>> from positronic import keys
         >>> parent = Capabilities(frozenset({keys.GRIP, keys.TASK}))
@@ -126,7 +133,18 @@ class Signature:
             return None
         required = {name for s in declared for name in s.required}
         optional = parent.observations if None in signatures else {name for s in declared for name in s.optional}
-        return Signature(required, optional)
+        frames: dict[str, EEFrame] = {}
+        for signature in declared:
+            frames = merge_compatible(frames, signature.ee_frames)
+        return Signature(required, optional, frames)
+
+    @staticmethod
+    @overload
+    def remap(signature: Signature, sources: Mapping[str, str | None]) -> Signature: ...
+
+    @staticmethod
+    @overload
+    def remap(signature: None, sources: Mapping[str, str | None]) -> None: ...
 
     @staticmethod
     def remap(signature: Signature | None, sources: Mapping[str, str | None]) -> Signature | None:
@@ -148,7 +166,11 @@ class Signature:
         def upstream_names(names: frozenset[str]) -> set[str]:
             return {source for name in names if (source := sources.get(name, name)) is not None}
 
-        return Signature(upstream_names(signature.required), upstream_names(signature.optional))
+        frames: dict[str, EEFrame] = {}
+        for name, frame in signature.ee_frames.items():
+            if (source := sources.get(name, name)) is not None:
+                frames = merge_compatible(frames, {source: frame})
+        return Signature(upstream_names(signature.required), upstream_names(signature.optional), frames)
 
     def resolve(self, offered: Iterable[str]) -> frozenset[str]:
         """Select names without reading any values. Refuse a missing required input before driving the child."""
@@ -277,10 +299,6 @@ class Runtime(ABC):
     """
 
     @abstractmethod
-    def set_metadata(self, name: str, value: Any) -> None:
-        """Write a deep copy of an episode value on the control thread, replacing any value at this name."""
-
-    @abstractmethod
     def submit(self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Answer[T]:
         """Submit without waiting; raise ``QueueFull`` if the runtime's admission capacity is exhausted."""
 
@@ -314,11 +332,9 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     ) -> ProcessorGenerator[InputT, OutputT, ReturnT]: ...
 
     def meta(self) -> dict[str, Any]:
-        """Model and configuration metadata shared across episodes.
+        """Settings published with a deployment, available before any run starts.
 
-        ``ee_frames``, keyed by pose signal, states the frame of each pose the policy reads or commands.
-        A remote run can write it with ``runtime.set_metadata`` before its first yield. Observation inputs
-        belong to the run's signature, not to metadata. See ``docs/needs.md``.
+        Declare run requirements in the first yield and report episode facts with telemetry.
         """
         return {}
 

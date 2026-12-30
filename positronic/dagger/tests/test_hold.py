@@ -8,7 +8,7 @@ import pytest
 
 from positronic.dagger.hold import StepLimit, SwitchHold
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointDelta, JointPosition
-from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
+from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.eval import InferenceCharge
 from positronic.geom import Rotation, Transform3D
 from positronic.keys import (
@@ -36,14 +36,12 @@ from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURC
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind
-from positronic.policy.keys import OBS, TYPE
+from positronic.policy.keys import OBS
 from positronic.policy.tests.fakes import start_policy
 
 CHANNELS = (ROBOT_COMMAND, TARGET_GRIP)
 LIMIT = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
 RIG_FRAMES = {signal: EEFrame(site=GRIPPER_SITE) for signal in (EE_POSE, TARGET_EE_POSE)}
-# The frames that the sources of ``_held_steps`` state, so that each of them can send a pose command
-POSE_FRAMES = ee_frames_entry(RIG_FRAMES)
 _Q = f'{ROBOT_STATE}{JOINTS_SUFFIX}'
 _POSE = f'{ROBOT_STATE}{EE_POSE_SUFFIX}'
 B, M = BASE, MANAGER
@@ -61,24 +59,21 @@ class Source(Policy):
         elements: Sequence[dict[str, Any]],
         *,
         period_ns: int = 100,
-        meta: dict[str, Any] | None = None,
+        frames: dict[str, EEFrame] | None = None,
         returns_at: int | None = None,
         end: PolicyEnd = PolicyEnd.COMPLETE,
     ):
         self.elements = elements
         self.period_ns = period_ns
-        self._meta = meta or {}
+        self._frames = frames
         self.returns_at = returns_at
         self.end = end
         self.observations: list[Any] = []
         self.closed = False
 
-    def meta(self):
-        return self._meta
-
     def run(self, runtime, capabilities: Capabilities):
         try:
-            obs = yield
+            obs = yield Signature(optional=capabilities.observations, ee_frames=self._frames) if self._frames else None
             call = 0
             while call != self.returns_at:
                 self.observations.append(obs)
@@ -111,10 +106,10 @@ def _held_steps(
     """The steps of a ``SwitchHold`` of a ``Dagger`` of ``base`` and ``manager``, one for each of ``observations``, with
     the step limit ``LIMIT`` on the one arm unless ``step_limits`` gives others. ``manager`` gives the commands of each
     step of the manager, and ``base`` those of the base, with their last ones after them."""
-    base = Source(base, meta=POSE_FRAMES) if isinstance(base, Sequence) else base
+    base = Source(base, frames=RIG_FRAMES) if isinstance(base, Sequence) else base
     limits: dict[str | None, StepLimit] = {None: LIMIT} if step_limits is None else step_limits
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    policy = Dagger(base, Source(manager, meta=POSE_FRAMES), shadow_base=shadow_base)
+    policy = Dagger(base, Source(manager, frames=RIG_FRAMES), shadow_base=shadow_base)
     run = start_policy(runtime, SwitchHold(policy, CHANNELS, limits))
     try:
         return [_send(run, obs) for obs in observations]
@@ -467,11 +462,6 @@ def test_an_end_of_the_base_during_an_intervention_ends_the_rollout_at_the_hand_
     assert ended is PolicyEnd.GIVE_UP
     assert _sources(steps) == [B, M, M, M, NO_SOURCE]
     np.testing.assert_allclose(_rig_joints(steps), [[0, 0], [1, 1], [1, 1], [1, 1], [1, 1]])
-
-
-def test_the_hold_states_the_metadata_of_its_policy():
-    policy = Dagger(Source([{}], meta={TYPE: 'model'}), Source([{}], meta={TYPE: 'teleop'}))
-    assert SwitchHold(policy, CHANNELS, {}).meta() == policy.meta()
 
 
 @pytest.mark.parametrize(

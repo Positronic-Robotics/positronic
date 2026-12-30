@@ -10,7 +10,7 @@ from positronic import keys
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WORLD
 from positronic.drivers.roboarm.keys import EE_FRAMES
-from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
+from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import InferenceCharge
 from positronic.policy import control
 from positronic.policy import keys as policy_keys
@@ -37,12 +37,9 @@ SOURCE = control.CONTROL_SOURCE
 
 
 class Script(Policy):
-    def __init__(self, name, calls, *steps, meta=None, signature: Signature | None = None):
-        self.name, self.calls, self.steps, self.metadata = name, calls, steps, meta or {}
+    def __init__(self, name, calls, *steps, signature: Signature | None = None):
+        self.name, self.calls, self.steps = name, calls, steps
         self.signature = signature
-
-    def meta(self):
-        return self.metadata
 
     def run(self, runtime, capabilities: Capabilities):
         yield self.signature
@@ -115,7 +112,7 @@ def test_a_helper_end_ends_the_run_at_once_whatever_the_rule_picks(runtime: Exec
             run.send({})
     assert stop.value.value is PolicyEnd.GIVE_UP
     assert calls == ['person', 'model', 'person']
-    assert statics == {f'{control.CONTROL_END}.person': 'give_up'}
+    assert statics == {policy_keys.TYPE: Selector.TYPE, f'{control.CONTROL_END}.person': 'give_up'}
 
 
 def test_a_driver_end_ends_the_run_at_the_first_step_where_no_helper_drives(runtime: Executor, statics: dict[str, Any]):
@@ -132,12 +129,12 @@ def test_a_driver_end_ends_the_run_at_the_first_step_where_no_helper_drives(runt
     with closing(start_policy(runtime, selector)) as run:
         assert run.send({}) == Step({'grip': 1}, 10, {SOURCE: 'person', 'shadow.model.joint': 1})
         assert run.send({}) == Step({}, 0, {SOURCE: 'program', 'shadow.model.joint': 2})
-        assert statics == {}
+        assert statics == {policy_keys.TYPE: Selector.TYPE}
         with pytest.raises(StopIteration) as stop:
             run.send({})
     assert stop.value.value is PolicyEnd.COMPLETE
     assert calls == ['person', 'program', 'model', 'person', 'model']
-    assert statics == {f'{control.CONTROL_END}.program': 'complete'}
+    assert statics == {policy_keys.TYPE: Selector.TYPE, f'{control.CONTROL_END}.program': 'complete'}
 
 
 def test_each_source_that_does_not_drive_records_its_outputs_and_its_commands_as_its_shadow(runtime):
@@ -262,7 +259,7 @@ def test_a_source_that_pauses_and_ends_when_the_rule_picks_it_ends_the_run(runti
             run.send({})
     assert stop.value.value is PolicyEnd.COMPLETE
     assert calls == ['person', 'person', 'program']
-    assert statics == {f'{control.CONTROL_END}.program': 'complete'}
+    assert statics == {policy_keys.TYPE: Selector.TYPE, f'{control.CONTROL_END}.program': 'complete'}
 
 
 def test_the_rule_picks_the_driver_when_each_source_pauses(runtime: Executor):
@@ -365,8 +362,8 @@ def test_a_suspended_source_cannot_require_a_pose_whose_frame_only_a_sibling_dec
 ):
     calls = []
     model = Script('model', calls, Step({'joint': 1}, 10), signature=Signature(required=(keys.EE_POSE,)))
-    person_meta = ee_frames_entry({keys.EE_POSE: EEFrame(site='tcp')})
-    person = Script('person', calls, Step({'grip': 1}, 10), meta=person_meta)
+    person_inputs = Signature(ee_frames={keys.EE_POSE: EEFrame(site='tcp')})
+    person = Script('person', calls, Step({'grip': 1}, 10), signature=person_inputs)
     selector = Selector(
         Source('model', Role.DRIVER, wrap(model), shadow=False),
         Source('person', Role.HELPER, wrap(person)),

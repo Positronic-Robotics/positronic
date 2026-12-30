@@ -10,9 +10,8 @@ from typing import Any
 from attr import evolve
 
 from positronic import telemetry
-from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
-from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
+from positronic.drivers.roboarm.models import ee_frames_entry
 from positronic.policy import control, keys
 from positronic.policy.base import (
     Capabilities,
@@ -33,7 +32,6 @@ from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
 from positronic.policy.help import AnswerPress, Help, Requests
 from positronic.policy.keys import OBS
-from positronic.utils import merge_compatible
 from positronic.utils.lazy import OverlayMapping
 
 
@@ -90,33 +88,6 @@ class Mix:
 PickRule = Callable[[Mapping[str, Step]], str | Mix]
 
 
-class _SourceRuntime(ExecutionRuntime):
-    """Keep one source's metadata under its name and expose its declared pose frames."""
-
-    def __init__(self, runtime: Runtime, name: str, meta: dict[str, Any]):
-        super().__init__(runtime)
-        self._name = name
-        self.frames = ee_frames(meta)
-
-    def set_metadata(self, name: str, value: Any) -> None:
-        if name == EE_FRAMES:
-            # TODO: Revisit this metadata merge if each pose carries its own frame.
-            self.frames = merge_compatible(self.frames, parse_ee_frames(value))
-        super().set_metadata(f'{self._name}.{name}', value)
-
-    def advance(self, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step | PolicyEnd:
-        try:
-            with telemetry.scope(self._name):
-                offered = OverlayMapping(obs, remove=withheld) if withheld else obs
-                step = run.send(select(offered, run.signature))
-        except StopIteration as end:
-            return policy_end(end)
-        if step is None:
-            raise TypeError('A source policy must yield a Step for each observation')
-        refuse_unstated_pose_commands(step.commands, self.frames.keys())
-        return step
-
-
 @dataclass(frozen=True)
 class _Turn:
     """The steps of the sources on one observation without their help fields, the help fields, and the choice of the
@@ -141,7 +112,7 @@ class Selector(Policy):
 
     Each step records the source that drives, or ``MIX`` with the mix, the outputs of each source under its name, and
     the commands of each other source as its shadow (see ``control``). The pick rule sees only the steps of sources
-    with ``shadow=True``. The selector calls the others only when the rule gives them a share (see ``docs/needs.md``).
+    with ``shadow=True``. The selector calls the others only when the rule gives them a share.
     A driver asks a helper for help with a ``Help`` in its commands. While the request waits and only drivers drive,
     the rig gets no commands, and the loop does not call a driver that pauses.
     """
@@ -165,34 +136,48 @@ class Selector(Policy):
             raise ValueError(f'A source has the name {control.NO_SOURCE!r}, which the record gives to a held step')
         self._pick = pick
 
-    def meta(self) -> dict[str, Any]:
-        return {keys.TYPE: self.TYPE, **{name: source.policy.meta() for name, source in self._sources.items()}}
+    @staticmethod
+    def _advance(name: str, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step | PolicyEnd:
+        try:
+            with telemetry.scope(name):
+                offered = OverlayMapping(obs, remove=withheld) if withheld else obs
+                step = run.send(select(offered, run.signature))
+        except StopIteration as end:
+            return policy_end(end)
+        if step is None:
+            raise TypeError('A source policy must yield a Step for each observation')
+        refuse_unstated_pose_commands(step.commands, run.signature.ee_frames.keys() if run.signature else ())
+        return step
 
     @contextmanager
     def _runs(
         self, runtime: Runtime, capabilities: Capabilities
     ) -> Iterator[tuple[Signature, Mapping[str, Callable[[Obs], Step | PolicyEnd]]]]:
         with ExitStack() as runs, ExitStack() as workers:
-            children = {}
-            frames: dict[str, EEFrame] = {}
+            children: dict[str, PolicyRun] = {}
             for name, source in self._sources.items():
-                child = workers.enter_context(closing(_SourceRuntime(runtime, name, source.policy.meta())))
+                child = workers.enter_context(closing(ExecutionRuntime(runtime)))
                 with telemetry.scope(name):
                     run = PolicyRun(source.policy.run(child, capabilities))
-                runs.callback(telemetry.scope(name)(run.close))
-                children[name] = (child, run)
-                frames = merge_compatible(frames, child.frames, EE_FRAMES)
-            if frames:
-                runtime.set_metadata(EE_FRAMES, ee_frames_entry(frames)[EE_FRAMES])
-            withheld = {name: frozenset(frames.keys() - child.frames.keys()) for name, (child, _) in children.items()}
-            signatures = {name: run.signature for name, (_, run) in children.items()}
-            for name, signature in signatures.items():
-                if signature is not None and (missing := signature.required & withheld[name]):
+                    runs.callback(telemetry.scope(name)(run.close))
+                    children[name] = run
+                    if run.signature is not None and run.signature.ee_frames:
+                        telemetry.set_static(EE_FRAMES, ee_frames_entry(run.signature.ee_frames)[EE_FRAMES])
+
+            inputs = Signature.merge(
+                capabilities, Signature(required=(OBS.TIME_NS,)), *(r.signature for r in children.values())
+            )
+            advance = {}
+            for name, run in children.items():
+                signature = run.signature
+                stated = signature.ee_frames.keys() if signature is not None else ()
+                withheld = frozenset(inputs.ee_frames.keys() - stated)
+                if signature is not None and (missing := signature.required & withheld):
                     raise UnmetNeeds(
                         f'{name} requires poses without declaring their frames: {", ".join(sorted(missing))}'
                     )
-            inputs = Signature.merge(capabilities, Signature(required=(OBS.TIME_NS,)), *signatures.values())
-            yield inputs, {name: partial(child.advance, run, withheld[name]) for name, (child, run) in children.items()}
+                advance[name] = partial(self._advance, name, run, withheld)
+            yield inputs, advance
 
     def _call(
         self,
@@ -303,6 +288,7 @@ class Selector(Policy):
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+        telemetry.set_static(keys.TYPE, self.TYPE)
         offered = capabilities.observations | {control.CONTROL_WAITING_HELP, control.CONTROL_LAST_HELP_ANSWER}
         with self._runs(runtime, Capabilities(offered)) as (signature, runs):
             owner: str | None = None

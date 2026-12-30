@@ -260,7 +260,9 @@ assigns their timing and horizon; `TrajectoryPlayer` emits the commands when due
 
 `ChangeEEFrame(EEFrame(site=site, offset=T))` converts at that boundary: observations compose forward into the policy's frame (`pose * T`), commands compose back (`pose * T⁻¹`). `T` places the checkpoint's frame relative to `site`, a site of the rig's model, so it belongs to the checkpoint and travels with it. Nothing about the rig's model crosses the wire.
 
-The codec states its frame as the `ee_frames` entry of each pose signal it converts: `{signal: {site, offset}}`. At the start of each episode the harness compares that entry with the `ee_frames` the rig states, as [the frame contract](../../drivers/roboarm/README.md) says. A policy that states no `ee_frames` gets no pose.
+`ChangeEEFrame` declares each converted pose in the [run signature](../../drivers/roboarm/README.md#declaring-pose-frames-in-a-policy). Only one component in a sequence may convert a given pose.
+
+A codec wrapped around an ordinary inference function has no preparation step. In a local stack, place `ChangeEEFrame` around a processor or declare the frame in the enclosing run's signature. For deployment, the codec publishes `ee_frames` as `{signal: {site, offset}}`, so `RemotePolicy` can read those declarations when it opens a session.
 
 A pose-reading checkpoint states its frame, also when the offset is the identity (`cfg.codecs.gripper_frame`).
 

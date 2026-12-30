@@ -74,7 +74,7 @@ from positronic.policy.control import CONTROL_LAST_HELP_ANSWER, CONTROL_SOURCE, 
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor
-from positronic.policy.harness import Harness, Rollout
+from positronic.policy.harness import Harness, Rollout, policy_label
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
 from positronic.policy.keys import ANSWER, END
 from positronic.policy.processors import EndOnField, HoldLatestCommands
@@ -713,8 +713,8 @@ def _readied_run(
     return run
 
 
-def test_the_meta_of_a_remote_policy_before_a_run_opens_no_session(service, socket_path):
-    assert _policy(socket_path, operator_position='BACK').meta() == {policy_keys.TYPE: 'remote'}
+def test_naming_a_remote_policy_before_a_run_opens_no_session(service: TeleopService, socket_path: Path):
+    assert policy_label(_policy(socket_path, operator_position='BACK')) == 'remote'
     assert service.phase is Phase.IDLE
 
 

@@ -9,7 +9,6 @@ from collections.abc import Callable
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from concurrent.futures import Executor as WorkerExecutor
 from contextvars import ContextVar
-from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -198,9 +197,6 @@ class ExecutionRuntime(Runtime):
         self._workers = ThreadPoolExecutor(max_workers=max_in_flight, thread_name_prefix='policy-fn')
         self._closed = False
 
-    def set_metadata(self, name: str, value: Any) -> None:
-        self._runtime.set_metadata(name, value)
-
     def has_ready_answers(self) -> bool:
         return self._runtime.has_ready_answers()
 
@@ -281,14 +277,6 @@ class Executor(Runtime):
         self._closed = False
         self._execution = ExecutionRuntime(self, max_in_flight=max_in_flight)
         self._answers: set[_UnchargedAnswer[Any]] = set()
-        self._metadata: dict[str, Any] = {}
-
-    def set_metadata(self, name: str, value: Any) -> None:
-        self._metadata[name] = deepcopy(value)
-
-    def metadata_snapshot(self) -> dict[str, Any]:
-        """Return an independent copy of the episode metadata."""
-        return deepcopy(self._metadata)
 
     def start_tick(self) -> dict[str, int]:
         """Return the decision time and zero-based tick from one clock read. Equal times share a tick."""

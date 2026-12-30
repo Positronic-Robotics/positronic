@@ -88,10 +88,9 @@ class SelectObservationFields(Codec):
         return Capabilities(frozenset(name for name, source in self._mapping.items() if source in parent.observations))
 
     def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
-        required = self._mapping.keys() - self._optional
-        if child is not None:
-            required.update(child.required)
-        return Signature(required={self._mapping[name] for name in required}, optional=self._mapping.values())
+        own = Signature(self._mapping.keys() - self._optional, self._optional)
+        requested = Signature.merge(self.capabilities(parent), own, child)
+        return Signature.remap(requested, self._mapping)
 
     def encode(self, data: Obs) -> dict[str, Any]:
         return {
@@ -289,7 +288,15 @@ class PackFields(Codec):
     def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
         if self._encode_layout is None:
             return child
-        return Signature(self._required, optional=parent.observations if self._packs_all else ())
+        optional = parent.observations if self._packs_all else ()
+        if child is None or not child.ee_frames:
+            return Signature(self._required, optional)
+        sources = {
+            name: path[0]
+            for name, path in self._encode_layout.items()
+            if isinstance(path, list) and len(path) == 1 and isinstance(path[0], str)
+        }
+        return Signature(self._required, optional, Signature.remap(child, sources).ee_frames)
 
     def encode(self, data: Any) -> Any:
         if self._encode_layout is None:
@@ -340,13 +347,14 @@ class RenameObservationFields(Codec):
         optional = []
         for source in parent.observations:
             target = self._mapping.get(source, source)
-            if target in child.required:
+            if target in child.required or target in child.ee_frames:
                 if target in sources:
-                    raise UnmetNeeds(f'Multiple observation fields map to required input {target!r}')
+                    raise UnmetNeeds(f'Multiple observation fields map to input {target!r}')
                 sources[target] = source
-            elif target in child.optional:
+            if target in child.optional:
                 optional.append(source)
-        return Signature(required=sources.values(), optional=optional)
+        upstream = Signature.remap(child, sources)
+        return Signature(upstream.required, optional, upstream.ee_frames)
 
     def encode(self, data: Obs) -> dict[str, Any]:
         renamed: dict[str, Any] = {}
