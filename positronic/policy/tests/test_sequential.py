@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import threading
+from collections.abc import Callable
 from contextlib import closing, nullcontext
 
 import numpy as np
@@ -13,11 +14,31 @@ from positronic import keys, telemetry, telemetry_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.eval import InferenceCharge
 from positronic.geom import Transform3D
-from positronic.policy.base import Policy, PolicyEnd, Signature, Step, prepare
-from positronic.policy.codecs import ChangeEEFrame, Codec, Metadata, ResizeMode, TransformImages
+from positronic.policy import keys as policy_keys
+from positronic.policy.base import (
+    Capabilities,
+    Commands,
+    Obs,
+    Policy,
+    PolicyEnd,
+    Processor,
+    Runtime,
+    Signature,
+    Step,
+    prepare,
+)
+from positronic.policy.codecs import (
+    ChangeEEFrame,
+    Codec,
+    Metadata,
+    RenameObservationFields,
+    ResizeMode,
+    SelectObservationFields,
+    TransformImages,
+)
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.needs import Needs, needs_entry, stated_needs
-from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
+from positronic.policy.processors import ChunkedSchedule, Periodic, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 from positronic.policy.spec import from_spec
 
@@ -80,7 +101,7 @@ def test_codec_work_is_inside_submit(nested):
         Sequential(ThreadCodec(), TransformImages(640, 640, mode=ResizeMode.BOUND)) if nested else ThreadCodec()
     )
     stack = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10), conversion)
-    with prepare(stack.run(runtime, lambda obs: [{'value': obs['encoded']}])) as run, closing(runtime):
+    with prepare(stack.run(runtime, Capabilities(), lambda obs: [{'value': obs['encoded']}])) as run, closing(runtime):
         first = run.send(runtime.start_tick())
         assert isinstance(first, Step)
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
@@ -121,7 +142,7 @@ def test_sequence_preserves_normal_processor_completion_and_its_return(with_code
     closed = []
 
     class Finite(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             try:
                 yield
                 yield Step({'value': 1}, 123)
@@ -134,7 +155,7 @@ def test_sequence_preserves_normal_processor_completion_and_its_return(with_code
     )
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.timings_to(lambda *_: None) if timed else nullcontext():
-        with prepare(stack.run(runtime)) as run, closing(runtime):
+        with prepare(stack.run(runtime, Capabilities())) as run, closing(runtime):
             assert run.send({}) == Step({'value': 1}, 123)
             with pytest.raises(StopIteration) as end:
                 run.send({})
@@ -180,7 +201,7 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
 
     class Forward(Policy):
         @telemetry.instrument(profile=telemetry.Level.STEP)
-        def run(self, runtime, infer):
+        def run(self, runtime, capabilities: Capabilities, infer: Callable[[Obs], Commands]):
             obs = yield
             try:
                 while True:
@@ -197,7 +218,7 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
     assert stack.meta() == {'codec.outer': 2, 'codec.inner': 3}
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'mixed-stack'):
-        with prepare(stack.run(runtime, infer)) as run, closing(runtime):
+        with prepare(stack.run(runtime, Capabilities(), infer)) as run, closing(runtime):
             assert run.send({'value': 1}) == Step({'value': 11}, 123, outputs=outputs)
             assert events == ['outer.encode', 'processor', 'inner.encode', 'infer', 'inner.decode', 'outer.decode']
             with telemetry.span('between_calls'):
@@ -225,7 +246,7 @@ def test_generator_forwards_signature_exceptions_and_close(finish: str, timed: b
 
     class Recover(Policy):
         @telemetry.instrument(profile=telemetry.Level.STEP)
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             try:
                 yield signature
                 try:
@@ -239,7 +260,7 @@ def test_generator_forwards_signature_exceptions_and_close(finish: str, timed: b
     policy = Sequential(Recover()) if wrapped else Recover()
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.timings_to(lambda *_: None) if timed else nullcontext():
-        with prepare(policy.run(runtime)) as run, closing(runtime):
+        with prepare(policy.run(runtime, Capabilities())) as run, closing(runtime):
             assert run.signature is signature
             if finish != 'close':
                 assert run.send({}) == Step({}, 1)
@@ -252,3 +273,97 @@ def test_generator_forwards_signature_exceptions_and_close(finish: str, timed: b
                     with pytest.raises(RuntimeError, match='failed'):
                         run.throw(RuntimeError('failed'))
     assert closed == [True]
+
+
+def test_parent_offers_names_before_starting_a_child_and_owns_its_lifetime():
+    events = []
+    signature = Signature(required=(keys.GRIP,))
+
+    class Parent(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities, child: Policy):
+            assert isinstance(child, Processor)
+            events.append('parent')
+            offered = Capabilities(capabilities.observations | {keys.GRIP})
+            with prepare(child.run(runtime, offered)) as inner:
+                assert inner.signature == signature
+                yield Signature()
+                return (yield from inner.delegate({keys.GRIP: 1}))[0]
+
+    class Child(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities, infer: Callable[[Obs], Commands]):
+            events.append(capabilities.observations)
+            try:
+                obs = yield signature
+                yield Step(infer(obs), 1)
+                return PolicyEnd.COMPLETE
+            finally:
+                events.append('closed')
+
+    stack = Sequential(Parent(), Child())
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with prepare(stack.run(runtime, Capabilities(frozenset({keys.JOINTS})), dict)) as run:
+            assert events == ['parent', {keys.JOINTS, keys.GRIP}]
+            assert run.signature == Signature()
+            assert run.send({}) == Step({keys.GRIP: 1}, 1)
+        assert events[-1] == 'closed'
+
+
+def test_parallel_codec_offers_only_possible_outputs_after_renaming():
+    class Consumer(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            assert capabilities.observations == {'position', 'gripper'}
+            obs = yield
+            yield Step({}, 1, outputs=obs)
+            return PolicyEnd.COMPLETE
+
+    fields = SelectObservationFields({'position': keys.JOINTS, 'camera': keys.WRIST_IMAGE}, optional=('camera',))
+    grip = SelectObservationFields({'grip': keys.GRIP}) | RenameObservationFields({'grip': 'gripper'})
+    stack = Sequential(fields & grip, Consumer())
+    capabilities = Capabilities(frozenset({keys.JOINTS, keys.GRIP, keys.TASK}))
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with prepare(stack.run(runtime, capabilities)) as run:
+            assert run.send({keys.JOINTS: 1, keys.GRIP: 2}).outputs == {'position': 1, 'gripper': 2}
+
+
+def test_a_child_can_choose_a_generated_field_before_the_first_sample():
+    offered = Capabilities(frozenset({keys.GRIP, *policy_keys.OBS.TIME_KEYS}))
+
+    class Consumer(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            assert capabilities.observations == offered.observations | {
+                policy_keys.SAMPLE_INDEX,
+                'sampled_at',
+                'remaining',
+                policy_keys.REPLAN_NOW,
+            }
+            field = 'sampled_at' if 'sampled_at' in capabilities.observations else policy_keys.OBS.TIME_NS
+            obs = yield Signature(required=(field,))
+            yield Step({}, 1, outputs={field: obs[field]})
+            return PolicyEnd.COMPLETE
+
+    stack = Sequential(
+        TrajectoryPlayer(plan_key='remaining', replan_on_error=True),
+        Periodic(10, obs_time_key='sampled_at'),
+        Consumer(),
+    )
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with prepare(stack.run(runtime, offered)) as run:
+            assert run.send(runtime.start_tick()).outputs == {'sampled_at': 0}
+
+
+def test_a_parent_can_decline_to_start_its_child():
+    class Stop(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities, child: Policy):
+            yield Signature()
+            return PolicyEnd.GIVE_UP
+
+    class Unavailable(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            pytest.fail('A child must not start until its parent asks for it')
+            yield
+
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with prepare(Sequential(Stop(), Unavailable()).run(runtime, Capabilities())) as run:
+            with pytest.raises(StopIteration) as end:
+                run.send({})
+            assert end.value.value is PolicyEnd.GIVE_UP

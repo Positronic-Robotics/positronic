@@ -1,5 +1,6 @@
 from .base import (
     Answer,
+    Capabilities,
     Obs,
     Policy,
     PolicyEnd,
@@ -32,6 +33,7 @@ __all__ = [
     'Step',
     'prepare',
     'Answer',
+    'Capabilities',
     'Obs',
     'Sample',
     'Codec',

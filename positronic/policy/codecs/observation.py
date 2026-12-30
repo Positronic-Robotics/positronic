@@ -12,7 +12,7 @@ from positronic import keys
 from positronic.dataset import Signal, transforms
 from positronic.dataset.episode import Episode
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Get, Identity
-from positronic.policy.base import Obs, Sample
+from positronic.policy.base import Capabilities, Obs, Sample
 
 from .base import Codec
 from .metadata import LEROBOT_FEATURES, lerobot_vector
@@ -52,6 +52,9 @@ class _SampleValues(Mapping[str, Any]):
 class UnpackSamples(Codec):
     """Expose top-level sample values. Plain fields and commands pass through unchanged."""
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
     def encode(self, data: Obs) -> Obs:
         return _SampleValues(data)
 
@@ -76,6 +79,9 @@ class SelectObservationFields(Codec):
         unknown = set(self._optional) - self._mapping.keys()
         if unknown:
             raise ValueError(f'optional names fields that are not in mapping: {sorted(unknown)}')
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return Capabilities(frozenset(name for name, source in self._mapping.items() if source in parent.observations))
 
     def encode(self, data: Obs) -> dict[str, Any]:
         return {
@@ -123,6 +129,9 @@ class ChangesOnly(Codec):
                 resolved[field] = _FIELD_COMPARATORS[name]
             args['comparators'] = resolved
         return cls(**args)
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
 
     def encode(self, data: Obs) -> dict[str, Any]:
         encoded = dict(data)
@@ -250,6 +259,9 @@ class PackFields(Codec):
                 result[name] = PackFields._reshape(value, dimensions, name)
         return result
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent if self._encode_layout is None else Capabilities(frozenset(self._encode_layout))
+
     def encode(self, data: Any) -> Any:
         if self._encode_layout is None:
             return data
@@ -288,6 +300,9 @@ class RenameObservationFields(Codec):
 
     def __init__(self, mapping: dict[str, str]):
         self._mapping = dict(mapping)
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return Capabilities(frozenset(self._mapping.get(name, name) for name in parent.observations))
 
     def encode(self, data: Obs) -> dict[str, Any]:
         renamed: dict[str, Any] = {}
@@ -354,6 +369,12 @@ class StateObservationCodec(Codec):
         signals = [episode[k] for k in state_features]
         timeline = recording_timeline({name for signal in signals for name in signal.timelines})
         return transforms.concat(*signals, dtype=np.float32, timelines=(timeline,))
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        names = {name for name, features in self._state.items() if features.keys() <= parent.observations}
+        if keys.TASK in parent.observations:
+            names.add(self._task_field)
+        return Capabilities(frozenset(names))
 
     def encode(self, data: Obs) -> dict[str, Any]:
         obs: dict[str, Any] = {}

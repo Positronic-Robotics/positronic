@@ -14,7 +14,7 @@ from positronic.dataset.episode import Episode
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.episode import Derive, Get
 from positronic.drivers.roboarm.ik import SOLVERS
-from positronic.policy.base import Obs
+from positronic.policy.base import Capabilities, Obs
 from positronic.policy.codecs import (
     ACTION,
     GR00T_MODALITY,
@@ -112,6 +112,18 @@ class DreamZeroObservationCodec(Codec):
         if frame.ndim == 4:
             return np.stack([image.resize_with_pad_per_frame(w, h, image.Resample.BILINEAR, f) for f in frame])
         return image.resize_with_pad_per_frame(w, h, image.Resample.BILINEAR, frame)
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        names = {
+            roboarena.JOINT_POSITION,
+            roboarena.GRIPPER_POSITION,
+            roboarena.WRIST_IMAGE,
+            roboarena.exterior_image(0),
+            roboarena.exterior_image(1),
+        }
+        if keys.TASK in parent.observations:
+            names.add(roboarena.PROMPT)
+        return Capabilities(frozenset(names))
 
     def encode(self, inputs: Obs) -> dict[str, Any]:
         joint_pos = np.asarray(inputs[keys.JOINTS], dtype=np.float32).reshape(-1)

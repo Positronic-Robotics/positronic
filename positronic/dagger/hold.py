@@ -26,7 +26,7 @@ from positronic.drivers.roboarm.command import (
     JointPosition,
 )
 from positronic.policy import control
-from positronic.policy.base import Commands, Policy, PolicyGenerator, Runtime, Step, prepare
+from positronic.policy.base import Capabilities, Commands, Policy, PolicyGenerator, Runtime, Step, prepare
 from positronic.policy.codecs import UnpackSamples
 from positronic.utils.lazy import OverlayMapping
 
@@ -105,7 +105,12 @@ class _Hold:
     command that the owner sent during the hold on each channel. The rig checks all of them again on release."""
 
     def __init__(self, channels: Collection[str], step_limits: Mapping[str | None, StepLimit]):
-        self._channels = channels
+        self._grips: dict[str, tuple[str, str]] = {}
+        for channel in channels:
+            base, _, name = channel.partition('.')
+            if base == keys.TARGET_GRIP:
+                arm = name or None
+                self._grips[keys.arm_channel(control.CONTROL_GRIP, arm)] = channel, keys.arm_channel(keys.GRIP, arm)
         self._step_limits = step_limits
         self._limited = {
             keys.arm_channel(base, arm) for arm in step_limits for base in (keys.ROBOT_COMMAND, keys.TARGET_GRIP)
@@ -123,17 +128,18 @@ class _Hold:
         # The log has the over-limit cause of the hold
         self._hold_logged = False
 
+    def offered(self, capabilities: Capabilities) -> Capabilities:
+        feedback = {name for name, (_, measured) in self._grips.items() if measured in capabilities.observations}
+        return Capabilities(capabilities.observations | feedback)
+
     def grips(self, obs: Mapping[str, Any]) -> dict[str, float]:
         """The ``CONTROL_GRIP`` of each arm with a grip command channel and a grip in ``obs``: the grip command that the
         rig got last, or the measured grip before the first one."""
-        grips = {}
-        for channel in self._channels:
-            base, _, name = channel.partition('.')
-            arm = name or None
-            measured = keys.arm_channel(keys.GRIP, arm)
-            if base == keys.TARGET_GRIP and measured in obs:
-                grips[keys.arm_channel(control.CONTROL_GRIP, arm)] = float(self._sent.get(channel, obs[measured]))
-        return grips
+        return {
+            name: float(self._sent.get(channel, obs[measured]))
+            for name, (channel, measured) in self._grips.items()
+            if measured in obs
+        }
 
     def _over_limit(self, targets: Commands, obs: Mapping[str, Any]) -> str | None:
         limits = self._step_limits.items()
@@ -213,10 +219,10 @@ class SwitchHold(Policy):
         return self._policy.meta()
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         hold = _Hold(self._channels, self._step_limits)
         unpack = UnpackSamples()
-        with prepare(self._policy.run(runtime)) as run:
+        with prepare(self._policy.run(runtime, hold.offered(capabilities))) as run:
             obs = yield run.signature
             while True:
                 values = unpack.encode(obs)

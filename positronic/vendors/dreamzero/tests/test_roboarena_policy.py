@@ -23,7 +23,7 @@ from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.eval import InferenceCharge
 from positronic.offboard.client import Reply
 from positronic.offboard.roboarena import RoboarenaClient
-from positronic.policy.base import Sample
+from positronic.policy.base import Capabilities, Sample
 from positronic.policy.codecs import ACTION
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus, _UnchargedAnswer
@@ -419,7 +419,7 @@ class TestTheWire:
             policy = roboarena_policy.RoboarenaPolicy(address, connect_deadline=CONNECT_DEADLINE_S)
             started = time.monotonic()
             with pytest.raises(ConnectRefused):
-                next(policy.run(Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)))
+                next(policy.run(Executor(Clock(), simulated=True, charge=InferenceCharge.NONE), Capabilities()))
 
         assert time.monotonic() - started < CONNECT_DEADLINE_S + DEADLINE_SLACK_S
 
@@ -457,7 +457,7 @@ class TestTheWire:
         with patch('positronic_wire.roboarena.connect', side_effect=sockets):
             for _ in range(2):
                 with pytest.raises(StopRun):
-                    next(policy.run(Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)))
+                    next(policy.run(Executor(Clock(), simulated=True, charge=InferenceCharge.NONE), Capabilities()))
 
         assert [config[wire.RESOLUTION] for config in built] == [[180, 320], [144, 256]]
 
