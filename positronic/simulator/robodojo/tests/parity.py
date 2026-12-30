@@ -44,6 +44,7 @@ from positronic.policy.keys import OBS
 from positronic.simulator.env_server.launcher import PYTHONPATH_ENV, ensure_venv, serve_subprocess, uv_pip_install
 from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo import launcher
+from positronic.simulator.robodojo.adapter import EVAL_LAYOUT_ATTEMPTS
 from positronic.simulator.robodojo.tests import parity_record
 
 # The joints of each X5 arm, as ``demo_policy`` sets them.
@@ -71,7 +72,10 @@ demo_policy = cfn.Config(DemoPolicy)
 
 @dataclass(frozen=True)
 class EpisodeResult:
-    """One episode of a layout, as one side ran it. A layout unstable at the reset has no actions and no poses."""
+    """One episode of a layout, as one side ran it. A layout unstable at the reset has no actions and no poses.
+
+    ``unstable`` is true when RoboDojo found the layout unstable at least once, also when a later attempt passed.
+    """
 
     layout: int
     unstable: bool
@@ -204,7 +208,9 @@ def read_positronic(dataset: Path) -> list[EpisodeResult]:
     for episode in LocalDataset(dataset):
         static, signals = episode.static, episode.signals
         layout = int(static[robodojo_keys.LAYOUT])
-        if static.get(eval_keys.FAULT) == robodojo_keys.FAULT_UNSTABLE_LAYOUT:
+        # RoboDojo's own eval gives an unstable layout no second attempt.
+        first_unstable = static[EVAL_LAYOUT_ATTEMPTS] > 1
+        if first_unstable or static.get(eval_keys.FAULT) == robodojo_keys.FAULT_UNSTABLE_LAYOUT:
             episodes.append(EpisodeResult(layout, unstable=True))
             continue
         success = bool(static.get(eval_keys.SUCCESS, False))
@@ -252,7 +258,8 @@ def compare(
 ) -> Iterator[str]:
     """Each difference between the two sides, as a line of text."""
     by_layout = {e.layout: e for e in ours}
-    if missing := sorted({e.layout for e in native} - by_layout.keys()):
+    # A sweep leaves out a layout that is unstable each time.
+    if missing := sorted({e.layout for e in native if not e.unstable} - by_layout.keys()):
         yield f'positronic ran no episode of the layouts {missing}'
     for n in native:
         if (p := by_layout.get(n.layout)) is None:

@@ -63,12 +63,15 @@ class RobodojoEnv(EnvProtocol):
 
     ``eval_env`` builds RoboDojo's ``EvalEnv`` for a task and a layout set. The env builds one when a reset names
     another task or layout set than the env it holds. ``unstable_layout`` is the exception of RoboDojo's stability
-    check. A layout that fails the check ends its episode at the first step with ``keys.FAULT_UNSTABLE_LAYOUT``. An
-    episode that RoboDojo marks unstable after a step ends with the same fault.
+    check. The env resets a layout that fails the check again, up to ``_LAYOUT_ATTEMPTS`` attempts. A layout that fails
+    each attempt ends its episode at the first step with ``keys.FAULT_UNSTABLE_LAYOUT``. An episode that RoboDojo marks
+    unstable after a step ends with the same fault.
     """
 
     # The slot of the one episode that the env runs, as RoboDojo indexes its envs.
     _ENV = 0
+    # The most resets of one layout. The check can fail a layout in one reset and pass it in the next.
+    _LAYOUT_ATTEMPTS = 3
     # The fields of the result of RoboDojo's IK, and its status for a solution.
     _IK_STATUS, _IK_SOLVED, _IK_JOINTS = 'status', 'Success', 'joint_value'
 
@@ -79,6 +82,7 @@ class RobodojoEnv(EnvProtocol):
         self._key: tuple[str, int] | None = None
         self._native: Any = None
         self._fault: str | None = None
+        self._attempts = 0
         self._grips = self._open_grips()
 
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
@@ -226,22 +230,32 @@ class RobodojoEnv(EnvProtocol):
             mounts[signal] = protocol.mount(root[:3] - origin, root[3:7])
         return {protocol.MOUNTS: mounts}
 
+    def _stable_reset(self, native: Any, layout: int) -> bool:
+        """Reset ``native`` to ``layout`` until RoboDojo finds it stable. False when each attempt fails."""
+        for attempt in range(1, self._LAYOUT_ATTEMPTS + 1):
+            self._attempts = attempt
+            # RoboDojo's eval closes the env after each episode, and the next reset launches the scene again.
+            if native.sim is not None:
+                native.close()
+            try:
+                native.reset(seed=[layout])
+            except self._unstable_layout:
+                logger.warning(f'layout {layout} is unstable in attempt {attempt} of {self._LAYOUT_ATTEMPTS}')
+            else:
+                return True
+        return False
+
     @telemetry.traced(telemetry.SPAN_ENV_RESET)
     def reset(self, token: dict[str, Any], draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         # The key of the text that the layout draws, in a RoboDojo observation.
         instruction = 'instruction'
         native = self._native_env(token[keys.TOKEN_TASK], int(token[keys.TOKEN_LAYOUT_SET]))
-        # RoboDojo's eval closes the env after each episode, and the next reset launches the scene again.
-        if native.sim is not None:
-            native.close()
         self._fault = None
         self._grips = self._open_grips()
-        try:
-            native.reset(seed=[int(draws[self._ENV][keys.DRAW_LAYOUT])])
-        except self._unstable_layout:
-            self._fault = keys.FAULT_UNSTABLE_LAYOUT
-        else:
+        if self._stable_reset(native, int(draws[self._ENV][keys.DRAW_LAYOUT])):
             self._start_episode(native)
+        else:
+            self._fault = keys.FAULT_UNSTABLE_LAYOUT
         obs = native.get_obs_batch(env_idx_list=[self._ENV])[0]
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: self._observe(obs), protocol.FRAME_GOAL: obs[instruction]}],
@@ -349,6 +363,7 @@ class RobodojoEnv(EnvProtocol):
             protocol.FRAME_OBS: self._observe(native.get_obs_batch(env_idx_list=[self._ENV])[0]),
             protocol.FRAME_DONE: ended,
             protocol.FRAME_SUCCESS: ended and self._fault is None and bool(native.success[self._ENV]),
+            keys.LAYOUT_ATTEMPTS: self._attempts,
         }
         if self._fault is not None:
             slot[protocol.FRAME_FAULT] = self._fault

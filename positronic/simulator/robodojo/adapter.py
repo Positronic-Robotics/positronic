@@ -22,6 +22,9 @@ CAMERAS = {
     keys.WRIST_RIGHT_IMAGE: robodojo_keys.RIGHT_WRIST_CAMERA,
 }
 
+# The attempts of the reset of an episode, in its statics. A count above 1 marks a layout that RoboDojo found unstable.
+EVAL_LAYOUT_ATTEMPTS = f'{eval_keys.NAMESPACE}.{robodojo_keys.LAYOUT_ATTEMPTS}'
+
 
 class RobodojoAdapter(WireCommandAdapter):
     def __init__(self, camera_dict: dict[str, str]):
@@ -35,7 +38,6 @@ class RobodojoAdapter(WireCommandAdapter):
                 robodojo_keys.STEP_LIMIT: record[robodojo_keys.RECORD_STEP_LIMIT],
                 robodojo_keys.EVAL_NUMS: record[robodojo_keys.RECORD_EVAL_NUMS],
                 robodojo_keys.CONTROL_DT: record[robodojo_keys.RECORD_CONTROL_DT],
-                robodojo_keys.LAYOUTS: record[robodojo_keys.RECORD_LAYOUTS],
             }
             for record in records
         ]
@@ -68,7 +70,10 @@ class RobodojoAdapter(WireCommandAdapter):
         # ``success`` is RoboDojo's verdict. A fault adds its value beside the verdict.
         if not result[protocol.FRAME_DONE]:
             return None
-        payload = {eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS])}
+        payload = {
+            eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS]),
+            EVAL_LAYOUT_ATTEMPTS: result[robodojo_keys.LAYOUT_ATTEMPTS],
+        }
         if protocol.FRAME_FAULT in result:
             payload[eval_keys.FAULT] = result[protocol.FRAME_FAULT]
         return payload
