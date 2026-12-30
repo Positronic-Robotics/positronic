@@ -782,7 +782,7 @@ class _HeadsetPages:
         for emitter, receiver in (
             (self._served.controller_positions, bridge.controller_positions),
             (self._served.buttons, bridge.buttons),
-            (bridge.keeps_viewers, self._served.keeps_viewers),
+            (bridge.viewer_hold, self._served.viewer_hold),
         ):
             sender, reader = world.local_pipe()
             emitter._bind(sender, clock=SystemClock())
@@ -793,9 +793,6 @@ class _HeadsetPages:
 
     def connect(self) -> webxr._ControllerStream:
         return webxr._ControllerStream(self._served, self._control)
-
-    def disconnect(self, page: webxr._ControllerStream) -> None:
-        self._control.release(page)
 
     def message(self, buttons: ControllerButtons, x: float = 0.0) -> dict:
         """A message of the right controller, ``x`` metres from ``HAND`` along the x axis. The page shows the current
@@ -833,7 +830,7 @@ def test_a_page_that_takes_control_drives_no_arm_until_its_own_press_of_a(
     assert ACTION in connection.frame(FRAME_REQUEST)
     # Two presses that no frame applied yet
     pages.poll(first, pages.message(_buttons(presses={Button.A: 3})))
-    pages.disconnect(first)
+    first.close()
     if release_read:
         pages.poll()
     second = pages.connect()
@@ -860,7 +857,7 @@ def test_an_open_page_gets_no_control_when_the_holder_disconnects_in_a_trial_and
     pages.poll(holder, pages.message(_buttons()))
     pages.poll(holder, pages.message(_buttons(presses={Button.A: 1})))
     assert ACTION in connection.frame(FRAME_REQUEST)
-    pages.disconnect(holder)
+    holder.close()
     for count in range(3):
         pages.poll(viewer, pages.message(_buttons(presses={Button.A: count}), x=0.5))
         assert connection.frame(FRAME_REQUEST) == {}
@@ -871,6 +868,39 @@ def test_an_open_page_gets_no_control_when_the_holder_disconnects_in_a_trial_and
     pages.poll(again, pages.message(_buttons(presses={Button.A: 2})))
     assert ACTION in connection.frame(FRAME_REQUEST)
     connection.close()
+
+
+@pytest.mark.parametrize('settings', [{}, {'operator_position': None}], ids=['clutch', 'umi'])
+@pytest.mark.parametrize('release_read', [True, False], ids=['release_read', 'release_overwritten'])
+def test_an_open_page_gets_no_control_when_the_holder_disconnects_before_the_trial_of_its_ready_runs(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    headset_pages: _HeadsetPages,
+    settings: dict[str, None],
+    release_read: bool,
+):
+    pages, viewer, holder = headset_pages, headset_pages.connect(), headset_pages.connect()
+    connection = connect(socket_path, session_query(**settings))
+    _until_phase(service, Phase.READY_WAIT)
+    pages.poll(holder, pages.message(_buttons()))
+    # The wait for Ready needs the lock to start the trial
+    with service._changed:
+        pages.poll(holder, pages.message(_buttons(presses={Button.B: 1})))
+        assert service.phase is Phase.READY_WAIT
+        holder.close()
+        if release_read:
+            pages.poll()
+        pages.poll(viewer, pages.message(_buttons(), x=0.05))
+    connection.wait_open()
+    for count in range(3):
+        pages.poll(viewer, pages.message(_buttons(presses={Button.A: count}), x=0.05 * count))
+        assert connection.frame(FRAME_REQUEST) == {}
+    connection.close()
+    _until_cleared(service)
+    pages.poll()
+    pages.poll(viewer, pages.message(_buttons()))
+    assert service.state().tracked, 'the open page gets control after the trial'
 
 
 @pytest.mark.parametrize('paused', [False, True], ids=['model', 'paused'])
@@ -894,7 +924,7 @@ def test_a_disconnect_of_the_holder_fails_a_takeover_and_the_next_holder_starts_
             connection.frame(FRAME_REQUEST)
     assert service.state().paused is paused
     pages.poll(viewer, pages.message(_buttons(presses={Button.B: 2})))
-    pages.disconnect(holder)
+    holder.close()
     pages.poll(viewer, pages.message(_buttons(presses={Button.B: 3})))
     with pytest.raises(RuntimeError, match='Lost tracking of the right controller'):
         connection.frame(FRAME_REQUEST)

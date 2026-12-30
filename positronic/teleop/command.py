@@ -21,7 +21,7 @@ import positronic.cfg.webxr
 from positronic import geom
 from positronic.drivers.roboarm.command import ControlModeType
 from positronic.drivers.webrtc import VIEW_BUTTONS, VIEW_IMAGE
-from positronic.drivers.webxr import Frontend, SessionMode, WebXR
+from positronic.drivers.webxr import CONTROL_RELEASES, Frontend, SessionMode, ViewerHold, WebXR
 from positronic.offboard.server import socket_at
 from positronic.utils import check_finite_positive
 
@@ -137,8 +137,8 @@ class _Bridge(pimm.ControlSystem):
         self.page_state = pimm.ControlSystemEmitter(self)
         # The count of the buzzes of each controller since the service started (`TeleopService.buzzes`)
         self.buzz = pimm.ControlSystemEmitter(self)
-        # Whether a trial runs, so that an open page does not take the control that another page lost
-        self.keeps_viewers = pimm.ControlSystemEmitter(self)
+        # The `ViewerHold` of the trial, so that an open page does not take the control that another page lost
+        self.viewer_hold = pimm.ControlSystemEmitter(self)
 
     def _log_feeds(self) -> None:
         feeds = self._service.camera_feeds()
@@ -150,7 +150,7 @@ class _Bridge(pimm.ControlSystem):
         next_log = clock.now() + self.FEED_LOG_SEC
         last_view, sent_count, page_changed = -math.inf, None, False
         buzzes = None
-        running = None
+        releases, viewer_hold = 0, None
         while not should_stop.value:
             if clock.now() >= next_log:
                 next_log = clock.now() + self.FEED_LOG_SEC
@@ -159,6 +159,7 @@ class _Bridge(pimm.ControlSystem):
             if positions is not None:
                 buttons = self.buttons.read()
                 self._service.take_sample(positions.data, {} if buttons is None else buttons.data)
+                releases = positions.time.get(CONTROL_RELEASES, 0)
             controls = pimm.read_updated(self.controls)
             if controls is not None:
                 self._service.take_controls(controls.data)
@@ -180,9 +181,9 @@ class _Bridge(pimm.ControlSystem):
             if (counts := self._service.buzzes()) != buzzes:
                 buzzes = counts
                 self.buzz.emit(counts)
-            if (runs := self._service.phase is Phase.RUNNING) != running:
-                running = runs
-                self.keeps_viewers.emit(runs)
+            if (hold := ViewerHold(self._service.has_ready_trial, releases)) != viewer_hold:
+                viewer_hold = hold
+                self.viewer_hold.emit(hold)
             image_count = self._service.shown_image_count()
             now = clock.now()
             changed = image_count != sent_count or page_changed
@@ -532,7 +533,7 @@ def serve(
             world.connect(bridge.view, webxr.frame)
             world.connect(bridge.page_state, webxr.page_state)
             world.connect(bridge.buzz, webxr.buzz)
-            world.connect(bridge.keeps_viewers, webxr.keeps_viewers)
+            world.connect(bridge.viewer_hold, webxr.viewer_hold)
         logger.info('The teleop service serves on %s. Its window is %s', service.served_address, window.url)
         if open_window:
             webbrowser.open(window.url)

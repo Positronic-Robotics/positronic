@@ -18,6 +18,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 from collections.abc import AsyncIterator, Callable, Iterator
@@ -398,7 +399,11 @@ def test_one_phone_controls_until_it_disconnects_and_sends_a_release(
     assert buttons.emitted[3][1][webxr.RIGHT].losses == 1
 
 
-def test_another_headset_page_takes_control_after_the_silence_limit_of_the_server(world: pimm.World):
+def test_another_headset_page_takes_control_after_the_silence_limit_of_the_server(
+    world: pimm.World, monkeypatch: pytest.MonkeyPatch
+):
+    clock = _ManualClock()
+    monkeypatch.setattr(webxr, '_PageControl', functools.partial(webxr._PageControl, clock=clock))
     served = WebXR(port=0, use_https=False, pairing_key=_KEY, holder_silence_limit=0.05)
     positions = RecordingEmitter()
     served.controller_positions._bind(positions, clock=world.clock)
@@ -412,6 +417,7 @@ def test_another_headset_page_takes_control_after_the_silence_limit_of_the_serve
                 assert time.monotonic() < deadline, 'the other page did not take control'
                 time.sleep(0.02)
                 if positions.emitted:
+                    clock.now = 0.06
                     other.send(_sample(2.0))
     assert _xs(positions)[:3] == [1.0, None, 2.0]
 
@@ -1072,15 +1078,14 @@ def test_a_press_right_after_a_slow_stretch_that_is_not_stale_counts(world):
 
 def test_a_press_at_the_end_of_a_long_connection_counts_while_the_page_clock_runs_slow():
     # The page sends once each second for 3 hours, and its clock runs 100 ppm slow: the delay grows by 1080 ms
-    presses = webxr._ConnectionPresses(stale_limit=0.5)
+    delay, presses = webxr._ConnectionDelay(stale_limit=0.5), webxr._HolderPresses()
     received = np.arange(3 * 3600 + 1) * 1000.0
     sent = received * (1 - 100e-6) - 1e9
     counts = [0] * (len(received) - 1) + [1]
     seen = []
     for count, sent_ms, received_ms in zip(counts, sent, received, strict=True):
         state = webxr.ControllerButtons((0.0,) * 6, (0, 0, 0, 0, count, 0))
-        counted, _ = presses.counted({webxr.RIGHT: state}, sent_ms, received_ms)
-        right = counted[webxr.RIGHT]
+        right = presses.counted({webxr.RIGHT: state}, delay.is_stale(sent_ms, received_ms))[webxr.RIGHT]
         assert right is not None
         seen.append(right.presses[4])
     assert seen == counts
@@ -1198,12 +1203,12 @@ def test_while_viewers_are_kept_a_lost_control_goes_to_a_page_that_connects_afte
     positions = RecordingEmitter()
     served.controller_positions._bind(positions, clock=world.clock)
     served.buttons._bind(RecordingEmitter(), clock=world.clock)
-    keeps_viewers = ManualCommandReceiver[bool]()
-    served.keeps_viewers._bind(keeps_viewers)
+    viewer_hold = ManualCommandReceiver[webxr.ViewerHold]()
+    served.viewer_hold._bind(viewer_hold)
     clock = _ManualClock()
     control = webxr._PageControl(served, served.holder_silence_limit, clock)
     holder, viewer = webxr._ControllerStream(served, control), webxr._ControllerStream(served, control)
-    keeps_viewers.push(True)
+    viewer_hold.push(webxr.ViewerHold(True, 0))
     clock.now = 1.0
     holder.take_from_channel(_sample(1.0, 0.0))
     if disconnects:
@@ -1215,9 +1220,36 @@ def test_while_viewers_are_kept_a_lost_control_goes_to_a_page_that_connects_afte
     again.take_from_channel(_sample(2.0, 0.0))
     control.release(again)
     viewer.take_from_channel(_sample(-2.0, 10.0))
-    keeps_viewers.push(False)
+    viewer_hold.push(webxr.ViewerHold(False, 2))
     viewer.take_from_channel(_sample(3.0, 20.0))
     assert _xs(positions) == [1.0, None, 2.0, None, 3.0]
+
+
+@pytest.mark.parametrize('disconnects', [True, False], ids=['disconnect', 'silence'])
+def test_an_open_page_takes_a_lost_control_only_after_the_viewer_hold_has_the_release(
+    world: pimm.World, disconnects: bool
+):
+    served = WebXR(port=0)
+    positions = RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    viewer_hold = ManualCommandReceiver[webxr.ViewerHold]()
+    served.viewer_hold._bind(viewer_hold)
+    clock = _ManualClock()
+    control = webxr._PageControl(served, served.holder_silence_limit, clock)
+    holder, viewer = webxr._ControllerStream(served, control), webxr._ControllerStream(served, control)
+    viewer_hold.push(webxr.ViewerHold(False, 0))
+    clock.now = 1.0
+    holder.take_from_channel(_sample(1.0, 0.0))
+    if disconnects:
+        holder.close()
+    clock.now = 10.0
+    for sent_ms in (0.0, 10.0):
+        viewer.take_from_channel(_sample(2.0, sent_ms))
+    assert _xs(positions) == [1.0, None]
+    viewer_hold.push(webxr.ViewerHold(False, positions.emitted[-1][0][webxr.CONTROL_RELEASES]))
+    viewer.take_from_channel(_sample(3.0, 20.0))
+    assert _xs(positions) == [1.0, None, 3.0]
 
 
 def test_a_freed_control_goes_to_one_of_two_viewers(world: pimm.World):
@@ -1296,6 +1328,37 @@ def test_the_presses_and_the_losses_of_a_page_while_another_page_has_control_do_
     ]
     # Each release adds one loss
     assert seen == [(1, 0, 0), (1, 1, 0), None, (2, 0, 1), None, (3, 0, 2), (3, 1, 3)]
+
+
+@pytest.mark.parametrize('from_socket', [True, False], ids=['socket', 'channel'])
+def test_a_delayed_press_does_not_count_when_its_page_gets_control_again(world: pimm.World, from_socket: bool):
+    served = WebXR(port=0)
+    buttons = RecordingEmitter()
+    served.controller_positions._bind(RecordingEmitter(), clock=world.clock)
+    served.buttons._bind(buttons, clock=world.clock)
+    clock = _ManualClock()
+    control = webxr._PageControl(served, served.holder_silence_limit, clock)
+    delayed, other = webxr._ControllerStream(served, control), webxr._ControllerStream(served, control)
+
+    def send(page: webxr._ControllerStream, presses: int, sent_s: float) -> None:
+        state = webxr.ControllerButtons((0.0,) * 6, (0, 0, 0, 0, 0, presses))
+        message = webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: state}, sent_s * 1000)
+        if from_socket:
+            page.take_from_socket(message)
+        else:
+            page.take_from_channel(json.dumps(message))
+
+    send(delayed, 0, 0.0)
+    clock.now = 4.0
+    send(other, 0, 4.0)
+    other.close()
+    for presses, sent_s in [(0, 0.1), (0, 0.2), (1, 0.3)]:
+        clock.now += 0.01
+        send(delayed, presses, sent_s)
+    clock.now = 5.0
+    send(delayed, 2, 5.0)
+    seen = [None if (right := sample[webxr.RIGHT]) is None else right.presses[5] for _, sample in buttons.emitted]
+    assert seen == [0, None, 0, None, 0, 0, 0, 1]
 
 
 def _arrival_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -1956,6 +2019,44 @@ async def test_the_controller_channel_answers_each_message_with_the_buzz_counts_
         {webxr.BUZZ_COUNTS_FIELD: {webxr.LEFT: 3, webxr.RIGHT: 1}},
         {webxr.BUZZ_COUNTS_FIELD: {webxr.LEFT: 4, webxr.RIGHT: 1}},
     ]
+
+
+@pytest.mark.asyncio
+async def test_a_page_whose_socket_closed_has_no_control_while_its_channel_is_still_open(
+    world: pimm.World, monkeypatch: pytest.MonkeyPatch
+):
+    served = WebXR(port=0, use_https=False, pairing_key=_KEY)
+    positions = RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(RecordingEmitter(), clock=world.clock)
+    buzz = ManualCommandReceiver[dict[str, int]]()
+    served.buzz._bind(buzz)
+    buzz.push({webxr.LEFT: 0, webxr.RIGHT: 0})
+    finish, stop = threading.Event(), RTCRtpSender.stop
+
+    async def stop_late(sender: RTCRtpSender) -> None:
+        while not finish.is_set():
+            await asyncio.sleep(0.01)
+        await stop(sender)
+
+    monkeypatch.setattr(RTCRtpSender, 'stop', stop_late)
+    try:
+        with _served_webxr(webxr=served) as base:
+            async with _page_socket(base) as page, _peer_of_page(page) as (_track, _timing, controllers):
+                replies: asyncio.Queue[str] = asyncio.Queue()
+                controllers.on('message', replies.put_nowait)
+                await _open(controllers)
+                controllers.send(_sample(1.0, 10.0))
+                await asyncio.wait_for(replies.get(), 10)
+                await page.close()
+                await _emitted(positions, 2)
+                controllers.send(_sample(2.0, 20.0))
+                # The reply shows that the service got the message
+                await asyncio.wait_for(replies.get(), 10)
+                finish.set()
+    finally:
+        finish.set()
+    assert _xs(positions) == [1.0, None]
 
 
 @pytest.mark.asyncio
