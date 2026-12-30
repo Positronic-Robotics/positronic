@@ -232,7 +232,7 @@ class TestControlMap:
         release = Control.RELEASE
         controls.observe(_controls(presses={release: 0}), 0)
         old = _controls(presses={release: 1})
-        assert controls.events(old, 1, hand_back=True, unseen={release}) == []
+        assert controls.events(old, 1, hand_back=True, unseen={release: 'unseen'}) == []
         assert controls.events(old, 2, hand_back=True) == []
         new = _controls(presses={release: 2})
         assert controls.events(new, 3, hand_back=True) == [Event.HAND_BACK]

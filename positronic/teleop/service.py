@@ -16,7 +16,7 @@ import stat
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence, Set
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
@@ -234,22 +234,11 @@ class ControlMap:
         # The press counts of the previous sample. The first sample sets them, so a device that pressed before it
         # connected presses nothing.
         self._presses: Mapping[Control, int] | None = None
-        # The controls that the last sample pressed
-        self.pressed: Set[Control] = frozenset()
-        # Whether the last sample released confirm too late for a tap and too early for a hold
-        self.missed_tap = False
 
     def _new_presses(self, sample: ControlSample, now_ns: int) -> dict[Control, int]:
         """Record the state of the controls, and return the number of presses of each control since the previous
-        sample."""
-        presses = self._count_presses(sample, now_ns)
-        self.pressed, self.missed_tap = presses.keys(), False
-        return presses
-
-    def _count_presses(self, sample: ControlSample, now_ns: int) -> dict[Control, int]:
-        """Record the state of the controls, and count the presses of each control since the previous sample. A sample
-        of a device that counts again, or with a count that went down, presses nothing. A control that is down across
-        a restart of its device holds only after it goes up."""
+        sample. A sample of a device that counts again, or with a count that went down, presses nothing. A control that
+        is down across a restart of its device holds only after it goes up."""
         for control in self._down_since.keys() - sample.down:
             del self._down_since[control]
         self._used &= sample.down
@@ -312,14 +301,21 @@ class ControlMap:
         answers: bool = False,
         hand_back: bool = False,
         *,
-        unseen: Collection[Control] = (),
+        unseen: Mapping[Control, str] = MappingProxyType({}),
+        ignored: Callable[[Control, str], None] = lambda control, reason: None,
     ) -> list[Event]:
         """The events of ``sample``. An odd number of presses of the clutch since the previous sample gives one clutch
         event. An even number gives two, so control that is on turns off and on again, at the new place of the hand.
-        With ``answers``, a press of confirm or cancel answers a visible request. A press in ``unseen`` cannot answer.
-        An answer does not hold. A tap needs an observed press and release during the same takeover."""
+        With ``answers``, a press of confirm or cancel answers a visible request. A press in ``unseen``, which gives
+        the reason of each control, cannot answer. An answer does not hold. A tap needs an observed press and release
+        during the same takeover. ``ignored`` takes each press that cannot do what is on offer, with the reason, apart
+        from a clutch press."""
         since = self._down_since.get(Control.CONFIRM)
         new_presses = self._new_presses(sample, now_ns)
+        # Confirm can always start a hold for Complete.
+        for control, offered in ((Control.CONFIRM, True), (Control.CANCEL, answers), (Control.RELEASE, hand_back)):
+            if offered and control in new_presses and control in unseen:
+                ignored(control, unseen[control])
         clutches = new_presses.get(Control.CLUTCH, 0)
         events = [Event.CLUTCH] * (0 if clutches == 0 else 1 if clutches % 2 else 2)
         for control, answer in ((Control.CONFIRM, Event.YES), (Control.CANCEL, Event.NO)):
@@ -345,7 +341,7 @@ class ControlMap:
                 if now_ns - since <= self._tap_ns and (held_ms is None or held_ms * 1_000_000 <= self._tap_ns):
                     events.append(Event.HAND_BACK)
                 else:
-                    self.missed_tap = True
+                    ignored(Control.CONFIRM, 'too long for a tap, and too short for a hold')
         # A pause changes the prompt, but an uninterrupted hold still means Complete.
         if answers or (Control.CONFIRM in unseen and (since is None or Control.CONFIRM in new_presses)):
             self.cancel_confirm()
@@ -1163,19 +1159,6 @@ class TeleopService:
         name = self._trial_input.clutch_name(controller) if clutch else self._trial_input.names.get(control, control)
         self._log(f'Press of {name} ignored: {reason}')
 
-    def _log_unused(
-        self, controller: str, control_map: ControlMap, tap: Event | None, unseen: Mapping[Control, str]
-    ) -> None:
-        """Log each press of the last sample, apart from the clutch, that cannot do what its prompt offers. ``tap`` is
-        what a tap of confirm does. Hold the lock."""
-        # A press of confirm can also start a hold for Complete, so it needs the prompt with no tap on offer.
-        offered = {Control.CONFIRM: True, Control.CANCEL: tap is Event.YES, Control.RELEASE: tap is Event.HAND_BACK}
-        for control in control_map.pressed & unseen.keys():
-            if offered.get(control, False):
-                self._log_ignored(controller, control, unseen[control])
-        if control_map.missed_tap:
-            self._log_ignored(controller, Control.CONFIRM, 'too long for a tap, and too short for a hold')
-
     def _refused_clutch(
         self, controller: str, state: ControlSample, now_ns: int, unseen: Mapping[Control, str]
     ) -> str | None:
@@ -1238,9 +1221,13 @@ class TeleopService:
         elif self._phase is Phase.RUNNING:
             tap = self._confirm_tap()
             events = control_map.events(
-                state, now_ns, tap is Event.YES, hand_back=tap is Event.HAND_BACK, unseen=unseen
+                state,
+                now_ns,
+                tap is Event.YES,
+                hand_back=tap is Event.HAND_BACK,
+                unseen=unseen,
+                ignored=partial(self._log_ignored, controller),
             )
-            self._log_unused(controller, control_map, tap, unseen)
             for event in events:
                 if stop_only and event is not Event.GIVE_UP:
                     continue
