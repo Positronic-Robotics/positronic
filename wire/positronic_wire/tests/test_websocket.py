@@ -7,6 +7,8 @@ import ipaddress
 import json
 import socket
 import ssl
+import statistics
+import sys
 import tempfile
 import threading
 import time
@@ -987,20 +989,33 @@ def _upgrade_then_read(conn: socket.socket) -> None:
         pass
 
 
-def test_a_send_with_a_timeout_starts_no_thread_of_its_own(monkeypatch: pytest.MonkeyPatch):
-    started: list[threading.Thread] = []
-    start = threading.Thread.start
+def test_a_send_with_a_timeout_does_not_wait_for_a_busy_thread_of_the_process():
+    stopped = threading.Event()
 
-    def recorded_start(thread: threading.Thread) -> None:
-        started.append(thread)
-        start(thread)
+    def spin() -> None:
+        while not stopped.is_set():
+            pass
 
-    with _tcp_session(_upgrade_then_read) as connection:
-        monkeypatch.setattr(threading.Thread, 'start', recorded_start)
-        for _ in range(20):
-            connection.send(b'observation', timeout=_LONG_CLOSE_S)
-        connection.close()
-    assert len(started) <= 1
+    def timed_send(connection: wire.ClientConnection) -> float:
+        started = time.monotonic()
+        connection.send(b'observation', timeout=_LONG_CLOSE_S)
+        return time.monotonic() - started
+
+    # The time that a thread waits for the GIL while another one computes.
+    gil_wait_s = 0.02
+    default_wait_s = sys.getswitchinterval()
+    busy = threading.Thread(target=spin, daemon=True)
+    try:
+        with _tcp_session(_upgrade_then_read) as connection:
+            sys.setswitchinterval(gil_wait_s)
+            busy.start()
+            median_s = statistics.median(timed_send(connection) for _ in range(21))
+            stopped.set()
+            connection.close(timeout=_SHORT_CLOSE_S)
+    finally:
+        stopped.set()
+        sys.setswitchinterval(default_wait_s)
+    assert median_s < gil_wait_s
 
 
 def test_a_send_times_out_at_its_own_timeout_after_a_send_with_a_longer_one():
@@ -1021,4 +1036,4 @@ def test_a_connection_that_sends_nothing_after_a_timeout_stays_open_past_it():
         connection.send(b'observation', timeout=_SHORT_CLOSE_S)
         time.sleep(2 * _SHORT_CLOSE_S)
         connection.send(b'observation', timeout=_LONG_CLOSE_S)
-        connection.close()
+        connection.close(timeout=_SHORT_CLOSE_S)

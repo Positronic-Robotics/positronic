@@ -70,7 +70,8 @@ class _Deadlines:
             self._changed.notify()
 
     def _watch(self) -> None:
-        # A pass over the calls in progress, and a shutdown, which does not block. The wait releases the lock.
+        # Under the lock: a pass over one entry for each thread inside a guarded call, and a client sends from one
+        # thread. The shutdown does not block, and the wait releases the lock.
         with self._changed:
             while not self._closed:
                 now = time.monotonic()
