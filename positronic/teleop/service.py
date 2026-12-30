@@ -16,7 +16,7 @@ import stat
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence, Set
 from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
@@ -234,11 +234,22 @@ class ControlMap:
         # The press counts of the previous sample. The first sample sets them, so a device that pressed before it
         # connected presses nothing.
         self._presses: Mapping[Control, int] | None = None
+        # The controls that the last sample pressed
+        self.pressed: Set[Control] = frozenset()
+        # Whether the last sample released confirm too late for a tap and too early for a hold
+        self.missed_tap = False
 
     def _new_presses(self, sample: ControlSample, now_ns: int) -> dict[Control, int]:
         """Record the state of the controls, and return the number of presses of each control since the previous
-        sample. A sample of a device that counts again, or with a count that went down, presses nothing. A control that
-        is down across a restart of its device holds only after it goes up."""
+        sample."""
+        presses = self._count_presses(sample, now_ns)
+        self.pressed, self.missed_tap = presses.keys(), False
+        return presses
+
+    def _count_presses(self, sample: ControlSample, now_ns: int) -> dict[Control, int]:
+        """Record the state of the controls, and count the presses of each control since the previous sample. A sample
+        of a device that counts again, or with a count that went down, presses nothing. A control that is down across
+        a restart of its device holds only after it goes up."""
         for control in self._down_since.keys() - sample.down:
             del self._down_since[control]
         self._used &= sample.down
@@ -329,10 +340,12 @@ class ControlMap:
                 if count and (accepted or (since is None and new_presses.get(Control.CONFIRM, 0) <= 1)):
                     self._hand_back_press = count
             # The pending press expires here even if a short tap reaches the service late.
-            elif accepted and since is not None and now_ns - since <= self._tap_ns:
+            elif accepted and since is not None:
                 held_ms = sample.held_ms.get(Control.CONFIRM)
-                if held_ms is None or held_ms * 1_000_000 <= self._tap_ns:
+                if now_ns - since <= self._tap_ns and (held_ms is None or held_ms * 1_000_000 <= self._tap_ns):
                     events.append(Event.HAND_BACK)
+                else:
+                    self.missed_tap = True
         # A pause changes the prompt, but an uninterrupted hold still means Complete.
         if answers or (Control.CONFIRM in unseen and (since is None or Control.CONFIRM in new_presses)):
             self.cancel_confirm()
@@ -1104,26 +1117,32 @@ class TeleopService:
 
     def _take_unseen_presses(
         self, state: ControlSample, buttons: ControllerButtons | None, stop_only: bool
-    ) -> set[Control]:
-        """Block unseen presses and rearm released pedals after the station paints the prompt. Hold the lock."""
+    ) -> dict[Control, str]:
+        """Block unseen presses, each with the reason, and rearm released pedals after the station paints the prompt.
+        Hold the lock."""
         touch = None if buttons is None else buttons.touch
         if self._follows and self._phase is Phase.RUNNING and not self._frames:
-            return set(Control)
+            return dict.fromkeys(Control, 'the robot has sent no frame yet')
         self._expire_prompt(time.monotonic_ns())
         if (
             state.press_views is None or self._approval_needs_station_prompt
         ) and self._window_view != self._button_view:
-            return set(Control)
+            return dict.fromkeys(Control, f'the station window does not show the current prompt {self._button_view}')
         if state.press_views is None:
-            unseen = self._pedal_unseen.copy()
+            unseen = dict.fromkeys(self._pedal_unseen, 'the control was down when the station window showed the prompt')
             self._pedal_unseen.intersection_update(state.down)
             return unseen
-        unseen = {control for control in state.presses if state.press_views.get(control) != self._button_view}
+        unseen = {}
+        for control in state.presses:
+            view = state.press_views.get(control)
+            if view != self._button_view:
+                saw = f'prompt {view}' if view else 'no live prompt'
+                unseen[control] = f'it saw {saw}, and prompt {self._button_view} is current'
         if touch is not None and self._confirm_tap() is Event.YES:
             after = max(self._touch_after, self._help_after)
             for control, image in ((Control.CONFIRM, touch.confirm_image), (Control.CANCEL, touch.cancel_image)):
                 if stop_only or image is None or touch.image is None or not after < image <= touch.image:
-                    unseen.add(control)
+                    unseen.setdefault(control, 'it saw no current camera image')
         return unseen
 
     def _can_ready(self, tracked: Mapping[str, ControllerButtons], lost: set[str]) -> bool:
@@ -1137,6 +1156,49 @@ class TeleopService:
             return RIGHT not in lost and RIGHT in self._sample.controls
         required = self._takeover.keys()
         return required <= tracked.keys() & self._sample.buttons.keys() and not required & lost
+
+    def _log_ignored(self, controller: str, control: Control, reason: str) -> None:
+        """Log a press of ``control`` on ``controller`` that did nothing. Hold the lock."""
+        clutch = control is Control.CLUTCH
+        name = self._trial_input.clutch_name(controller) if clutch else self._trial_input.names.get(control, control)
+        self._log(f'Press of {name} ignored: {reason}')
+
+    def _log_unused(
+        self, controller: str, control_map: ControlMap, tap: Event | None, unseen: Mapping[Control, str]
+    ) -> None:
+        """Log each press of the last sample, apart from the clutch, that cannot do what its prompt offers. ``tap`` is
+        what a tap of confirm does. Hold the lock."""
+        # A press of confirm can also start a hold for Complete, so it needs the prompt with no tap on offer.
+        offered = {Control.CONFIRM: True, Control.CANCEL: tap is Event.YES, Control.RELEASE: tap is Event.HAND_BACK}
+        for control in control_map.pressed & unseen.keys():
+            if offered.get(control, False):
+                self._log_ignored(controller, control, unseen[control])
+        if control_map.missed_tap:
+            self._log_ignored(controller, Control.CONFIRM, 'too long for a tap, and too short for a hold')
+
+    def _refused_clutch(
+        self, controller: str, state: ControlSample, now_ns: int, unseen: Mapping[Control, str]
+    ) -> str | None:
+        """Why a clutch press of ``controller`` does nothing, or None for a press that counts. Hold the lock."""
+        leaders = self._trial_input.uses_leaders
+        if self._handing_back:
+            return 'the operator hands the arms back'
+        if leaders and self._key_clutch.seconds_left(now_ns) is not None:
+            return 'the clutch key is on'
+        if leaders and Control.CLUTCH not in state.down:
+            return 'the pedal is up again'
+        if self._takeover and controller != RIGHT:
+            return 'only the right controller takes control'
+        # Two presses of the same displayed Pause must not pause and resume.
+        if self._takeover and self._clutched:
+            return 'the robot has not taken the press before it'
+        # A press can stop a moving arm with no live prompt. It cannot start one.
+        stops = (
+            not leaders
+            and controller not in self._clutched
+            and any(tracker.on and ARM_CONTROLLERS[arm] == controller for arm, tracker in self._trackers.items())
+        )
+        return None if stops else unseen.get(Control.CLUTCH)
 
     def _take_buttons(
         self,
@@ -1155,11 +1217,14 @@ class TeleopService:
         if self._phase is Phase.READY_WAIT and self._ready is None:
             # A press counted while any required controller was missing cannot start the model.
             answer = control_map.ready_answer(state, now_ns)
-            if (answer is ReadyAnswer.READY and Control.CONFIRM in unseen) or (
-                answer is ReadyAnswer.CANCELLED and Control.CANCEL in unseen
-            ):
+            if answer is None:
+                return
+            control = Control.CONFIRM if answer is ReadyAnswer.READY else Control.CANCEL
+            if control in unseen:
+                self._log_ignored(controller, control, unseen[control])
                 return
             if answer is ReadyAnswer.READY and not self._can_ready(tracked, lost):
+                self._log_ignored(controller, control, 'a controller that the takeover needs is not tracked')
                 return
             if answer is ReadyAnswer.READY:
                 if touch is None:
@@ -1172,39 +1237,22 @@ class TeleopService:
             self._ready = answer
         elif self._phase is Phase.RUNNING:
             tap = self._confirm_tap()
-            for event in control_map.events(
+            events = control_map.events(
                 state, now_ns, tap is Event.YES, hand_back=tap is Event.HAND_BACK, unseen=unseen
-            ):
+            )
+            self._log_unused(controller, control_map, tap, unseen)
+            for event in events:
                 if stop_only and event is not Event.GIVE_UP:
                     continue
-                if event is Event.CLUTCH:
-                    # Two presses of the same displayed Pause must not pause and resume.
-                    if (
-                        self._handing_back
-                        or (
-                            self._trial_input.uses_leaders
-                            and (Control.CLUTCH not in state.down or self._key_clutch.seconds_left(now_ns) is not None)
-                        )
-                        or (self._takeover and (controller != RIGHT or self._clutched))
-                    ):
-                        continue
-                    if Control.CLUTCH in unseen:
-                        # A press can stop a moving arm with no live prompt. It cannot start one.
-                        if (
-                            self._trial_input.uses_leaders
-                            or controller in self._clutched
-                            or not any(
-                                tracker.on and ARM_CONTROLLERS[arm] == controller
-                                for arm, tracker in self._trackers.items()
-                            )
-                        ):
-                            continue
+                if event is not Event.CLUTCH:
+                    self._events.append((controller, event))
+                elif (reason := self._refused_clutch(controller, state, now_ns, unseen)) is not None:
+                    self._log_ignored(controller, Control.CLUTCH, reason)
+                else:
                     # The selector chooses a single source for the whole rig.
                     sources = tuple(self._takeover) or (controller,)
                     self._clutched.update(sources)
                     self._events.extend((source, event) for source in sources)
-                else:
-                    self._events.append((controller, event))
             # The station already offers the pedal tap to cancel travel. The phone must first paint the new action.
             current = self._confirm_tap()
             if current is not tap and not (
@@ -2241,7 +2289,7 @@ class TeleopService:
     def _answer(self, events: Sequence[tuple[str, Event]], asked: WaitingHelp | None) -> dict[str, Any] | None:
         """Take the answer presses in ``events``, and return the end element when ``events`` end the trial. An answer
         counts only while ``asked`` still waits. Hold the lock."""
-        for _, event in events:
+        for controller, event in events:
             match event:
                 case Event.COMPLETE:
                     return self._end_trial(PolicyEnd.COMPLETE, 'hold B: Complete')
@@ -2251,6 +2299,9 @@ class TeleopService:
                     answer = HelpAnswer.YES if event is Event.YES else HelpAnswer.NO
                     self._press = AnswerPress(answer=answer, time=time.monotonic_ns(), n=asked.n)
                     self._log(f'Answer {answer} to the help request {asked.n}: {asked.request.reason}')
+                case Event.YES | Event.NO:
+                    control = Control.CONFIRM if event is Event.YES else Control.CANCEL
+                    self._log_ignored(controller, control, 'the help request changed before the next frame')
         return None
 
     def _sync_leaders(self, request: Mapping[str, Any]) -> None:

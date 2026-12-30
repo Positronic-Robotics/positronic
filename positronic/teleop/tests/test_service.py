@@ -85,7 +85,7 @@ from positronic.policy.tests.fakes import start_policy
 from positronic.teleop import command, protocol
 from positronic.teleop import service as service_module
 from positronic.teleop.clutch import CONTROLLER_AXES, OperatorPosition, Tracker
-from positronic.teleop.controls import Control, ControlSample
+from positronic.teleop.controls import Control, ControlSample, hand_back_tap_sec
 from positronic.teleop.leader import LINK_THREAD_NAME
 from positronic.teleop.protocol import HOLD, VIEW_SIZE, TeleopInput, session_query
 from positronic.teleop.service import (
@@ -6401,6 +6401,70 @@ def test_a_press_with_no_live_prompt_pauses_a_moving_arm_but_cannot_resume_it(
     assert connection.frame(FRAME_REQUEST)[HOLD] is True, 'A press with no prompt resumed the correction'
     press(Button.B, 5)
     assert connection.frame(FRAME_REQUEST)[HOLD] is True, 'A press with no prompt handed back'
+    connection.close()
+
+
+def _ignored_presses(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """The lines of the ignored presses since the last call."""
+    lines = [record.getMessage() for record in caplog.records if 'ignored' in record.getMessage()]
+    caplog.clear()
+    return lines
+
+
+def test_the_log_gives_the_reason_of_each_ignored_press_once(
+    service: TeleopService,
+    socket_path: Path,
+    connect: Callable[..., TeleopConnection],
+    clock: _SkippingTime,
+    caplog: pytest.LogCaptureFixture,
+):
+    caplog.set_level(logging.INFO, logger=service_module.__name__)
+    connection = connect(socket_path, session_query(takeover=True))
+    _until_phase(service, Phase.READY_WAIT)
+    _take(service, _buttons())
+
+    def take(view: int | None, a: int, b: int, down: float = 0.0) -> None:
+        sample = _buttons(b=down, presses={Button.A: a, Button.B: b})
+        _take(service, replace(sample, press_views=(view or 0,) * len(sample.values)))
+
+    def current() -> int:
+        return service.state().button_view
+
+    ready = current()
+    for _ in range(3):
+        take(None, 0, 1)
+    assert _ignored_presses(caplog) == [f'Press of B ignored: it saw no live prompt, and prompt {ready} is current']
+    take(ready, 0, 2)
+    connection.wait_open()
+    assert connection.frame(FRAME_REQUEST) == {}
+    assert _ignored_presses(caplog) == [], 'Ready counted'
+
+    model = current()
+    for _ in range(3):
+        take(ready, 1, 2)
+        assert ACTION not in connection.frame(FRAME_REQUEST)
+    assert _ignored_presses(caplog) == [f'Press of A ignored: it saw prompt {ready}, and prompt {model} is current']
+
+    take(model, 2, 2)
+    take(model, 3, 2)
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    assert _ignored_presses(caplog) == ['Press of A ignored: the robot has not taken the press before it']
+
+    control = current()
+    take(model, 3, 3)
+    assert _ignored_presses(caplog) == [f'Press of B ignored: it saw prompt {model}, and prompt {control} is current']
+
+    # The prompt is current, but B stays down past the tap limit.
+    take(control, 3, 4, down=1.0)
+    clock.skip(hand_back_tap_sec(HOLD_SEC) * 1.5)
+    take(control, 3, 4)
+    assert ACTION in connection.frame(FRAME_REQUEST)
+    assert _ignored_presses(caplog) == ['Press of B ignored: too long for a tap, and too short for a hold']
+
+    # A press with no prompt still pauses, so the service does not ignore it.
+    take(None, 4, 4)
+    assert connection.frame(FRAME_REQUEST)[HOLD] is True
+    assert _ignored_presses(caplog) == []
     connection.close()
 
 
