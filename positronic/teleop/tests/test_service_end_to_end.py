@@ -2,6 +2,7 @@ import logging
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from pathlib import Path
+from typing import Any
 
 import httpx
 import numpy as np
@@ -69,8 +70,9 @@ class _BlankRenderer:
 
 
 @pytest.mark.timeout(120)
+@pytest.mark.parametrize('params', [{}, {'image_fps': 30}], ids=['jpeg', 'jpeg-in-the-background'])
 def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(
-    socket_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    socket_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, params: dict[str, Any]
 ) -> None:
     monkeypatch.setattr('positronic.simulator.mujoco.sim.mj.Renderer', _BlankRenderer)
     # A run writes the 3 MB of `uv.lock` to its metadata, which takes 2 s of CPU time.
@@ -107,7 +109,7 @@ def test_a_person_completes_a_trial_on_mujoco_franka_through_a_remote_policy(
         headset.buttons = _buttons(b=1.0)
 
     service = TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=60.0, hold_sec=HOLD_SEC)
-    policy = _policy(socket_path, operator_position='BACK', cameras=[keys.EXTERIOR_IMAGE])
+    policy = _policy(socket_path, operator_position='BACK', cameras=[keys.EXTERIOR_IMAGE], **params)
     with service, _Headset(service) as headset, pos3.mirror(), _in_thread(teleoperate, service, headset):
         main(policy=policy, evals=[ev], output_dir=str(tmp_path))
 
