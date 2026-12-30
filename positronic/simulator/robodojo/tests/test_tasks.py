@@ -170,8 +170,8 @@ def test_the_trials_of_one_task_share_a_token_and_draw_their_own_layouts_and_see
     assert adapter.reset_token({k: v for k, v in scenes[0].items() if k not in drawn}) == first
     draws = [adapter.reset_draw(scene) for scene in scenes[:2]]
     assert draws == [
-        {robodojo_keys.DRAW_LAYOUT: 0, robodojo_keys.DRAW_SEED: 500},
-        {robodojo_keys.DRAW_LAYOUT: 1, robodojo_keys.DRAW_SEED: 501},
+        {robodojo_keys.DRAW_LAYOUT: 0, robodojo_keys.DRAW_SEED: 500, robodojo_keys.DRAW_ATTEMPT: 1},
+        {robodojo_keys.DRAW_LAYOUT: 1, robodojo_keys.DRAW_SEED: 501, robodojo_keys.DRAW_ATTEMPT: 1},
     ]
 
 
@@ -235,17 +235,20 @@ _PRIVILEGED = {
     robodojo_keys.OBJECT_POSE: {'.block_0': np.array([0.1, 0.2, 0.8, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)},
     robodojo_keys.CHECKS: {f'.{robodojo_keys.CHECKS_LEFT}': np.int64(2)},
     robodojo_keys.PROCESS_SCORE: np.float32(15.0),
-    robodojo_keys.COMMANDED_GRIP: {'.left': np.float32(1.0), '.right': np.float32(0.25)},
 }
+_COMMANDED_GRIP = {'.left': np.float32(1.0), '.right': np.float32(0.25)}
 
 
 class _ServedEnv(EnvProtocol):
-    """An env server with one task: its reset draws the text of the layout, and its episode ends at the step limit."""
+    """An env server with one task: its reset draws the text of the layout, and its episode ends at the step limit.
+    The first ``unstable`` attempts of each layout end with the fault of an unstable layout. The first reset of the env
+    uses ``failed_resets`` attempts before the one that its episode runs."""
 
     _STEP_LIMIT = 2
 
     def __init__(self) -> None:
-        self.attempts = 1
+        self.unstable = 0
+        self.failed_resets = 0
 
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
         return [_record('stack_blocks_by_language', '', step_limit=self._STEP_LIMIT, eval_nums=1)]
@@ -263,10 +266,12 @@ class _ServedEnv(EnvProtocol):
             })
         for camera in CAMERAS.values():
             obs[camera] = np.zeros((4, 6, 3), dtype=np.uint8)
-        return {**obs, **_PRIVILEGED}
+        return {**obs, **_PRIVILEGED, robodojo_keys.COMMANDED_GRIP: _COMMANDED_GRIP}
 
     def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         self._steps = 0
+        self._attempt = next(iter(draws.values()))[robodojo_keys.DRAW_ATTEMPT] + self.failed_resets
+        self.failed_resets = 0
         slot = {protocol.FRAME_OBS: self._raw_obs(), protocol.FRAME_GOAL: _LAYOUT_TEXT}
         return {
             protocol.SLOTS: [slot],
@@ -282,8 +287,10 @@ class _ServedEnv(EnvProtocol):
             protocol.FRAME_OBS: self._raw_obs(),
             protocol.FRAME_DONE: done,
             protocol.FRAME_SUCCESS: False,
-            robodojo_keys.LAYOUT_ATTEMPTS: self.attempts,
+            robodojo_keys.LAYOUT_ATTEMPTS: self._attempt,
         }
+        if done and self._attempt <= self.unstable:
+            slot[protocol.FRAME_FAULT] = robodojo_keys.FAULT_UNSTABLE_LAYOUT
         return {protocol.SLOTS: [slot], protocol.FRAME_CONTROL_DT: 0.04}
 
     def close(self) -> None:
@@ -343,6 +350,7 @@ class _SharedEnv(_ServedEnv):
     """``_ServedEnv`` with four slots, which keeps the draws and the slot count of each reset."""
 
     def __init__(self):
+        super().__init__()
         self.resets: list[tuple[dict[int, Any], int | None]] = []
 
     @property
@@ -399,7 +407,22 @@ def test_the_privileged_signals_reach_the_eval_from_the_served_env(served: _Serv
         )
         assert privileged[robodojo_keys.CHECKS].value == {f'.{robodojo_keys.CHECKS_LEFT}': 2}
         assert privileged[robodojo_keys.PROCESS_SCORE].value == 15.0
-        assert privileged[robodojo_keys.COMMANDED_GRIP].value == {'.left': 1.0, '.right': 0.25}
+
+
+@pytest.mark.timeout(60.0)
+def test_the_policy_gets_the_gripper_command_that_robodojo_applied_to_each_arm(served: _ServedEnv):
+    ev = robodojo_cfg.stack_bowls.instantiate()
+    (trial,) = ev.tasks()
+    observation = ev.embodiment.observations[robodojo_keys.COMMANDED_GRIP]
+    with pimm.World(virtual_time=True) as world:
+        commanded_grip = world.pair(observation.source)
+        world.start(list(ev.embodiment.control_systems))
+        (proxy,) = ev.embodiment.control_systems
+
+        proxy.reset(trial.prepare_args[eval_keys.SCENE])
+
+        assert commanded_grip.value == _COMMANDED_GRIP
+    assert set(observation.suffixes) == _COMMANDED_GRIP.keys()
 
 
 def test_an_episode_records_the_names_that_a_scorer_reads():
@@ -407,7 +430,8 @@ def test_an_episode_records_the_names_that_a_scorer_reads():
 
     privileged = robodojo_cfg.benchmark.instantiate().privileged
 
-    assert privileged.keys() == signals | {ROBODOJO_COMMANDED_GRIP_SIGNAL}
+    assert privileged.keys() == signals
+    assert robodojo_keys.COMMANDED_GRIP == ROBODOJO_COMMANDED_GRIP_SIGNAL
     assert robodojo_keys.FAULT_UNSTABLE_LAYOUT == ROBODOJO_UNSTABLE_LAYOUT_FAULT
 
 
@@ -464,12 +488,61 @@ def test_a_recorded_episode_gives_the_verdict_the_score_and_the_actions_of_robod
 
 @pytest.mark.timeout(60.0)
 def test_a_layout_that_needed_a_second_attempt_is_unstable_for_the_parity_check(served: _ServedEnv, tmp_path: Path):
-    served.attempts = 2
+    served.unstable = 1
     with pos3.mirror():
         main(policy=DemoPolicy(), evals=[robodojo_cfg.stack_bowls.instantiate()], output_dir=str(tmp_path))
 
     (episode,) = read_positronic(tmp_path)
     assert (episode.layout, episode.unstable) == (0, True)
+
+
+_UNSTABLE = robodojo_keys.FAULT_UNSTABLE_LAYOUT
+
+
+@pytest.mark.timeout(60.0)
+@pytest.mark.parametrize(
+    ('unstable', 'episodes'),
+    [(0, [(1, None)]), (1, [(1, _UNSTABLE), (2, None)]), (9, [(1, _UNSTABLE), (2, _UNSTABLE), (3, _UNSTABLE)])],
+)
+def test_an_eval_runs_a_layout_again_while_its_episode_ends_unstable_up_to_3_attempts(
+    served: _ServedEnv, tmp_path: Path, unstable: int, episodes: list[tuple[int, str | None]]
+):
+    served.unstable = unstable
+    ev = robodojo_cfg.stack_bowls.override(trial_count=2, seed=500).instantiate()
+    with pos3.mirror():
+        main(policy=DemoPolicy(), evals=[ev], output_dir=str(tmp_path))
+
+    statics = [episode.static for episode in LocalDataset(tmp_path)]
+    assert [
+        (s[robodojo_keys.LAYOUT], s[eval_keys.SEED], s[eval_keys.TRIAL_INDEX], s[EVAL_LAYOUT_ATTEMPTS]) for s in statics
+    ] == [(layout, 500 + layout, layout, attempts) for layout in (0, 1) for attempts, _ in episodes]
+    assert [s.get(eval_keys.FAULT) for s in statics] == [fault for _, fault in episodes] * 2
+
+
+@pytest.mark.timeout(60.0)
+def test_the_resets_of_an_unstable_episode_leave_fewer_attempts_for_its_layout(served: _ServedEnv, tmp_path: Path):
+    served.unstable, served.failed_resets = 9, 1
+    with pos3.mirror():
+        main(policy=DemoPolicy(), evals=[robodojo_cfg.stack_bowls.instantiate()], output_dir=str(tmp_path))
+
+    statics = [episode.static for episode in LocalDataset(tmp_path)]
+    assert [s[EVAL_LAYOUT_ATTEMPTS] for s in statics] == [2, 3]
+    assert [s[eval_keys.FAULT] for s in statics] == [_UNSTABLE] * 2
+
+
+@pytest.mark.timeout(60.0)
+def test_a_driver_that_lists_the_trials_first_gets_each_one_once_after_an_unstable_episode(listing: _Listing):
+    ev = robodojo_cfg.benchmark.instantiate()
+    (proxy,) = ev.embodiment.control_systems
+    once = _layouts(list(ev.tasks()))
+    proxy.adapter.terminal({
+        protocol.FRAME_DONE: True,
+        protocol.FRAME_SUCCESS: False,
+        protocol.FRAME_FAULT: robodojo_keys.FAULT_UNSTABLE_LAYOUT,
+        robodojo_keys.LAYOUT_ATTEMPTS: 1,
+    })
+
+    assert _layouts(list(ev.tasks())) == once
 
 
 @pytest.mark.timeout(60.0)

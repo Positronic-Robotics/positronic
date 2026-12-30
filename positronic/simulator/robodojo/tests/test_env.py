@@ -332,8 +332,8 @@ def _token(task: str = 'stack_bowls', layout_set: int = 0) -> dict[str, Any]:
     return {keys.TOKEN_TASK: task, keys.TOKEN_LAYOUT_SET: layout_set}
 
 
-def _draws(layout: int = 0, seed: int = 0) -> dict[int, Any]:
-    return {0: {keys.DRAW_LAYOUT: layout, keys.DRAW_SEED: seed}}
+def _draws(layout: int = 0, seed: int = 0, attempt: int = 1) -> dict[int, Any]:
+    return {0: {keys.DRAW_LAYOUT: layout, keys.DRAW_SEED: seed, keys.DRAW_ATTEMPT: attempt}}
 
 
 def _joint_action(q: np.ndarray, grip: float) -> dict[str, Any]:
@@ -581,6 +581,27 @@ def test_an_episode_that_robodojo_marks_unstable_after_a_step_ends_with_a_fault(
     assert results[1][protocol.FRAME_FAULT] == keys.FAULT_UNSTABLE_LAYOUT
 
 
+@pytest.mark.parametrize(('unstable', 'ends'), [(1, False), (2, True)])
+def test_a_reset_counts_on_from_the_attempt_of_its_draw(make_env: _MakeEnv, unstable: int, ends: bool):
+    env, _ = make_env(unstable={3: unstable})
+
+    env.reset(_token(), _draws(3, attempt=2))
+    result = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))
+
+    assert result[protocol.FRAME_DONE] is ends
+    assert result[keys.LAYOUT_ATTEMPTS] == 3
+
+
+def test_an_episode_that_turns_unstable_reports_the_attempt_of_its_draw(make_env: _MakeEnv):
+    env, _ = make_env(unstable_at={0: 1})
+    env.reset(_token(), _draws(attempt=2))
+
+    result = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))
+
+    assert result[protocol.FRAME_FAULT] == keys.FAULT_UNSTABLE_LAYOUT
+    assert result[keys.LAYOUT_ATTEMPTS] == 2
+
+
 def test_the_next_layout_after_an_unstable_one_runs_its_episode(make_env: _MakeEnv):
     env, _ = make_env(unstable={3: 3})
     env.reset(_token(), _draws(3))
@@ -786,12 +807,14 @@ def test_each_frame_records_the_last_gripper_command_of_each_arm_with_1_for_open
     assert step[keys.COMMANDED_GRIP] == {'.left': 0.75, '.right': 0.75}
 
 
-def test_a_layout_that_fails_the_stability_check_records_no_gripper_command(make_env: _MakeEnv):
+def test_a_layout_that_fails_the_stability_check_gives_the_measured_opening_as_the_gripper_command(make_env: _MakeEnv):
     env, _ = make_env(unstable={3: 3})
 
     obs = _slot(env.reset(_token(), _draws(3)))[protocol.FRAME_OBS]
 
-    assert obs[keys.COMMANDED_GRIP] == {}
+    for arm in keys.ARMS:
+        measured = obs[protocol.arm_channel(protocol.OBS_GRIP, arm)]
+        assert obs[keys.COMMANDED_GRIP][f'.{arm}'] == pytest.approx(1.0 - measured)
     assert obs[keys.PROCESS_SCORE] == 0.0
 
 
@@ -925,6 +948,16 @@ def test_a_batch_is_reset_again_for_one_unstable_layout_and_each_slot_counts_its
     assert [slot[protocol.FRAME_DONE] for slot in slots] == [False, False]
     assert [slot[keys.LAYOUT_ATTEMPTS] for slot in slots] == [2, 1]
     assert built[0].acted == [[0, 1]]
+
+
+def test_the_slot_with_the_fewest_attempts_left_limits_the_resets_of_its_batch(make_env: _MakeEnv):
+    env, _ = make_env(unstable={3: 3, 4: 3}, max_envs=2)
+
+    env.reset(_token(), {0: _draws(3, attempt=2)[0], 1: _draws(4)[0]}, slots=2)
+    slots = env.step(_hold_still(0, 1))[protocol.SLOTS]
+
+    assert [slot[protocol.FRAME_FAULT] for slot in slots] == [keys.FAULT_UNSTABLE_LAYOUT] * 2
+    assert [slot[keys.LAYOUT_ATTEMPTS] for slot in slots] == [3, 2]
 
 
 def test_a_batch_with_no_stable_layout_ends_each_slot_with_a_fault(make_env: _MakeEnv):

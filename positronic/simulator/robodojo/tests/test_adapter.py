@@ -33,19 +33,24 @@ def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_and_its_a
     }
 
 
-def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_the_layout_and_the_seed():
+def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_the_layout_the_seed_and_the_attempt():
     params = {
         eval_keys.TASK: 'stack_bowls',
         robodojo_keys.STEP_LIMIT: 800,
         robodojo_keys.LAYOUT_SET: 1,
         robodojo_keys.LAYOUT: 12,
         eval_keys.SEED: 512,
+        robodojo_keys.LAYOUT_ATTEMPT: 2,
     }
 
     adapter = RobodojoAdapter(CAMERAS)
 
     assert adapter.reset_token(params) == {robodojo_keys.TOKEN_TASK: 'stack_bowls', robodojo_keys.TOKEN_LAYOUT_SET: 1}
-    assert adapter.reset_draw(params) == {robodojo_keys.DRAW_LAYOUT: 12, robodojo_keys.DRAW_SEED: 512}
+    assert adapter.reset_draw(params) == {
+        robodojo_keys.DRAW_LAYOUT: 12,
+        robodojo_keys.DRAW_SEED: 512,
+        robodojo_keys.DRAW_ATTEMPT: 2,
+    }
 
 
 def _raw_obs() -> dict:
@@ -60,16 +65,18 @@ def _raw_obs() -> dict:
         })
     for camera in CAMERAS.values():
         obs[camera] = np.full((480, 640, 3), 7, dtype=np.uint8)
+    obs[robodojo_keys.COMMANDED_GRIP] = {'.left': np.float32(1.0), '.right': np.float32(0.25)}
     return obs
 
 
-def test_the_observations_hold_each_arm_its_grip_and_each_camera():
+def test_the_observations_hold_each_arm_its_grip_its_last_gripper_command_and_each_camera():
     obs = RobodojoAdapter(CAMERAS).observations(_raw_obs())
 
     left, right = robodojo_keys.ARMS
     np.testing.assert_allclose(obs[keys.arm_channel(keys.ROBOT_STATE, right)].q, np.full(6, 0.1), rtol=1e-6)
     assert obs[keys.arm_channel(keys.GRIP, left)] == 0.0
     assert obs[keys.arm_channel(keys.GRIP, right)] == 0.5
+    assert obs[robodojo_keys.COMMANDED_GRIP] == {'.left': 1.0, '.right': 0.25}
     for logical in CAMERAS:
         assert obs[logical].array.shape == (480, 640, 3)
 
@@ -98,12 +105,11 @@ def test_a_pose_command_at_the_gripper_goes_to_the_env_at_link_6():
     np.testing.assert_allclose(wired[protocol.COMMAND_POSE], expected, atol=1e-12)
 
 
-def test_the_privileged_signals_are_the_object_poses_the_checks_the_process_score_and_the_commanded_grips():
+def test_the_privileged_signals_are_the_object_poses_the_checks_and_the_process_score():
     privileged_fields = {
         robodojo_keys.OBJECT_POSE: {'.bowl0': np.zeros(7, dtype=np.float32)},
         robodojo_keys.CHECKS: {f'.{robodojo_keys.CHECKS_LEFT}': np.int64(2)},
         robodojo_keys.PROCESS_SCORE: np.float32(15.0),
-        robodojo_keys.COMMANDED_GRIP: {'.left': np.float32(1.0), '.right': np.float32(0.0)},
     }
     raw = {**_raw_obs(), **privileged_fields}
     adapter = RobodojoAdapter(CAMERAS)
@@ -128,7 +134,7 @@ def test_a_step_that_goes_on_has_no_terminal():
     assert RobodojoAdapter(CAMERAS).terminal(result) is None
 
 
-def test_the_terminal_is_robodojos_verdict_and_the_attempts_of_the_reset():
+def test_the_terminal_is_robodojos_verdict_and_the_attempts_of_the_layout():
     result = {protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: True, robodojo_keys.LAYOUT_ATTEMPTS: 2}
 
     assert RobodojoAdapter(CAMERAS).terminal(result) == {eval_keys.SUCCESS: True, EVAL_LAYOUT_ATTEMPTS: 2}

@@ -65,7 +65,8 @@ def object_poses(native: Any, env: int) -> dict[str, np.ndarray]:
 @dataclass
 class _Slot:
     """What the env keeps of the episode in one slot. ``grips`` holds the last grip applied to each arm.
-    ``attempts`` counts the resets that its layout needed: a reset for the layout of another slot does not count."""
+    ``attempts`` is the number of the attempt that the slot is in: a reset for the layout of another slot does not
+    count."""
 
     obs: dict[str, Any] = field(default_factory=dict)
     fault: str | None = None
@@ -78,14 +79,13 @@ class RobodojoEnv(EnvProtocol):
 
     ``eval_env`` builds RoboDojo's ``EvalEnv`` for a task, a layout set and a count of slots. The env builds one when a
     reset asks for another of these than the env it holds. ``unstable_layout`` is the exception of RoboDojo's stability
-    check, which RoboDojo raises when no slot is stable. The env resets the batch again while a layout fails the check,
-    up to ``_LAYOUT_ATTEMPTS`` attempts. A layout that fails the last attempt ends its episode at the first step with
-    ``keys.FAULT_UNSTABLE_LAYOUT``. An episode that RoboDojo marks unstable after a step ends with the same fault. The
-    other slots go on.
+    check, which RoboDojo raises when no slot is stable. The check can fail a layout in one reset and pass it in the
+    next, so the env resets the batch again while a layout fails the check, up to ``keys.MAX_LAYOUT_ATTEMPTS`` resets.
+    An attempt of the draw above 1 leaves fewer. Each layout that fails the last reset ends its episode at the first
+    step with ``keys.FAULT_UNSTABLE_LAYOUT``. An episode that RoboDojo marks unstable after a step ends with the same
+    fault. The other slots go on.
     """
 
-    # The most resets of one batch. The check can fail a layout in one reset and pass it in the next.
-    _LAYOUT_ATTEMPTS = 3
     # The fields of the result of RoboDojo's IK, and its status for a solution.
     _IK_STATUS, _IK_SOLVED, _IK_JOINTS = 'status', 'Success', 'joint_value'
 
@@ -173,18 +173,6 @@ class RobodojoEnv(EnvProtocol):
                 if not native.end_flag[slot]:
                     native.query_support_arm_traj(env_idx=slot)
 
-    @staticmethod
-    def _closure(robot: Any, gripper_q: float) -> float:
-        """The measured closure of the gripper in [0, 1]: the inverse of how RoboDojo maps a gripper command."""
-        # RoboDojo maps a gripper command of 1 to its open end, and the sign of the gripper says which end of the joint
-        # that is.
-        gripper_sign, opens_up = 'sign', 1
-        low, high = robot.gripper_scale
-        opening = (gripper_q - low) / (high - low)
-        if robot.gripper_move[gripper_sign] != opens_up:
-            opening = 1.0 - opening
-        return float(np.clip(1.0 - opening, 0.0, 1.0))
-
     def _checks(self, slot: int) -> dict[str, Any]:
         """The ``keys.CHECKS`` field: the counters of RoboDojo's reward manager."""
         rewards = self._native.reward_manager
@@ -201,15 +189,32 @@ class RobodojoEnv(EnvProtocol):
             keys.CHECKS_TRIGGER_QUERY_TARGETS: [query[4] for query in trigger_queries],
         })
 
-    def _commanded_grips(self, obs: dict[str, Any]) -> dict[str, np.float32]:
+    def _measured_grip(self, robot: Any, slot: int) -> float:
+        """The measured closure of the gripper in [0, 1]: the inverse of how RoboDojo maps a gripper command."""
+        gripper_q = float(self._numpy(self._articulation(robot).joint_pos[slot])[robot.gripper_joint_indices[0]])
+        # RoboDojo maps a gripper command of 1 to its open end, and the sign of the gripper says which end of the joint
+        # that is.
+        gripper_sign, opens_up = 'sign', 1
+        low, high = robot.gripper_scale
+        opening = (gripper_q - low) / (high - low)
+        if robot.gripper_move[gripper_sign] != opens_up:
+            opening = 1.0 - opening
+        return float(np.clip(1.0 - opening, 0.0, 1.0))
+
+    def _commanded_grips(self, obs: dict[str, Any], slot: int) -> dict[str, np.float32]:
         """The ``keys.COMMANDED_GRIP`` field, from the last command of each joint group in a RoboDojo observation."""
         commands = obs['action']
         manager = self._native.robot_manager
         grips = {}
         for arm, robot in self._arms():
-            # RoboDojo has no command before the robot's initial state, which a layout that fails the check never gets.
-            if (command := commands.get(manager.process_name(robot.gripper_name))) is not None:
-                grips[f'.{arm}'] = np.float32(command[0])
+            name = manager.process_name(robot.gripper_name)
+            if self._native.end_flag[slot] and name not in commands:
+                # RoboDojo has no command before the robot's initial state, which a layout that fails the check never
+                # gets. A policy still gets the observation of that layout, so it holds the measured opening.
+                opening = 1.0 - self._measured_grip(robot, slot)
+            else:
+                opening = commands[name][0]
+            grips[f'.{arm}'] = np.float32(opening)
         return grips
 
     def _flange_pose(self, robot: Any, slot: int) -> np.ndarray:
@@ -220,25 +225,24 @@ class RobodojoEnv(EnvProtocol):
 
     def _observe(self, obs: dict[str, Any], slot: int) -> dict[str, Any]:
         """The wire observation of ``slot`` from its RoboDojo observation: each arm's state and measured grip, the
-        colour frame of each camera, and the privileged fields."""
+        last gripper command, the colour frame of each camera, and the privileged fields."""
         # The key of the camera frames in a RoboDojo observation, and of the colour image of each camera.
         vision, color = 'vision', 'color'
         payload: dict[str, Any] = {
             keys.OBJECT_POSE: object_poses(self._native, slot),
             keys.CHECKS: self._checks(slot),
             keys.PROCESS_SCORE: np.float32(self._native.reward_manager.get_score()[slot]),
-            keys.COMMANDED_GRIP: self._commanded_grips(obs),
+            keys.COMMANDED_GRIP: self._commanded_grips(obs, slot),
         }
         for arm, robot in self._arms():
             q, dq = self._joints(robot, slot)
             pose = self._flange_pose(robot, slot)
-            gripper_q = self._numpy(self._articulation(robot).joint_pos[slot])[robot.gripper_joint_indices[0]]
             payload.update({
                 protocol.arm_channel(protocol.OBS_JOINT_POS, arm): q,
                 protocol.arm_channel(protocol.OBS_JOINT_VEL, arm): dq,
                 protocol.arm_channel(protocol.OBS_EEF_POS, arm): pose[:3].astype(np.float32),
                 protocol.arm_channel(protocol.OBS_EEF_QUAT, arm): pose[3:7].astype(np.float32),
-                protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(self._closure(robot, float(gripper_q))),
+                protocol.arm_channel(protocol.OBS_GRIP, arm): np.float32(self._measured_grip(robot, slot)),
             })
         for camera, frames in obs[vision].items():
             payload[camera] = np.ascontiguousarray(frames[color])
@@ -280,7 +284,7 @@ class RobodojoEnv(EnvProtocol):
 
     def _reset_layouts(self, native: Any, seeds: dict[int, _EpisodeSeed]) -> None:
         """Reset ``native`` to the layout of each slot, and the whole batch again while RoboDojo finds one unstable."""
-        for attempt in range(1, self._LAYOUT_ATTEMPTS + 1):
+        for attempt in range(max(self._slots[slot].attempts for slot in seeds), keys.MAX_LAYOUT_ATTEMPTS + 1):
             # RoboDojo's eval closes the env after each episode, and the next reset launches the scene again.
             if native.sim is not None:
                 native.close()
@@ -294,9 +298,9 @@ class RobodojoEnv(EnvProtocol):
             if not unstable:
                 return
             layouts = [seeds[slot].layout for slot in sorted(unstable)]
-            logger.warning(f'layouts {layouts} are unstable in attempt {attempt} of {self._LAYOUT_ATTEMPTS}')
+            logger.warning(f'layouts {layouts} are unstable in attempt {attempt} of {keys.MAX_LAYOUT_ATTEMPTS}')
             for slot in unstable:
-                if attempt < self._LAYOUT_ATTEMPTS:
+                if attempt < keys.MAX_LAYOUT_ATTEMPTS:
                     self._slots[slot].attempts += 1
                 else:
                     self._end_with_fault(slot, keys.FAULT_UNSTABLE_LAYOUT)
@@ -310,6 +314,8 @@ class RobodojoEnv(EnvProtocol):
             raise ValueError(f'{num_envs} slots asked for, but this server steps 1 to {self._max_envs}')
         native = self._native_env(token[keys.TOKEN_TASK], int(token[keys.TOKEN_LAYOUT_SET]), num_envs)
         self._slots = [_Slot() for _ in range(num_envs)]
+        for slot, draw in draws.items():
+            self._slots[slot].attempts = draw[keys.DRAW_ATTEMPT]
         self._reset_layouts(
             native,
             {slot: self._EpisodeSeed(draw[keys.DRAW_SEED], draw[keys.DRAW_LAYOUT]) for slot, draw in draws.items()},

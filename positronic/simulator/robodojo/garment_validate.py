@@ -46,7 +46,7 @@ def _check_garment(slot: int, garment: Any) -> None:
 
 def _check_reset(env: RobodojoEnv, slots: int, layout: int) -> None:
     """The garment of each slot is on the table after a reset."""
-    draws = {slot: {keys.DRAW_LAYOUT: layout + slot, keys.DRAW_SEED: 0} for slot in range(slots)}
+    draws = {slot: {keys.DRAW_LAYOUT: layout + slot, keys.DRAW_SEED: 0, keys.DRAW_ATTEMPT: 1} for slot in range(slots)}
     env.reset(_TOKEN, draws)
     for slot, garments in enumerate(env._native.scene_manager._garment_objects):
         assert garments, f'slot {slot} has no garment'

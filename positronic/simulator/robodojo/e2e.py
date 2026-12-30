@@ -54,12 +54,8 @@ def _check_task_list(conn: EnvConnection, task: str) -> int:
     return params[robodojo_keys.STEP_LIMIT]
 
 
-def _commanded_grip(obs: dict[str, Any], arm: str) -> float:
-    return float(obs[robodojo_keys.COMMANDED_GRIP][f'.{arm}'])
-
-
 def _check_privileged(obs: dict[str, Any]) -> None:
-    """Assert the privileged fields of a reset frame: a pose per object, the check counters, and open grippers."""
+    """Assert the privileged fields of a reset frame: a pose per object, the check counters, and the process score."""
     poses = obs[robodojo_keys.OBJECT_POSE]
     assert poses, 'the reset gives no object pose'
     for name, pose in poses.items():
@@ -72,14 +68,16 @@ def _check_privileged(obs: dict[str, Any]) -> None:
     assert counters <= checks.keys(), f'the reset gives the check counters {sorted(checks)}'
     score = float(obs[robodojo_keys.PROCESS_SCORE])
     assert 0.0 <= score <= 100.0, f'the process score is {score}, outside [0, 100]'
-    for arm in robodojo_keys.ARMS:
-        assert np.isclose(_commanded_grip(obs, arm), 1.0), f'the {arm} gripper starts with a command to close'
     print(f'  privileged: {len(poses)} object poses, checks {dict(checks)}, process score {score}')
+
+
+def _commanded_grip(obs: dict[str, Any], arm: str) -> float:
+    return float(obs[robodojo_keys.COMMANDED_GRIP][f'.{arm}'])
 
 
 def _check_reset(conn: EnvConnection, token: dict[str, Any], draw: dict[str, Any]) -> dict[str, Any]:
     """Reset to ``draw`` in the scene ``token`` and assert the frame: three camera frames, six joints and a grip per
-    arm, the goal, a mount per arm, and the privileged fields."""
+    arm, open grippers, the goal, a mount per arm, and the privileged fields."""
     frame_shape, arm_joints = (480, 640, 3), 6
     frame = conn.reset(token, draw)
     obs = frame[protocol.FRAME_OBS]
@@ -100,6 +98,8 @@ def _check_reset(conn: EnvConnection, token: dict[str, Any], draw: dict[str, Any
     for signal, mount in mounts.items():
         assert np.asarray(mount).shape == (7,) and np.isfinite(mount).all(), f'{signal} has the mount {mount}'
     _check_privileged(obs)
+    for arm in robodojo_keys.ARMS:
+        assert np.isclose(_commanded_grip(obs, arm), 1.0), f'the {arm} gripper starts with a command to close'
     print(f'  reset: goal {goal!r}, control_dt {frame[protocol.FRAME_CONTROL_DT]} s, mounts {mounts}')
     return obs
 
@@ -196,7 +196,7 @@ def _check_pose_commands(conn: EnvConnection, token: dict[str, Any], draw: dict[
 def run(task: str, layout_set: int, layout: int) -> None:
     token = {robodojo_keys.TOKEN_TASK: task, robodojo_keys.TOKEN_LAYOUT_SET: layout_set}
     # RoboDojo's own seed of an episode is the number of its layout.
-    draw = {robodojo_keys.DRAW_LAYOUT: layout, robodojo_keys.DRAW_SEED: layout}
+    draw = {robodojo_keys.DRAW_LAYOUT: layout, robodojo_keys.DRAW_SEED: layout, robodojo_keys.DRAW_ATTEMPT: 1}
     with serve_robodojo() as (host, port):
         conn = EnvConnection(host, port)
         try:
