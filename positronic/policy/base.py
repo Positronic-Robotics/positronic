@@ -71,6 +71,16 @@ class UnmetNeeds(RuntimeError):
 
 
 @dataclass(frozen=True)
+class Capabilities:
+    """The interface a parent offers its child: which observations it can supply and which commands it can accept.
+
+    Only observation names are represented today. An observation can be absent on any given tick.
+    """
+
+    observations: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
 class Signature:
     """The interface of one run, expressed in the child's own observation names."""
 
@@ -200,8 +210,8 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
 
     Constructors hold configuration. Each ``run`` creates one episode's generator, keeping mutable
     episode state in its locals. Delegate with ``yield from`` or enter ``prepare`` to get a run with
-    a signature and send it inputs. Dependencies arrive as live callables or prepared runs. A policy
-    returns a ``PolicyEnd``; a parent that delegates returns the child's result.
+    a signature and send it inputs. Dependencies are ordinary callables or processors the parent starts
+    with its own offer. A policy returns a ``PolicyEnd``; a parent that delegates returns the child's result.
     """
 
     # A receiver resolves this name through its registry of installed processor classes.
@@ -209,7 +219,9 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     WIRE_VERSION: ClassVar[int] = 1
 
     @abstractmethod
-    def run(self, runtime: Runtime, *args: Any, **kwargs: Any) -> ProcessorGenerator[InputT, OutputT, ReturnT]: ...
+    def run(
+        self, runtime: Runtime, capabilities: Capabilities, *args: Any, **kwargs: Any
+    ) -> ProcessorGenerator[InputT, OutputT, ReturnT]: ...
 
     def meta(self) -> dict[str, Any]:
         """Model and configuration metadata shared across episodes.

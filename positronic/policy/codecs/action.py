@@ -13,7 +13,7 @@ from positronic.dataset.signal import Signal
 from positronic.dataset.transforms.episode import Derive, Group, Identity
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.ik import ik_joints_from_episode
-from positronic.policy.base import Obs
+from positronic.policy.base import Capabilities, Obs
 from positronic.policy.keys import RESERVED_FIELDS
 
 from .base import Codec, CommandsPathCodec
@@ -32,6 +32,9 @@ class SplitActionChunk(Codec):
     """
 
     WIRE_NAME = 'split_action_chunk'
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
 
     def encode(self, data: Obs) -> Obs:
         return data
@@ -338,6 +341,9 @@ class IKJointsAction(Codec):
         self.current_q_key = current_q_key
         self.tgt_joints_key = tgt_joints_key
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
     def encode(self, data):
         return data
 
@@ -426,6 +432,9 @@ class SetControlMode(Codec):
         if not isinstance(parsed, command.ControlModeType):
             raise ValueError('Expected an arm control mode')
         self._mode = parsed
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
 
     def encode(self, data):
         return data

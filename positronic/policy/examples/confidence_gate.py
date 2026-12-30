@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from contextlib import closing
 
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Policy, PolicyEnd, Step, prepare
+from positronic.policy.base import Capabilities, Policy, PolicyEnd, Step, prepare
 from positronic.policy.control import CONTROL_SOURCE
 from positronic.policy.dagger import BASE, MANAGER
 from positronic.policy.executor import Executor
@@ -32,7 +32,7 @@ class Scripted(Policy):
     def __init__(self, *steps: Step):
         self._steps = steps
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         yield
         for step in self._steps:  # noqa: UP028
             yield step
@@ -44,7 +44,7 @@ def main() -> list[Step]:
     manager = Scripted(Step({'joint': 1.0}, 10), Step({'joint': 1.1}, 10), Step({}, 10))
     gate = Selector(Source(BASE, Role.DRIVER, base), Source(MANAGER, Role.HELPER, manager), pick=confidence_gate(0.5))
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
-        with prepare(gate.run(runtime)) as run:
+        with prepare(gate.run(runtime, Capabilities())) as run:
             steps = [run.send(runtime.start_tick()) for _ in range(3)]
     for step in steps:
         print(step.outputs[CONTROL_SOURCE], dict(step.commands))

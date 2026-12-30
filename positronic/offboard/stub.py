@@ -12,7 +12,7 @@ from pimm.logging import init_logging
 from positronic.offboard.server import serve
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs
+from positronic.policy.base import Capabilities, Obs
 from positronic.policy.codecs import Codec
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
@@ -31,6 +31,9 @@ class Delay(Codec):
 
     def __init__(self, delay_sec: float):
         self._delay_sec = delay_sec
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
 
     def encode(self, data):
         time.sleep(self._delay_sec)

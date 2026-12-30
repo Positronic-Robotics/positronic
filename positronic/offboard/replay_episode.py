@@ -41,7 +41,7 @@ from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy, Sample
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, PolicyRun, QueueFull, Step
+from positronic.policy.base import Answer, Capabilities, PolicyRun, QueueFull, Step
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.harness import (
     next_wake_ns,
@@ -139,6 +139,15 @@ class _Recording:
     def say(self, time_ns: int, line: str) -> None:
         self.out(f'{(time_ns - self.first_ns) / 1e9:8.3f} s  {line}')
 
+    def capabilities(self, observed: list[str]) -> Capabilities:
+        names = {*observed, keys.TASK, keys.DESCRIPTOR, *policy_keys.OBS.TIME_KEYS}
+        if self.ep.static.get(WORKSPACE_BOUNDS) is not None:
+            names.add(WORKSPACE_BOUNDS)
+        for image in self.ep.static.get(CAMERAS, {}):
+            if not _is_recording_only(self.ep, image):
+                names.add(keys.camera_meta_of(image))
+        return Capabilities(frozenset(names))
+
     def step(self, runtime: Executor, run: PolicyRun, rig: _Rig, time_ns: int) -> Step | None:
         """Send the observation at ``time_ns`` to ``run``, and write each command it returns beside the recorded ones.
 
@@ -198,14 +207,14 @@ class _LimitedExecutor(Executor):
 
 
 @contextmanager
-def _started(runtime: Executor, policy: Policy) -> Iterator[PolicyRun]:
+def _started(runtime: Executor, policy: Policy, capabilities: Capabilities) -> Iterator[PolicyRun]:
     """Start ``policy`` on ``runtime``. On exit, drain the runtime and then close the run, as the harness does.
 
     The runtime closes also when the policy fails to start, so a call that the policy submitted ends.
     """
     run = None
     try:
-        run = PolicyRun(policy.run(runtime))
+        run = PolicyRun(policy.run(runtime, capabilities))
         yield run
     finally:
         runtime.close()
@@ -278,7 +287,7 @@ def play(
     runtime = _LimitedExecutor(lambda: now[0], calls)
     answered = 0
     try:
-        with _started(runtime, policy) as run:
+        with _started(runtime, policy, recording.capabilities(observed)) as run:
             rig = _Rig.of(ep, timeline, observed, policy_frames(policy, runtime))
             out(f'Observations sent: {rig.sent}')
             answered = _play_steps(recording, runtime, run, rig, now, stop_ns)

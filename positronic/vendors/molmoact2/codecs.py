@@ -8,7 +8,7 @@ import numpy as np
 from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm.models import YAM_JOINTS
-from positronic.policy.base import Obs
+from positronic.policy.base import Capabilities, Obs
 from positronic.policy.codecs import Codec, FlipGrip
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
@@ -39,6 +39,9 @@ class MolmoAct2ObservationCodec(Codec):
     @property
     def meta(self) -> dict[str, Any]:
         return observations_entry(self._camera_keys)
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return Capabilities(frozenset({molmoact2.IMAGES, molmoact2.STATE, molmoact2.TASK}))
 
     def encode(self, inputs: Obs) -> dict[str, Any]:
         return {

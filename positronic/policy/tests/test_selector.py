@@ -14,7 +14,7 @@ from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.eval import InferenceCharge
 from positronic.policy import control
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Policy, PolicyEnd, PolicyGenerator, Runtime, Step
+from positronic.policy.base import Capabilities, Policy, PolicyEnd, PolicyGenerator, Runtime, Step
 from positronic.policy.control import step_sources
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
@@ -35,7 +35,7 @@ class Script(Policy):
     def meta(self):
         return self.metadata
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         yield
         for step in self.steps:
             self.calls.append(self.name)
@@ -72,16 +72,16 @@ def test_helper_work_does_not_advance_the_decision_clock_of_the_driver():
     now = [0]
 
     class Helper(Policy):
-        def run(self, runtime: Runtime) -> PolicyGenerator:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             obs = yield
             now[0] += 30_000_000
             yield Step({}, obs[OBS.TIME_NS] + 1_000_000_000)
             return PolicyEnd.COMPLETE
 
     class Driver(Policy):
-        def run(self, runtime: Runtime) -> PolicyGenerator:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             poll = HoldLatestCommands(fps=10, synchronous=True)
-            return (yield from poll.run(runtime, lambda request: [{'joint': 1}]))
+            return (yield from poll.run(runtime, capabilities, lambda request: [{'joint': 1}]))
 
     selector = Selector(
         Source('model', Role.DRIVER, Driver()), Source('person', Role.HELPER, Helper()), pick=person_on_commands
@@ -383,9 +383,9 @@ class RecordingNeeds(Script):
         super().__init__(name, calls, *steps, meta=meta)
         self.needs = needs
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         runtime.set_metadata(policy_keys.NEEDS, needs_entry(self.needs)[policy_keys.NEEDS])
-        return (yield from super().run(runtime))
+        return (yield from super().run(runtime, capabilities))
 
 
 def test_a_source_that_records_needs_as_it_starts_fails_on_a_first_observation_that_lacks_them(runtime: Executor):
@@ -428,7 +428,7 @@ class Watch(Policy):
     def __init__(self, *steps):
         self.steps, self.seen = steps, []
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         for step in self.steps:
             self.seen.append(dict(obs))

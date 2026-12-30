@@ -65,7 +65,7 @@ from positronic.offboard.client import (
 )
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, PolicyEnd, Step, prepare
+from positronic.policy.base import Capabilities, Obs, PolicyEnd, Step, prepare
 from positronic.policy.codecs import (
     ChangeEEFrame,
     ChangesOnly,
@@ -1404,7 +1404,7 @@ def test_a_synchronous_call_logs_live_episode_times_without_advancing_the_decisi
         telemetry.records_to(log),
         closing(Executor(lambda: now, simulated=True, charge=InferenceCharge.NONE)) as executor,
     ):
-        with closing(ExecutionRuntime(executor)) as runtime, prepare(policy.run(runtime)) as run:
+        with closing(ExecutionRuntime(executor)) as runtime, prepare(policy.run(runtime, Capabilities())) as run:
             step = run.send(executor.start_tick())
             assert step is not None and step.resume_at_ns == 110_000_000
     series = _logged_series(log)

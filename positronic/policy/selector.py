@@ -14,7 +14,17 @@ from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry, parse_ee_frames
 from positronic.policy import control, keys
-from positronic.policy.base import Commands, Obs, Policy, PolicyEnd, PolicyGenerator, PolicyRun, Runtime, Step
+from positronic.policy.base import (
+    Capabilities,
+    Commands,
+    Obs,
+    Policy,
+    PolicyEnd,
+    PolicyGenerator,
+    PolicyRun,
+    Runtime,
+    Step,
+)
 from positronic.policy.blend import mix
 from positronic.policy.executor import ExecutionRuntime
 from positronic.policy.harness import policy_end, refuse_unstated_pose_commands
@@ -169,14 +179,14 @@ class Selector(Policy):
         return {keys.TYPE: self.TYPE, **{name: source.policy.meta() for name, source in self._sources.items()}}
 
     @contextmanager
-    def _runs(self, runtime: Runtime) -> Iterator[_Started]:
+    def _runs(self, runtime: Runtime, capabilities: Capabilities) -> Iterator[_Started]:
         with ExitStack() as runs, ExitStack() as workers:
             children = {}
             frames: dict[str, EEFrame] = {}
             for name, source in self._sources.items():
                 child = workers.enter_context(closing(_SourceRuntime(runtime, name, source.policy.meta())))
                 with telemetry.scope(name):
-                    run = PolicyRun(source.policy.run(child))
+                    run = PolicyRun(source.policy.run(child, capabilities))
                 runs.callback(telemetry.scope(name)(run.close))
                 children[name] = (child, run)
                 frames = merge_compatible(frames, child.frames, EE_FRAMES)
@@ -313,8 +323,9 @@ class Selector(Policy):
         return values
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime) -> PolicyGenerator:
-        with self._runs(runtime) as started:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+        offered = capabilities.observations | {control.CONTROL_WAITING_HELP, control.CONTROL_LAST_HELP_ANSWER}
+        with self._runs(runtime, Capabilities(offered)) as started:
             owner: str | None = None
             ended: dict[str, PolicyEnd] = {}
             requests = Requests()
