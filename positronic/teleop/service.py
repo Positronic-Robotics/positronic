@@ -926,7 +926,7 @@ class TeleopService:
         self, poses: Mapping[str, geom.Transform3D | None], buttons: Mapping[str, ControllerButtons | None]
     ) -> None:
         """Take one sample of the controllers, by ``LEFT`` and ``RIGHT``. A controller that the headset does not track
-        is absent or ``None``."""
+        is absent or ``None``. Buttons with no ``press_views`` come from an old page, and their presses do not count."""
         # A controller with fewer button values than the maps read cannot press the clutch, so it drives no arm. When
         # the headset gives the controls of the leader arms, only the right controller counts.
         right_only = self._trial_input.uses_leaders and len(self._inputs) == 1
@@ -1110,7 +1110,7 @@ class TeleopService:
         if self._follows and self._phase is Phase.RUNNING and not self._frames:
             return set(Control)
         if buttons is not None and buttons.press_views is None:
-            # The panel shows `RELOAD_LINE` to an old page in place of the prompt.
+            # Nothing tells which prompt the wearer saw at the press.
             return set(Control)
         self._expire_prompt(time.monotonic_ns())
         if (
