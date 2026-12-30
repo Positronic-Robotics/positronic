@@ -12,6 +12,7 @@ import types
 from pathlib import Path
 from typing import Any
 
+import keys
 import telemetry
 from env.camera_manager.capture.render_sync import add_zero_delay_kit_args  # pyright: ignore[reportMissingImports]
 from isaaclab.app import AppLauncher  # pyright: ignore[reportMissingImports]
@@ -81,11 +82,9 @@ def _config_file(*parts: str) -> Any:
 def _eval_env(task: str, layout_set: int) -> Any:
     """RoboDojo's ``EvalEnv`` for one episode at a time of ``task`` on ``layout_set``, with the config that RoboDojo's
     eval assembles."""
-    # RoboDojo's eval config of the dual ARX X5 robot, in its ``env_cfg`` directory.
-    eval_config = 'arx_x5'
     # The policy name in RoboDojo's eval config, which names its result directory. The env server writes no results.
     policy_name = 'positronic'
-    eval_cfg = _config_file(f'{eval_config}.yml')
+    eval_cfg = _config_file(f'{keys.EVAL_CONFIG}.yml')
     eval_cfg.update({
         'task_name': task,
         'num_envs': 1,
@@ -109,7 +108,7 @@ def _eval_env(task: str, layout_set: int) -> Any:
     OmegaConf.update(config, 'sim.scene.num_envs', 1, force_add=True)
     config = process_randomization(config)
     config, _eval_num = process_config(config, task_name=task)
-    collect_freq = eval_cfg['observation'].get('collect_freq', 0)
+    collect_freq = eval_cfg[keys.EVAL_CONFIG_OBSERVATION].get(keys.EVAL_CONFIG_COLLECT_FREQ, 0)
     OmegaConf.update(config, 'camera.default_frequency', collect_freq, force_add=True)
     config.sim.seed = [0]
     env = create_eval_env(config, simulation_app)

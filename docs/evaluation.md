@@ -41,6 +41,8 @@ uv run positronic-dataset-viewer --dataset.path=~/evals/libero \
 
 `--eval` takes any target the catalog exposes: a whole benchmark (`.sim.libero.all`), a suite or category (`.sim.robolab.visual`), or one task (`.sim.robolab.banana_in_bowl`). A sim run charges the model's inference time; add `--inference_charge=none` to pause the world during inference instead. Every trial is recorded as a Positronic dataset under `--output_dir`, carrying whatever verdict its benchmark reported.
 
+RoboDojo (`.sim.robodojo.benchmark`, a dimension such as `.sim.robodojo.precision`, or one task such as `.sim.robodojo.stack_bowls`) runs two ARX X5 arms in Isaac Lab. It takes joint commands only, so a policy that sends end-effector poses does not run on it.
+
 With `--inference_charge=none` the simulator stops while the model computes each answer, so thinking time costs the episode nothing. The score then shows what the policy does, apart from its speed:
 
 ```bash
@@ -70,7 +72,7 @@ scores never do. See [Eval telemetry](telemetry.md).
 
 ## Four ways to start
 
-1. **Run it yourself, in sim.** Self-serve, on your own compute — the reference-policy path above. RoboLab renders in Isaac Sim and wants an RTX-class host.
+1. **Run it yourself, in sim.** Self-serve, on your own compute — the reference-policy path above. RoboLab and RoboDojo render in Isaac Sim and want an RTX-class host.
 2. **Have us run the sim.** Point us at your endpoint and we run the suite on our GPUs and return the runs, so nobody on your side provisions a GPU or installs Isaac.
 3. **Get evaluated on real hardware.** The same endpoint, on our rigs, operated and operator-scored. File an [eval plan](../client/README.md#eval-plans) yourself. Credits pay for it, unless your organization is on invoice terms. Welcome credits can pay for your first run ([Credits and billing](credits-and-billing.md#credits)).
 4. **Submit a policy image to the platform.** Self-serve: the platform pulls an image that serves your model, runs a named eval on its own GPUs, and scores it. [Submit a policy image](submit-a-policy-image.md) is the path, with a recipe per model family.

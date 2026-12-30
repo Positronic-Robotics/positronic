@@ -36,6 +36,14 @@ def root(tmp_path: Path) -> Path:
             }
         """)
     )
+    (tmp_path / 'env_cfg').mkdir()
+    (tmp_path / 'env_cfg' / f'{keys.EVAL_CONFIG}.yml').write_text(
+        textwrap.dedent("""
+            config_name: arx_x5
+            observation:
+              collect_freq: 25
+        """)
+    )
     literal_task = textwrap.dedent("""
         class {name}:
             def __init__(self):
@@ -80,7 +88,7 @@ def test_the_catalog_lists_each_task_file(root: Path):
     ]
 
 
-def test_a_record_holds_the_step_limit_the_episodes_and_the_first_text_of_its_task(root: Path):
+def test_a_record_holds_the_step_limit_the_episodes_the_action_period_and_the_first_text_of_its_task(root: Path):
     (record,) = task_catalog.tasks(root, {keys.SELECT_TASK: 'stack_bowls'})
 
     assert record == {
@@ -89,6 +97,7 @@ def test_a_record_holds_the_step_limit_the_episodes_and_the_first_text_of_its_ta
         keys.RECORD_STEP_LIMIT: 800,
         keys.RECORD_EVAL_NUMS: 25,
         keys.RECORD_DIMENSION: 'generalization',
+        keys.RECORD_CONTROL_DT: 0.04,
     }
 
 

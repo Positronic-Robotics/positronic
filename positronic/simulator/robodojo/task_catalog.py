@@ -93,6 +93,9 @@ def _records(root: Path) -> list[dict[str, Any]]:
     default_eval_nums = common.get(keys.RECORD_EVAL_NUMS, 50)
     # RoboDojo's task inventory holds the table of the benchmark's dimensions.
     dimension_of = _dimensions(root / 'scripts' / 'internal' / 'task_inventory.py')
+    # RoboDojo's eval configs are in ``env_cfg``. The env takes one action at each tick of the collect rate.
+    eval_config = yaml.safe_load((root / 'env_cfg' / f'{keys.EVAL_CONFIG}.yml').read_text())
+    control_dt = 1.0 / eval_config[keys.EVAL_CONFIG_OBSERVATION][keys.EVAL_CONFIG_COLLECT_FREQ]
     records = []
     for file in sorted((benchmark / 'tasks').glob('*.py')):
         if file.name == '__init__.py':
@@ -107,6 +110,7 @@ def _records(root: Path) -> list[dict[str, Any]]:
             keys.RECORD_EVAL_NUMS: int(eval_nums),
             # A ``_random`` task is in the dimension of the task that its name extends.
             keys.RECORD_DIMENSION: dimension_of.get(name.removesuffix('_random')),
+            keys.RECORD_CONTROL_DT: control_dt,
         })
     return records
 
