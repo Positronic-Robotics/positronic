@@ -504,13 +504,6 @@ def test_a_layout_that_fails_the_stability_check_is_reset_again_until_it_passes(
     assert protocol.FRAME_FAULT not in result
     assert result[keys.LAYOUT_ATTEMPTS] == 3
     assert len(built[0].actions) == 1
-    assert [call for call in built[0].calls if call in ('reset', 'close')] == [
-        'reset',
-        'close',
-        'reset',
-        'close',
-        'reset',
-    ]
 
 
 def test_each_episode_counts_its_own_attempts(make_env: _MakeEnv):

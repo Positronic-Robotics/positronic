@@ -230,8 +230,8 @@ class RobodojoEnv(EnvProtocol):
             mounts[signal] = protocol.mount(root[:3] - origin, root[3:7])
         return {protocol.MOUNTS: mounts}
 
-    def _stable_reset(self, native: Any, layout: int) -> bool:
-        """Reset ``native`` to ``layout`` until RoboDojo finds it stable. False when each attempt fails."""
+    def _reset_layout(self, native: Any, layout: int) -> None:
+        """Reset ``native`` to ``layout``, and again while RoboDojo finds it unstable. ``_fault`` holds the outcome."""
         for attempt in range(1, self._LAYOUT_ATTEMPTS + 1):
             self._attempts = attempt
             # RoboDojo's eval closes the env after each episode, and the next reset launches the scene again.
@@ -240,22 +240,21 @@ class RobodojoEnv(EnvProtocol):
             try:
                 native.reset(seed=[layout])
             except self._unstable_layout:
+                self._fault = keys.FAULT_UNSTABLE_LAYOUT
                 logger.warning(f'layout {layout} is unstable in attempt {attempt} of {self._LAYOUT_ATTEMPTS}')
             else:
-                return True
-        return False
+                self._fault = None
+                return
 
     @telemetry.traced(telemetry.SPAN_ENV_RESET)
     def reset(self, token: dict[str, Any], draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         # The key of the text that the layout draws, in a RoboDojo observation.
         instruction = 'instruction'
         native = self._native_env(token[keys.TOKEN_TASK], int(token[keys.TOKEN_LAYOUT_SET]))
-        self._fault = None
         self._grips = self._open_grips()
-        if self._stable_reset(native, int(draws[self._ENV][keys.DRAW_LAYOUT])):
+        self._reset_layout(native, int(draws[self._ENV][keys.DRAW_LAYOUT]))
+        if self._fault is None:
             self._start_episode(native)
-        else:
-            self._fault = keys.FAULT_UNSTABLE_LAYOUT
         obs = native.get_obs_batch(env_idx_list=[self._ENV])[0]
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: self._observe(obs), protocol.FRAME_GOAL: obs[instruction]}],
