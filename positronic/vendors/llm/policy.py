@@ -615,6 +615,7 @@ class LLMPolicy(Policy):
             'max_calls': self.max_calls,
             'max_invalid': self.max_invalid,
             'timeout': self.endpoint.timeout,
+            'attempt_timeout': self.endpoint.attempt_timeout,
             'images': self.images.value,
             'camera_keys': list(self.camera_keys),
             'camera_mounts': [mount.model_dump(mode='json') for mount in self.camera_mounts],
@@ -667,6 +668,7 @@ class LLMPolicy(Policy):
 
 @cfn.config(
     timeout=120.0,
+    attempt_timeout=None,
     settings={},
     motion=cfn.Config(Motion),
     images=Images.ALWAYS.value,
@@ -687,6 +689,7 @@ class LLMPolicy(Policy):
 def llm(
     model: str | Model,
     timeout: float,
+    attempt_timeout: float | None,
     settings: ModelSettings,
     motion: Motion,
     images: str,
@@ -706,7 +709,13 @@ def llm(
 ) -> LLMPolicy:
     """The LLM policy over a direct model API. Each of ``camera_mounts`` holds the fields of a ``CameraMount``."""
     return LLMPolicy(
-        Endpoint(model, timeout=timeout, settings=settings, cache_breakpoints=cache_breakpoints),
+        Endpoint(
+            model,
+            timeout=timeout,
+            attempt_timeout=attempt_timeout,
+            settings=settings,
+            cache_breakpoints=cache_breakpoints,
+        ),
         motion,
         images=Images(images),
         arms=tuple(arms),
