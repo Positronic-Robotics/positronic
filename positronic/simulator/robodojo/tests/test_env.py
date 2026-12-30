@@ -786,12 +786,14 @@ def test_each_frame_records_the_last_gripper_command_of_each_arm_with_1_for_open
     assert step[keys.COMMANDED_GRIP] == {'.left': 0.75, '.right': 0.75}
 
 
-def test_a_layout_that_fails_the_stability_check_records_no_gripper_command(make_env: _MakeEnv):
+def test_a_layout_that_fails_the_stability_check_gives_the_measured_opening_as_the_gripper_command(make_env: _MakeEnv):
     env, _ = make_env(unstable={3: 3})
 
     obs = _slot(env.reset(_token(), _draws(3)))[protocol.FRAME_OBS]
 
-    assert obs[keys.COMMANDED_GRIP] == {}
+    for arm in keys.ARMS:
+        measured = obs[protocol.arm_channel(protocol.OBS_GRIP, arm)]
+        assert obs[keys.COMMANDED_GRIP][f'.{arm}'] == pytest.approx(1.0 - measured)
     assert obs[keys.PROCESS_SCORE] == 0.0
 
 

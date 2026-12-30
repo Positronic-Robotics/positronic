@@ -56,17 +56,13 @@ class RobodojoAdapter(WireCommandAdapter):
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
         obs = arm_observations(raw_obs, self.arms, self.grip_arms, self._measure)
+        obs[robodojo_keys.COMMANDED_GRIP] = raw_obs[robodojo_keys.COMMANDED_GRIP]
         for logical, camera in self._camera_dict.items():
             obs[logical] = pimm.shared_memory.NumpySMAdapter.lazy_init(raw_obs[camera], None)
         return obs
 
     def privileged(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
-        names = (
-            robodojo_keys.OBJECT_POSE,
-            robodojo_keys.CHECKS,
-            robodojo_keys.PROCESS_SCORE,
-            robodojo_keys.COMMANDED_GRIP,
-        )
+        names = (robodojo_keys.OBJECT_POSE, robodojo_keys.CHECKS, robodojo_keys.PROCESS_SCORE)
         return {name: raw_obs[name] for name in names}
 
     def terminal(self, result: dict[str, Any]) -> dict[str, Any] | None:

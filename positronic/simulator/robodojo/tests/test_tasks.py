@@ -235,8 +235,8 @@ _PRIVILEGED = {
     robodojo_keys.OBJECT_POSE: {'.block_0': np.array([0.1, 0.2, 0.8, 1.0, 0.0, 0.0, 0.0], dtype=np.float32)},
     robodojo_keys.CHECKS: {f'.{robodojo_keys.CHECKS_LEFT}': np.int64(2)},
     robodojo_keys.PROCESS_SCORE: np.float32(15.0),
-    robodojo_keys.COMMANDED_GRIP: {'.left': np.float32(1.0), '.right': np.float32(0.25)},
 }
+_COMMANDED_GRIP = {'.left': np.float32(1.0), '.right': np.float32(0.25)}
 
 
 class _ServedEnv(EnvProtocol):
@@ -263,7 +263,7 @@ class _ServedEnv(EnvProtocol):
             })
         for camera in CAMERAS.values():
             obs[camera] = np.zeros((4, 6, 3), dtype=np.uint8)
-        return {**obs, **_PRIVILEGED}
+        return {**obs, **_PRIVILEGED, robodojo_keys.COMMANDED_GRIP: _COMMANDED_GRIP}
 
     def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         self._steps = 0
@@ -399,7 +399,22 @@ def test_the_privileged_signals_reach_the_eval_from_the_served_env(served: _Serv
         )
         assert privileged[robodojo_keys.CHECKS].value == {f'.{robodojo_keys.CHECKS_LEFT}': 2}
         assert privileged[robodojo_keys.PROCESS_SCORE].value == 15.0
-        assert privileged[robodojo_keys.COMMANDED_GRIP].value == {'.left': 1.0, '.right': 0.25}
+
+
+@pytest.mark.timeout(60.0)
+def test_the_policy_gets_the_gripper_command_that_robodojo_applied_to_each_arm(served: _ServedEnv):
+    ev = robodojo_cfg.stack_bowls.instantiate()
+    (trial,) = ev.tasks()
+    observation = ev.embodiment.observations[robodojo_keys.COMMANDED_GRIP]
+    with pimm.World(virtual_time=True) as world:
+        commanded_grip = world.pair(observation.source)
+        world.start(list(ev.embodiment.control_systems))
+        (proxy,) = ev.embodiment.control_systems
+
+        proxy.reset(trial.prepare_args[eval_keys.SCENE])
+
+        assert commanded_grip.value == _COMMANDED_GRIP
+    assert set(observation.suffixes) == _COMMANDED_GRIP.keys()
 
 
 def test_an_episode_records_the_names_that_a_scorer_reads():
@@ -407,7 +422,8 @@ def test_an_episode_records_the_names_that_a_scorer_reads():
 
     privileged = robodojo_cfg.benchmark.instantiate().privileged
 
-    assert privileged.keys() == signals | {ROBODOJO_COMMANDED_GRIP_SIGNAL}
+    assert privileged.keys() == signals
+    assert robodojo_keys.COMMANDED_GRIP == ROBODOJO_COMMANDED_GRIP_SIGNAL
     assert robodojo_keys.FAULT_UNSTABLE_LAYOUT == ROBODOJO_UNSTABLE_LAYOUT_FAULT
 
 

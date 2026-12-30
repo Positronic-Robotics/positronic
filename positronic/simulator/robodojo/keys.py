@@ -62,8 +62,10 @@ CHECKS_TRIGGER_QUERY_TARGETS = 'trigger_query_targets'
 # RoboDojo's process score after the last step, from 0 to 100. At the end of an episode that RoboDojo ends, it is the
 # score of RoboDojo's own eval, which scores a failed episode as this score / 100.
 PROCESS_SCORE = 'process_score'
-# The last gripper command of each arm as RoboDojo reports it, 1 for open: ``.<arm>`` -> the value. The wire grip is
-# the measured closure.
+
+# The gripper command that RoboDojo last applied to each arm, 1 for open: ``.<arm>`` -> the value. RoboDojo limits a
+# command to a part of the range around the measured opening, and gives its policies the limited command as the state of
+# the gripper. The wire grip is the measured closure.
 COMMANDED_GRIP = 'commanded_grip'
 
 # RoboDojo's eval config of the dual ARX X5 robot, in its ``env_cfg`` directory.
