@@ -18,6 +18,8 @@ HANDOFF_TIME = 'camera.handoff'
 FRAME_NUMBER = 'camera.frame_number'
 # The meta of each camera of a rig, keyed by its image signal, in the statics of each episode.
 CAMERAS = 'cameras'
+# The configured dimensions of the right view delivered in a camera frame, when present.
+RIGHT_SIZE = 'right_size'
 # The 3x3 camera matrix of the image that a camera sends, in the meta of the camera.
 CAMERA_MATRIX = 'camera_matrix'
 # The (width, height) in pixels of one rectified eye of a stereo pair, in the `stereo_meta` of a `StereoSource`.

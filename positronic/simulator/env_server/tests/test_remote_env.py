@@ -33,6 +33,7 @@ from positronic.drivers.roboarm.models import GRIPPER_SITE
 from positronic.eval import InferenceCharge, mount_pose
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy
+from positronic.policy.base import Capabilities
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 from positronic.policy.tests.test_harness import StubPolicy
@@ -1095,10 +1096,10 @@ class _JointposChunks(Policy):
         self.fps = fps
         self.chunks = 0
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         return (
             yield from Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(self.fps)).run(
-                runtime, self.infer
+                runtime, capabilities, self.infer
             )
         )
 

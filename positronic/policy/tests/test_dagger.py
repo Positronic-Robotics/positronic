@@ -11,7 +11,7 @@ from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.eval import InferenceCharge
 from positronic.policy import control, keys
-from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.base import Capabilities, Policy, PolicyEnd, Step
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
@@ -32,7 +32,7 @@ class Script(Policy):
     def meta(self):
         return self.metadata
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         try:
             for name, value in self.runtime_meta.items():
                 runtime.set_metadata(name, value)
@@ -92,7 +92,7 @@ def test_the_commands_of_a_base_that_is_not_selected_are_its_shadow_as_plain_val
 
 def test_sibling_frame_declarations_do_not_grant_pose_access(runtime):
     class JointsOnly(Policy):
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             obs = yield
             assert robot_keys.EE_POSE not in obs
             yield Step({robot_keys.ROBOT_COMMAND: CartesianPosition(geom.Transform3D.identity)}, 10)

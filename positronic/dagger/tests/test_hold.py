@@ -21,7 +21,17 @@ from positronic.keys import (
     TARGET_EE_POSE,
     TARGET_GRIP,
 )
-from positronic.policy.base import Policy, PolicyEnd, PolicyGenerator, Runtime, Sample, Signature, Step, prepare
+from positronic.policy.base import (
+    Capabilities,
+    Policy,
+    PolicyEnd,
+    PolicyGenerator,
+    Runtime,
+    Sample,
+    Signature,
+    Step,
+    prepare,
+)
 from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURCE, NO_SOURCE, SHADOW
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
@@ -66,7 +76,7 @@ class Source(Policy):
     def meta(self):
         return self._meta
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         try:
             obs = yield
             call = 0
@@ -393,13 +403,13 @@ def test_the_hold_forwards_its_policy_first_yield():
     initial = Signature(required=(GRIP,))
 
     class Wrapped(Policy):
-        def run(self, runtime: Runtime) -> PolicyGenerator:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             yield initial
             return PolicyEnd.COMPLETE
 
     policy = SwitchHold(Wrapped(), CHANNELS, {None: LIMIT})
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
-        with prepare(policy.run(runtime)) as run:
+        with prepare(policy.run(runtime, Capabilities())) as run:
             assert run.signature is initial
 
 
@@ -485,3 +495,20 @@ def test_releasing_a_hold_rechecks_an_arm_target_withheld_while_only_the_grip_wa
     assert steps[3].commands == {}
     assert steps[4].commands[TARGET_GRIP] == 0.0
     np.testing.assert_allclose(_rig_joints(steps), np.zeros((5, 2)))
+
+
+@pytest.mark.parametrize('measured', [True, False])
+def test_switch_hold_offers_feedback_to_the_suspended_source_only_with_measured_grip(measured: bool):
+    class Base(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            assert (CONTROL_GRIP in capabilities.observations) == measured
+            yield
+            return PolicyEnd.COMPLETE
+
+    manager = Source([{TARGET_GRIP: 0.3}])
+    policy = SwitchHold(Dagger(Base(), manager, shadow_base=False), CHANNELS, {})
+    offered = Capabilities(frozenset({GRIP, *OBS.TIME_KEYS} if measured else OBS.TIME_KEYS))
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with prepare(policy.run(runtime, offered)) as run:
+            obs = {GRIP: 0.2} if measured else {}
+            assert run.send({**obs, **runtime.start_tick()}).commands == {TARGET_GRIP: 0.3}

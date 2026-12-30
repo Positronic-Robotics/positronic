@@ -18,7 +18,7 @@ from positronic import telemetry, telemetry_keys
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.image import CropBox, Resample, ResizeMode, fitted_size, zero_padded
 from positronic.gui.video_stream import AnnexBEncoder
-from positronic.policy.base import Obs, ProcessorGenerator
+from positronic.policy.base import Capabilities, Obs, ProcessorGenerator
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_positive_int
 
@@ -142,6 +142,9 @@ class EncodeImages(Codec):
             return encode_jpeg(image, self._quality)
         return encode_jpeg(image, self._quality, opencv_jpeg)
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
     def encode(self, data: Obs) -> Obs:
         images: list[np.ndarray] = []
 
@@ -187,6 +190,9 @@ class EncodeVideo(Codec):
         if not isinstance(value, np.ndarray) or value.dtype != np.uint8 or value.ndim != 3 or value.shape[-1] != 3:
             raise ValueError(f'Video path {list(path)!r} selects no uint8 RGB image of shape (H, W, 3)')
         return b''.join(unit.data for unit in self._encoders[path].encode(value))
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
 
     def encode(self, data: Obs) -> Obs:
         for path in self._encoders:
@@ -349,6 +355,9 @@ class TransformImages(Codec):
 
         return self._map_images(data, replace)
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
     def encode(self, data):
         _, frames = self._collect_frames(data)
         return self._replace_frames(data, frames)
@@ -465,6 +474,9 @@ class EncodeDepth(Codec):
     def from_spec_args(cls, **args: Any) -> Self:
         depths = args.pop('depths')
         return cls({field: (key, (width, height)) for field, (key, (width, height)) in depths.items()}, **args)
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return Capabilities(frozenset(field for field, (key, _) in self._depths.items() if key in parent.observations))
 
     def encode(self, data: Obs) -> dict:
         return {

@@ -14,7 +14,7 @@ from pimm.time import Time
 from positronic import telemetry, telemetry_keys
 from positronic.eval import InferenceCharge
 from positronic.policy import executor as module
-from positronic.policy.base import NotAnswered, Policy, PolicyEnd, QueueFull, Step, prepare
+from positronic.policy.base import Capabilities, NotAnswered, Policy, PolicyEnd, QueueFull, Step, prepare
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import ExecutionRuntime, Executor, WaitResult, WaitStatus, _UnchargedAnswer
 from positronic.policy.keys import OBS
@@ -95,7 +95,7 @@ def test_worker_span_keeps_parent_after_processor_yields(executors, tmp_path):
 
     class Submit(Policy):
         @telemetry.instrument(profile=telemetry.Level.STEP)
-        def run(self, runtime):
+        def run(self, runtime, capabilities: Capabilities):
             yield
             answer = runtime.submit(work)
             yield Step({}, 1)
@@ -104,7 +104,7 @@ def test_worker_span_keeps_parent_after_processor_yields(executors, tmp_path):
             return PolicyEnd.COMPLETE
 
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'async-stack'):
-        with prepare(Submit().run(runtime)) as run, closing(runtime):
+        with prepare(Submit().run(runtime, Capabilities())) as run, closing(runtime):
             try:
                 assert run.send({}) == Step({}, 1)
                 release.set()

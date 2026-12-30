@@ -14,7 +14,7 @@ from positronic.cfg import codecs
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.image import CropBox
 from positronic.drivers.roboarm.models import YAM_JOINTS
-from positronic.policy.base import Obs
+from positronic.policy.base import Capabilities, Obs
 from positronic.policy.codecs import Codec, FlipGrip, bimanual_joints_state
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
@@ -101,6 +101,12 @@ class AbcObservationCodec(Codec):
         width, height = VIEW_SIZE
         frame = image.transform_frame(box.crop(frame), width, height, mode=image.ResizeMode.PAD)
         return np.ascontiguousarray(frame.transpose(2, 0, 1))
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        names = {abc_dit.IMAGES, abc_dit.STATE, abc_dit.PROMPT}
+        if self._action_prefix is not None:
+            names.update((abc_dit.PREFIX_LENGTH, abc_dit.EXECUTED_ACTIONS))
+        return Capabilities(frozenset(names))
 
     def encode(self, inputs: Obs) -> dict[str, Any]:
         task = inputs.get(keys.TASK, '')

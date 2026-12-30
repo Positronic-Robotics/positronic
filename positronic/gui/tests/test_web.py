@@ -24,6 +24,7 @@ from positronic.gui.web import (
 )
 from positronic.policy import Policy, PolicyEnd
 from positronic.policy import keys as policy_keys
+from positronic.policy.base import Capabilities
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 CONFIGURED = 'put the cup in the tote'
@@ -45,7 +46,7 @@ class _Policy(Policy):
     def meta(self):
         return {policy_keys.TYPE: 'remote'}
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         yield
         return PolicyEnd.COMPLETE
 

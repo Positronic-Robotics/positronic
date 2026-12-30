@@ -9,7 +9,7 @@ from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition
 from positronic.eval import InferenceCharge
 from positronic.keys import ROBOT_COMMAND, TARGET_GRIP
 from positronic.policy import control
-from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.base import Capabilities, Policy, PolicyEnd, Step
 from positronic.policy.blend import mix
 from positronic.policy.dagger import Blend
 from positronic.policy.executor import Executor
@@ -90,7 +90,7 @@ class Script(Policy):
     def __init__(self, *steps):
         self.steps = steps
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         yield
         for step in self.steps:
             if isinstance(step, PolicyEnd):
