@@ -864,7 +864,8 @@ def test_the_panel_tells_that_the_robot_holds_still_after_a_hand_back_to_a_model
     drives = Badge('Model selected. Press A to take over.', service.CONTROL_OFF_COLOUR)
     with _Headset(service) as headset:
         with _press_in_ready_wait(service, headset, b=1.0):
-            run = start_policy(runtime, SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
+            hold = SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit})
+            run = start_policy(runtime, hold, offered=OBS)
         _drive_until(run, lambda _: drives in service.view_text().lines)
         headset.press(a=1.0)
         _drive_until(run, lambda step: step.outputs[CONTROL_SOURCE] == MANAGER)
