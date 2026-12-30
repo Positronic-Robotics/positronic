@@ -25,6 +25,7 @@ from positronic.policy.base import (
     Runtime,
     Signature,
     Step,
+    UnmetNeeds,
     prepare,
 )
 from positronic.policy.codecs import (
@@ -34,6 +35,7 @@ from positronic.policy.codecs import (
     RenameObservationFields,
     ResizeMode,
     SelectObservationFields,
+    StateObservationCodec,
     TransformImages,
 )
 from positronic.policy.executor import Executor, WaitStatus
@@ -171,7 +173,7 @@ def test_sequential_rejects_two_frame_conversions(translation):
     ) | TransformImages(640, 640, mode=ResizeMode.BOUND)
     schedule = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10))
     stack = Sequential(outer, schedule)
-    assert stack.meta() == outer.meta | schedule.meta()
+    assert stack.meta() == outer.meta() | schedule.meta()
     with pytest.raises(ValueError, match='Only one component'):
         Sequential(stack, inner).meta()
 
@@ -195,7 +197,6 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
             events.append(f'{self.name}.decode')
             return {name: value + self.factor for name, value in data.items()}
 
-        @property
         def meta(self):
             return {'codec': {self.name: self.factor}}
 
@@ -367,3 +368,88 @@ def test_a_parent_can_decline_to_start_its_child():
             with pytest.raises(StopIteration) as end:
                 run.send({})
             assert end.value.value is PolicyEnd.GIVE_UP
+
+
+def test_declared_inputs_are_translated_through_a_rename_and_an_optional_selection():
+    class Inspect(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            obs = yield Signature(required=('view',), optional=('extra',))
+            yield Step({keys.TARGET_GRIP: obs['view']}, 42)
+            return PolicyEnd.COMPLETE
+
+    depth = keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH)
+    stack = Sequential(
+        RenameObservationFields({keys.WRIST_IMAGE: 'renamed'}),
+        SelectObservationFields({'view': 'renamed', 'extra': depth}, optional=('extra',)),
+        Inspect(),
+    )
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with prepare(stack.run(runtime, Capabilities(frozenset({keys.WRIST_IMAGE, depth})))) as run:
+            assert run.signature is not None
+            assert run.signature.resolve([keys.WRIST_IMAGE]) == {keys.WRIST_IMAGE}
+            assert run.signature.resolve([keys.WRIST_IMAGE, depth, keys.GRIP]) == {keys.WRIST_IMAGE, depth}
+            with pytest.raises(UnmetNeeds, match=keys.WRIST_IMAGE):
+                run.signature.resolve([keys.GRIP])
+
+
+def test_a_schedule_supplies_its_own_request_fields_to_the_wrapped_function():
+    seen = []
+
+    def infer(obs: Obs):
+        seen.append(obs)
+        return [{}]
+
+    stack = Sequential(
+        Periodic(10),
+        ChunkedSchedule(fps=10),
+        StateObservationCodec({'state': {keys.JOINTS: 2, keys.GRIP: 1}})
+        & SelectObservationFields({'index': policy_keys.SAMPLE_INDEX, 'call': policy_keys.CALL_ID}),
+    )
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with prepare(
+            stack.run(runtime, Capabilities(frozenset({*policy_keys.OBS.TIME_KEYS, keys.JOINTS, keys.GRIP})), infer)
+        ) as run:
+            assert run.signature is not None
+            offered = {**runtime.start_tick(), keys.JOINTS: [1, 2], keys.GRIP: 0.5}
+            assert run.signature.resolve(offered) == offered.keys()
+            assert not seen
+            run.send(offered)
+            assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+    assert len(seen) == 1
+    np.testing.assert_equal(seen[0]['state'], [1, 2, 0.5])
+    assert seen[0]['index'] == 0
+    assert 'call' in seen[0]
+
+
+def test_parallel_field_selectors_can_supply_different_required_inputs_of_the_same_child():
+    class Inspect(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            obs = yield Signature(required=('view', 'state'))
+            yield Step({}, 1, outputs=obs)
+            return PolicyEnd.COMPLETE
+
+    views = SelectObservationFields({'view': keys.WRIST_IMAGE}, optional=('view',))
+    state = SelectObservationFields({'state': keys.JOINTS})
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with prepare(
+            Sequential(views & state, Inspect()).run(runtime, Capabilities(frozenset({keys.WRIST_IMAGE, keys.JOINTS})))
+        ) as run:
+            assert run.signature is not None
+            assert run.signature.required == {keys.JOINTS, keys.WRIST_IMAGE}
+            assert run.send({keys.WRIST_IMAGE: 1, keys.JOINTS: 2}).outputs == {'view': 1, 'state': 2}
+
+
+def test_a_pass_through_branch_cannot_require_a_field_only_its_sibling_produces():
+    class Inspect(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            assert capabilities.observations == {keys.JOINTS, 'position'}
+            obs = yield Signature(required=('position',))
+            yield Step({}, 1, outputs=obs)
+            return PolicyEnd.COMPLETE
+
+    codec = Metadata({}) & SelectObservationFields({'position': keys.JOINTS})
+    offered = Capabilities(frozenset({keys.JOINTS}))
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with prepare(Sequential(codec, Inspect()).run(runtime, offered)) as run:
+            assert run.signature == Signature(required=(keys.JOINTS,))
+            assert run.send({keys.JOINTS: 7}).outputs == {'position': 7}

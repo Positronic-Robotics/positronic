@@ -83,7 +83,7 @@ def test_pose_conversion_preserves_training_timelines_metadata_and_actions():
         np.testing.assert_array_equal(training['pose'][i][0], codec.encode({'pose': pose})['pose'])
     assert training.meta == episode.meta
     assert training['other'] == 'label'
-    assert codec.meta == codec.training_encoder.meta == {}
+    assert codec.meta() == codec.training_encoder.meta == {}
     result = ({'actions': np.ones((1, 3, 7))}, {'timing': 0.1})
     assert codec.decode(result) is result
 
@@ -238,8 +238,8 @@ def test_encode_passes_through_when_no_pose_key_is_present():
 
 def test_states_the_frame_it_speaks_for_each_key():
     codec = ChangeEEFrame(ROBOLAB_FRAME)
-    _assert_states(codec.meta, (obs_keys.EE_POSE, obs_keys.TARGET_EE_POSE), GRIPPER_SITE, TO_ROBOLAB)
-    assert codec.training_encoder.meta == codec.meta
+    _assert_states(codec.meta(), (obs_keys.EE_POSE, obs_keys.TARGET_EE_POSE), GRIPPER_SITE, TO_ROBOLAB)
+    assert codec.training_encoder.meta == codec.meta()
 
 
 @pytest.mark.parametrize('commands_path', [None, RTC_PREFIX_PATH])
@@ -252,14 +252,14 @@ def test_survives_the_wire_spec_round_trip(commands_path):
     pose_c = _pose([0.3, 0.1, 0.4], [0.2, -0.3, 0.5])
     obs = {obs_keys.EE_POSE: pose_c.as_vector(QUAT)}
     np.testing.assert_array_equal(rebuilt.encode(obs)[obs_keys.EE_POSE], codec.encode(obs)[obs_keys.EE_POSE])
-    assert rebuilt.meta == codec.meta
+    assert rebuilt.meta() == codec.meta()
 
 
 def test_the_wire_spec_states_the_frame_as_the_frame_entry_does():
     """The spec's ``transform`` is the ``offset`` of the frame, in the vector form of the ``EE_FRAMES`` entry."""
     codec = ChangeEEFrame(ROBOLAB_FRAME)
     args = codec.to_spec()[ARGS]
-    for stated in codec.meta[roboarm_keys.EE_FRAMES].values():
+    for stated in codec.meta()[roboarm_keys.EE_FRAMES].values():
         assert (args['site'], args['transform']) == (stated['site'], stated['offset'])
 
 

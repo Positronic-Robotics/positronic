@@ -73,14 +73,14 @@ from positronic.policy.base import (
     Sample,
     Signature,
     Step,
+    UnmetNeeds,
     prepare,
 )
-from positronic.policy.codecs import ChangeEEFrame, Metadata, PolicyCommandError, SelectObservationFields, UnpackSamples
+from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError, SelectObservationFields, UnpackSamples
 from positronic.policy.dagger import MANAGER, Dagger
 from positronic.policy.executor import Executor, _UnchargedAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
 from positronic.policy.keys import OBS
-from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.remote import round_trip
 from positronic.policy.sequential import Sequential
@@ -100,7 +100,8 @@ FRAME_NS = 33_333_333
 class StubPolicy(Policy):
     """Emit a fixed command and retain observations for harness and environment integration tests."""
 
-    def __init__(self, command=None, target_grip=0.33):
+    def __init__(self, command=None, target_grip=0.33, *, signature: Signature | None = None):
+        self.signature = signature
         self.command = (
             command
             if command is not None
@@ -109,9 +110,12 @@ class StubPolicy(Policy):
         self.target_grip = target_grip
         self.observations = []
 
+    def inputs(self, capabilities: Capabilities) -> Signature | None:
+        return self.signature
+
     def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
         unpack = UnpackSamples()
-        obs = yield
+        obs = yield self.inputs(capabilities)
         while True:
             self.observations.append(unpack.encode(obs))
             obs = yield Step(
@@ -130,14 +134,14 @@ class FramedPolicy(StubPolicy):
         super().__init__(command)
         self.frames = frames
 
-    def meta(self):
-        return ee_frames_entry(self.frames)
+    def inputs(self, capabilities: Capabilities) -> Signature:
+        return Signature(optional=capabilities.observations, ee_frames=self.frames)
 
 
 class RemoteStubPolicy(StubPolicy):
     """Exercise round-trip telemetry without a network or model dependency."""
 
-    def run(self, runtime, capabilities: Capabilities):
+    def run(self, runtime: Runtime, capabilities: Capabilities):
         answer = [{keys.ROBOT_COMMAND: self.command, keys.TARGET_GRIP: self.target_grip}]
         reply = Mock(return_value=Reply(answer, b''))
         session = Mock(infer_reply=reply, served_timing={}, wire_timing={}, sent_alone=True)
@@ -220,9 +224,7 @@ def observed_harness():
         harness.deadline_ns._bind(Trace(world.clock), clock=world.clock)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
         with prepare(Observe().run(runtime, Capabilities())) as policy_run, closing(runtime):
-            step = partial(
-                harness._step, frozenset(), frozenset(), Needs(), runtime, policy_run, None, _GcSteps(harness._gc)
-            )
+            step = partial(harness._step, frozenset(), frozenset(), runtime, policy_run, None, _GcSteps(harness._gc))
             yield world, harness, emitters, serializers, calls, step
 
 
@@ -1349,12 +1351,10 @@ def test_simulated_act_cadence_and_uncharged_boundaries(delay, prepare):
 
 class Hold(Policy):
     def run(self, runtime, capabilities: Capabilities):
+        telemetry.set_static('config', {'name': 'hold'})
         obs = yield
         while True:
             obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
-
-    def meta(self):
-        return {'config': {'name': 'hold'}}
 
 
 @pytest.mark.parametrize('record', [False, True])
@@ -1533,23 +1533,20 @@ def test_an_initial_instruction_is_recorded_once_at_the_first_observation(episod
     assert episode.static[keys.TASK] == 'retained instruction'
 
 
-def test_run_metadata_overrides_definition_and_is_snapshotted_before_cleanup(episode_harness, tmp_path):
+def test_static_telemetry_is_snapshotted_before_cleanup(episode_harness: SimpleNamespace):
     class Record(Policy):
-        def meta(self):
-            return {'config.name': 'record', 'config.status': 'initial'}
-
         def run(self, runtime, capabilities: Capabilities):
             events = []
-            runtime.set_metadata('config', {'status': 'active'})
+            telemetry.set_static('config', {'name': 'record', 'status': 'active'})
             try:
                 obs = yield
                 events.append('started')
-                runtime.set_metadata('events', events)
+                telemetry.set_static('events', list(events))
                 while True:
                     obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
             finally:
                 events.append('closed')
-                runtime.set_metadata('events', events)
+                telemetry.set_static('events', list(events))
 
     h = episode_harness
     policy = Record()
@@ -1949,11 +1946,12 @@ def test_episode_spans_include_reset_and_recorder_flush(episode_harness, tmp_pat
 
 
 class SetsServerMetaOnFirstStep(Hold):
-    """Sets runtime metadata once it runs, as a remote policy does when its session opens."""
+    """Reports static telemetry once it runs, as a remote policy does when its session opens."""
 
     def run(self, runtime, capabilities: Capabilities):
         obs = yield
-        runtime.set_metadata(policy_keys.SERVER, {policy_keys.TYPE: 'stub', 'stack': [{'name': 'x'}]})
+        telemetry.set_static('config', {'name': 'hold'})
+        telemetry.set_static(policy_keys.SERVER, {policy_keys.TYPE: 'stub', 'stack': [{'name': 'x'}]})
         while True:
             obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
 
@@ -2006,7 +2004,7 @@ def test_an_episode_stopped_in_its_reset_still_names_the_policy(episode_harness,
         list(h.loop)
     spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
     episode = next(s for s in spans if s.name == telemetry_keys.SPAN_EPISODE)
-    assert episode.attrs[f'{policy_keys.POLICY_META}.config.name'] == 'hold'
+    assert episode.attrs[f'{policy_keys.POLICY_META}.{policy_keys.TYPE}'] == 'hold'
 
 
 @pytest.mark.parametrize('level', list(telemetry.Level))
@@ -2104,19 +2102,10 @@ def test_an_encode_that_outlives_its_episode_does_not_count_for_the_next_episode
         telemetry.record_span(telemetry_keys.SPAN_POLICY_ENCODE, start_ns, start_ns + 1_000_000)
         encoded.set()
 
-    class FailsItsCleanupWithAWorkerInFlight(Policy):
-        running = False
-
-        def meta(self):
-            # The episode cleanup reads the metadata before it closes the runtime, so the worker is not drained.
-            if self.running:
-                raise RuntimeError('the metadata fails at the cleanup')
-            return {}
-
+    class StartsBackgroundEncode(Policy):
         def run(self, runtime, capabilities: Capabilities):
             obs = yield
-            self.running = True
-            runtime.submit(encode_when_released)
+            threading.Thread(target=copy_context().run, args=(encode_when_released,)).start()
             while True:
                 obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 10_000_000)
 
@@ -2127,7 +2116,7 @@ def test_an_encode_that_outlives_its_episode_does_not_count_for_the_next_episode
                 obs = yield Step({MOTOR: 1}, obs[OBS.TIME_NS] + 10_000_000)
 
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'test-encode-outlives-episode'):
-        for start_ns, policy in ((0, FailsItsCleanupWithAWorkerInFlight()), (1_000_000_000, EveryTenMs())):
+        for start_ns, policy in ((0, StartsBackgroundEncode()), (1_000_000_000, EveryTenMs())):
             h.observation.emit(1)
             h.caller(Rollout(Task('move', None), policy, None))
             h.world.clock.advance_to_ns(start_ns)
@@ -3449,7 +3438,9 @@ def test_every_command_is_recorded_when_completions_reenter_at_one_simulated_ins
     assert len(episode[POSITION]) == 1
 
 
-def test_the_design_example_labels_the_commands_of_a_dagger_record_with_an_empty_handback(episode_harness, tmp_path):
+def test_the_processor_guide_labels_commands_in_a_dagger_record_with_an_empty_handback(
+    episode_harness: SimpleNamespace, tmp_path: Path
+):
     h = episode_harness
 
     class Manager(Policy):
@@ -3469,7 +3460,8 @@ def test_the_design_example_labels_the_commands_of_a_dagger_record_with_an_empty
     assert list(source.values()) == ['base', 'manager', 'manager', 'base']
     assert list(episode[MOTOR].values()) == [1, 42, 43]
     assert source.timestamps(EMITTED_WORLD)[-1] > episode[MOTOR].timestamps(EMITTED_WORLD)[-1]
-    blocks = re.findall(r'```python\n(.*?)```', (Path(dagger_module.__file__).parent / 'DESIGN.md').read_text(), re.S)
+    guide = Path(dagger_module.__file__).with_name('PROCESSORS.md')
+    blocks = re.findall(r'```python\n(.*?)```', guide.read_text(), re.S)
     (example,) = [block for block in blocks if 'step_sources(episode)' in block]
     names = {'episode': episode, 'channel': MOTOR}
     exec(example, names)
@@ -4030,7 +4022,7 @@ def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, arm_meta=Non
         arm_meta_out = pimm.ControlSystemEmitter(device)
         embodiment = Embodiment(
             descriptor='robot',
-            observations={keys.ROBOT_STATE: Observation(state_out, Serializers.robot_state)},
+            observations={keys.ROBOT_STATE: Observation(state_out, Serializers.robot_state, Serializers.ARM_STATE)},
             commands={
                 keys.ROBOT_COMMAND: Command(pimm.FakeReceiver(device), Serializers.robot_command),
                 keys.TARGET_GRIP: Command(pimm.FakeReceiver(device), None),
@@ -4137,6 +4129,18 @@ def test_the_workspace_box_the_policy_gets_is_not_a_recorded_signal(tmp_path):
     assert not any(name.startswith(roboarm_keys.WORKSPACE_BOUNDS) for name in episode.signals)
 
 
+def test_reporting_frames_to_telemetry_does_not_grant_pose_access():
+    class ReportsFrames(StubPolicy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            telemetry.set_static(roboarm_keys.EE_FRAMES, ee_frames_entry(RIG_FRAMES)[roboarm_keys.EE_FRAMES])
+            return (yield from super().run(runtime, capabilities))
+
+    policy = ReportsFrames()
+    with pytest.raises(PolicyCommandError, match=keys.ROBOT_COMMAND):
+        run_robot_rollout(policy, writer=MemoryDataset()).result()
+    assert keys.EE_POSE not in policy.observations[0]
+
+
 def test_a_policy_that_states_no_frames_observes_no_pose():
     policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
     assert run_robot_rollout(policy, robot_meta=bundled_franka_model()).result()[eval_keys.TERMINATED] is True
@@ -4178,20 +4182,9 @@ def test_a_policy_that_states_only_the_frame_of_the_pose_it_reads_fails_at_its_f
     assert commands == []
 
 
-class NeedyPolicy(StubPolicy):
-    """A ``StubPolicy`` that states ``needs``."""
-
-    def __init__(self, needs, command=None):
-        super().__init__(command)
-        self.needs = needs
-
-    def meta(self):
-        return needs_entry(self.needs)
-
-
 @pytest.mark.parametrize('in_sequence', [False, True])
 def test_a_first_observation_that_lacks_a_need_fails_the_episode_before_the_policy_gets_it(in_sequence: bool):
-    policy = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE, keys.EE_POSE, keys.JOINTS)))
+    policy = StubPolicy(signature=Signature(required=(keys.WRIST_IMAGE, keys.EE_POSE, keys.JOINTS)))
     commands = []
     with pytest.raises(UnmetNeeds) as error:
         run_robot_rollout(Sequential(policy) if in_sequence else policy, commands=commands).result()
@@ -4207,7 +4200,9 @@ def test_a_first_observation_that_lacks_a_need_fails_the_episode_before_the_poli
 
 
 def test_a_policy_whose_needs_the_run_gives_gets_each_observation():
-    policy = NeedyPolicy(Needs(observations=(keys.JOINTS, keys.DESCRIPTOR)), JointPosition(positions=np.zeros(7)))
+    policy = StubPolicy(
+        JointPosition(positions=np.zeros(7)), signature=Signature(required=(keys.JOINTS, keys.DESCRIPTOR, OBS.TIME_NS))
+    )
     assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
     assert len(policy.observations) == 1
 
@@ -4219,60 +4214,28 @@ def test_dagger_checks_the_observations_its_base_needs_before_the_first_command(
             while True:
                 obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
 
-    met = NeedyPolicy(Needs(observations=(keys.JOINTS,)), JointPosition(positions=np.zeros(7)))
+    met = StubPolicy(JointPosition(positions=np.zeros(7)), signature=Signature(required=(keys.JOINTS, OBS.TIME_NS)))
     assert run_robot_rollout(Dagger(met, Idle())).result()[eval_keys.TERMINATED] is True
     assert len(met.observations) == 1
 
-    lacking = NeedyPolicy(Needs(observations=(keys.WRIST_IMAGE,)))
+    lacking = StubPolicy(signature=Signature(required=(keys.WRIST_IMAGE,)))
     commands = []
-    with pytest.raises(UnmetNeeds, match='\n  base: observation image.wrist: the run gives no image.wrist\n'):
+    with pytest.raises(UnmetNeeds, match=keys.WRIST_IMAGE):
         run_robot_rollout(Dagger(lacking, Idle()), commands=commands).result()
     assert lacking.observations == []
     assert commands == []
 
 
-class RecordingNeedsPolicy(StubPolicy):
-    """A ``StubPolicy`` whose run writes ``needs`` as its ``NEEDS`` before its first yield, as a remote run does once
-    its session opens."""
-
-    def __init__(self, needs, command=None):
-        super().__init__(command)
-        self.needs = needs
-
-    def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
-        runtime.set_metadata(policy_keys.NEEDS, needs_entry(self.needs)[policy_keys.NEEDS])
-        return (yield from super().run(runtime, capabilities))
-
-
-@pytest.mark.parametrize('in_sequence', [False, True])
-def test_a_run_that_records_needs_as_it_starts_fails_on_a_first_observation_that_lacks_them(in_sequence: bool):
-    policy = RecordingNeedsPolicy(Needs(observations=(keys.WRIST_IMAGE, keys.JOINTS)))
-    commands = []
+@pytest.mark.parametrize('field', [keys.WRIST_IMAGE, keys.EE_POSE])
+def test_the_harness_checks_the_inputs_of_a_codec_and_of_the_run_it_wraps(field: str):
+    inner = StubPolicy(signature=Signature(required=(field,)))
+    fields = SelectObservationFields({keys.TASK: keys.TASK, field: field}, optional=(field,))
     with pytest.raises(UnmetNeeds) as error:
-        run_robot_rollout(Sequential(policy) if in_sequence else policy, commands=commands).result()
-    assert str(error.value) == (
-        'This run does not give what the policy needs.\n'
-        '  observation image.wrist: the run gives no image.wrist\n'
-        f'The run gives the observations: descriptor, {OBS.TICK}, {OBS.TIME_NS}, '
-        'robot_state.dq, robot_state.q, robot_state.status'
-    )
-    assert policy.observations == []
-    assert commands == []
-
-
-def test_a_run_that_records_needs_the_run_gives_gets_each_observation():
-    policy = RecordingNeedsPolicy(Needs(observations=(keys.JOINTS,)), JointPosition(positions=np.zeros(7)))
-    assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
-    assert len(policy.observations) == 1
-
-
-def test_the_harness_checks_the_needs_of_a_codec_and_of_the_run_it_wraps():
-    inner = RecordingNeedsPolicy(Needs(observations=(keys.WRIST_IMAGE,)), JointPosition(positions=np.zeros(7)))
-    policy = Sequential(Metadata(needs_entry(Needs(observations=(keys.TASK,)))), inner)
-    with pytest.raises(UnmetNeeds) as error:
-        run_robot_rollout(policy).result()
-    assert f'observation {keys.TASK}: the run gives no {keys.TASK}' in str(error.value)
-    assert f'observation {keys.WRIST_IMAGE}: the run gives no {keys.WRIST_IMAGE}' in str(error.value)
+        run_robot_rollout(Sequential(fields, inner)).result()
+    assert f'observation {field}: the run gives no {field}' in str(error.value)
+    if field == keys.EE_POSE:
+        # The rig offers the pose and task, but withholds the unframed pose and has no task text.
+        assert f'observation {keys.TASK}: the run gives no {keys.TASK}' in str(error.value)
     assert inner.observations == []
 
 
@@ -4284,7 +4247,7 @@ class ArmPolicy(FramedPolicy):
         self.channel = channel
 
     def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
-        obs = yield
+        obs = yield self.inputs(capabilities)
         while True:
             self.observations.append(obs)
             obs = yield Step({self.channel: self.command}, obs[OBS.TIME_NS] + 100_000_000)
@@ -4403,28 +4366,6 @@ def test_a_policy_that_states_the_rig_site_sees_the_pose():
     np.testing.assert_allclose(commands[0].pose.translation, policy.command.pose.translation)
 
 
-class RecordingFramesPolicy(StubPolicy):
-    """A ``StubPolicy`` whose run writes ``frames`` as its ``EE_FRAMES`` before its first yield, as a remote run
-    does once its session opens."""
-
-    def __init__(self, frames):
-        super().__init__()
-        self.frames = frames
-
-    def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
-        runtime.set_metadata(roboarm_keys.EE_FRAMES, ee_frames_entry(self.frames)[roboarm_keys.EE_FRAMES])
-        return (yield from super().run(runtime, capabilities))
-
-
-def test_a_run_that_records_the_rig_site_as_it_starts_sees_only_the_poses_it_states():
-    framed = {signal: EEFrame(site=GRIPPER_SITE) for signal in (keys.EE_POSE, keys.TARGET_EE_POSE, keys.JOINTS)}
-    static_meta = {**ROBOT_STATIC_META, **ee_frames_entry(framed)}
-    policy = RecordingFramesPolicy(RIG_FRAMES)
-    assert run_robot_rollout(policy, static_meta).result()[eval_keys.TERMINATED] is True
-    assert keys.JOINTS not in policy.observations[0]
-    np.testing.assert_allclose(policy.observations[0][keys.EE_POSE][:3], [0.1, 0.2, 0.3])
-
-
 def test_a_rig_whose_frames_do_not_parse_raises_the_parse_error_and_not_a_policy_command_error():
     unparsable = {signal: {'site': GRIPPER_SITE, 'offset': [0.0, 0.0, 0.0]} for signal in RIG_FRAMES}
     policy = FramedPolicy(RIG_FRAMES)
@@ -4434,23 +4375,16 @@ def test_a_rig_whose_frames_do_not_parse_raises_the_parse_error_and_not_a_policy
     assert policy.observations == []
 
 
-def test_a_run_that_records_another_site_as_it_starts_is_refused_before_its_first_observation():
-    policy = RecordingFramesPolicy({keys.EE_POSE: EEFrame(site=EE_LINK)})
-    with pytest.raises(ValueError, match=EE_LINK):
-        run_robot_rollout(policy).result()
-    assert policy.observations == []
-
-
-def test_a_frame_codec_around_a_run_that_records_the_frame_of_the_same_pose_is_refused():
-    inner = RecordingFramesPolicy({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)})
+def test_a_frame_codec_around_a_run_that_declares_the_frame_of_the_same_pose_is_refused():
+    inner = FramedPolicy({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)})
     policy = Sequential(UnpackSamples(), ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
     with pytest.raises(ValueError, match='Only one component'):
         run_robot_rollout(policy).result()
     assert inner.observations == []
 
 
-def test_a_frame_codec_around_a_run_that_records_the_frame_of_another_pose_states_both():
-    inner = RecordingFramesPolicy({keys.TARGET_EE_POSE: EEFrame(site=GRIPPER_SITE)})
+def test_a_frame_codec_around_a_run_that_declares_the_frame_of_another_pose_states_both():
+    inner = FramedPolicy({keys.TARGET_EE_POSE: EEFrame(site=GRIPPER_SITE)})
     policy = Sequential(UnpackSamples(), ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.EE_POSE,)), inner)
     assert run_robot_rollout(policy).result()[eval_keys.TERMINATED] is True
     assert keys.EE_POSE in inner.observations[0]
@@ -4498,10 +4432,7 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
 
     runtime = Executor(lambda: now[0], simulated=False, charge=InferenceCharge.NONE)
     with prepare(Slow().run(runtime, Capabilities())) as run, closing(runtime):
-        assert (
-            h.harness._step(frozenset(), frozenset(), Needs(), runtime, run, None, _GcSteps(h.harness._gc))
-            == expected_ns
-        )
+        assert h.harness._step(frozenset(), frozenset(), runtime, run, None, _GcSteps(h.harness._gc)) == expected_ns
 
 
 def test_robot_observation_serialization_and_typed_command_emission():
@@ -4509,7 +4440,11 @@ def test_robot_observation_serialization_and_typed_command_emission():
         device = Passive()
         embodiment = Embodiment(
             descriptor='robot',
-            observations={keys.ROBOT_STATE: Observation(pimm.ControlSystemEmitter(device), Serializers.robot_state)},
+            observations={
+                keys.ROBOT_STATE: Observation(
+                    pimm.ControlSystemEmitter(device), Serializers.robot_state, Serializers.ARM_STATE
+                )
+            },
             commands={
                 keys.ROBOT_COMMAND: Command(pimm.ControlSystemReceiver(device), Serializers.robot_command),
                 keys.TARGET_GRIP: Command(pimm.ControlSystemReceiver(device), None),
@@ -4529,8 +4464,8 @@ def test_robot_observation_serialization_and_typed_command_emission():
         emitter.emit(state)
         policy = FramedPolicy(RIG_FRAMES)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-        with prepare(policy.run(runtime, Capabilities())) as run, closing(runtime):
-            harness._step(frozenset(), frozenset(RIG_FRAMES), Needs(), runtime, run, None, _GcSteps(harness._gc))
+        with prepare(policy.run(runtime, harness._capabilities())) as run, closing(runtime):
+            harness._step(frozenset(), frozenset(RIG_FRAMES), runtime, run, None, _GcSteps(harness._gc))
         obs = policy.observations[0]
         np.testing.assert_allclose(obs[keys.EE_POSE][:3], state.ee_pose.translation)
         np.testing.assert_allclose(obs[keys.JOINTS], state.q)
@@ -4589,6 +4524,7 @@ def test_episode_statics_keep_only_written_viewer_signals(command, expected_pose
     static = dataset.episodes[-1].static
     assert static[eval_keys.JOINT_SIGNALS] == [keys.JOINTS]
     assert static[eval_keys.POSE_SIGNALS] == expected_pose_signals
+    assert static[f'{policy_keys.POLICY_META}.{roboarm_keys.EE_FRAMES}.{keys.EE_POSE}.site'] == GRIPPER_SITE
 
 
 def test_episode_statics_carry_the_meta_of_each_arm_keyed_by_its_joint_signal():
@@ -4777,3 +4713,58 @@ def test_a_missing_observation_still_ends_the_episode_at_its_deadline(episode_ha
     assert h.deadlines.values[-1] == (50_000_000, None)
     next(h.loop)
     assert answer.result() == {eval_keys.TERMINATED: False}
+
+
+@pytest.mark.parametrize('wrapped', [False, True])
+def test_a_suspended_base_with_a_missing_input_prevents_the_manager_from_acting(wrapped: bool):
+    calls = []
+
+    class Base(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            yield Signature(required=(keys.WRIST_IMAGE,))
+            calls.append('base')
+            return PolicyEnd.COMPLETE
+
+    class Manager(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            yield
+            calls.append('manager')
+            yield Step({keys.TARGET_GRIP: 0.3}, 100_000_000)
+            return PolicyEnd.COMPLETE
+
+    base = Sequential(UnpackSamples(), Base()) if wrapped else Base()
+    with pytest.raises(UnmetNeeds, match=keys.WRIST_IMAGE):
+        run_robot_rollout(Dagger(base, Manager(), shadow_base=False)).result()
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    'signature,expected',
+    [
+        (Signature(), set()),
+        (
+            Signature(required=(keys.JOINTS,), optional=(keys.DESCRIPTOR, keys.WRIST_IMAGE)),
+            {keys.JOINTS, keys.DESCRIPTOR},
+        ),
+    ],
+)
+def test_declared_inputs_determine_what_a_policy_receives(signature: Signature, expected: set[str]):
+    seen = []
+
+    class Inspect(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            obs = yield signature
+            seen.append(set(obs))
+            return PolicyEnd.COMPLETE
+
+    run_robot_rollout(Inspect()).result()
+    assert seen == [expected]
+
+
+def test_a_field_selector_cannot_drop_a_required_input_of_a_suspended_base():
+    base = StubPolicy(signature=Signature(required=(keys.WRIST_IMAGE,)))
+    manager = StubPolicy(JointPosition(positions=np.zeros(7)))
+    child = Sequential(SelectObservationFields({keys.JOINTS: keys.JOINTS}), base)
+    with pytest.raises(UnmetNeeds, match=keys.WRIST_IMAGE):
+        run_robot_rollout(Dagger(child, manager, shadow_base=False)).result()
+    assert not manager.observations and not base.observations

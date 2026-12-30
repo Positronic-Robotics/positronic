@@ -67,7 +67,7 @@ def test_image_sizes_from_old_server_stacks_remain_descriptive_metadata(sizes):
     assert isinstance(codec, Codec)
     frame = np.zeros((480, 640, 3), dtype=np.uint8)
     observation = {'camera': frame}
-    assert codec.meta == values
+    assert codec.meta() == values
     assert codec.encode(observation) is observation
 
 

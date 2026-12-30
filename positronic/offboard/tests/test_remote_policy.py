@@ -35,7 +35,6 @@ from positronic.drivers.roboarm.models import (
     EEFrame,
     bundled_franka_model,
     ee_frames_entry,
-    parse_ee_frames,
 )
 from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
@@ -65,7 +64,7 @@ from positronic.offboard.client import (
 )
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Capabilities, Obs, PolicyEnd, Step, prepare
+from positronic.policy.base import Capabilities, Obs, Policy, PolicyEnd, Step, prepare
 from positronic.policy.codecs import (
     ChangeEEFrame,
     ChangesOnly,
@@ -82,7 +81,7 @@ from positronic.policy.codecs import (
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import ExecutionRuntime, Executor, WaitStatus, _UnchargedAnswer
 from positronic.policy.keys import ACTION_FPS, OBS, CallLog
-from positronic.policy.needs import Needs, UnmetNeeds, needs_entry, stated_needs
+from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
 from positronic.policy.processors import (
     ChunkedSchedule,
     ConstantDuration,
@@ -1148,13 +1147,13 @@ def test_remote_chunk_cadence_and_fresh_episode_state(
     local = Sequential(resize, schedule) if resize_first else Sequential(schedule, resize)
     address, model, pipeline = served(local=local, transport=transport)
     policy = RemotePolicy(transport, address)
-    assert policy.meta() == {policy_keys.TYPE: 'remote'}
     assert model.ended_sessions == []
     obs = {'image': np.zeros((16, 16, 3), dtype=np.uint8)}
     for episode in range(2):
         now = [0]
         runtime = Executor(lambda now=now: now[0], simulated=True, charge=InferenceCharge.NONE)
-        run = start_policy(runtime, policy)
+        run = start_policy(runtime, policy, offered=obs)
+        assert statics[policy_keys.TYPE] == 'remote'
         try:
             first = run.send(obs)
             assert isinstance(first, Step)
@@ -1230,7 +1229,7 @@ def test_periodic_jpeg_history_and_prediction_share_one_call(served, transport):
     for episode in range(2):
         now = [0]
         runtime = Executor(lambda now=now: now[0], simulated=True, charge=InferenceCharge.NONE)
-        run = start_policy(runtime, policy)
+        run = start_policy(runtime, policy, offered=('image',))
         try:
             for index in range(3):
                 now[0] = index * 100_000_000
@@ -1275,7 +1274,7 @@ def test_a_declared_prompt_is_in_episode_meta_and_the_task_reaches_the_model_unc
     policy = RemotePolicy('websocket', address)
 
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = start_policy(runtime, policy)
+    run = start_policy(runtime, policy, offered=(keys.TASK,))
     try:
         run.send({keys.TASK: 'the task this episode sends'})
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
@@ -1350,7 +1349,7 @@ def _run_logged_calls(policy: RemotePolicy, obs: Obs, times_ns: tuple[int, ...] 
     now = [0]
     runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
     with telemetry.records_to(log):
-        run = start_policy(runtime, policy)
+        run = start_policy(runtime, policy, offered=obs)
         try:
             for now[0] in times_ns:
                 run.send(obs)
@@ -1404,7 +1403,8 @@ def test_a_synchronous_call_logs_live_episode_times_without_advancing_the_decisi
         telemetry.records_to(log),
         closing(Executor(lambda: now, simulated=True, charge=InferenceCharge.NONE)) as executor,
     ):
-        with closing(ExecutionRuntime(executor)) as runtime, prepare(policy.run(runtime, Capabilities())) as run:
+        capabilities = Capabilities(frozenset(OBS.TIME_KEYS))
+        with closing(ExecutionRuntime(executor)) as runtime, prepare(policy.run(runtime, capabilities)) as run:
             step = run.send(executor.start_tick())
             assert step is not None and step.resume_at_ns == 110_000_000
     series = _logged_series(log)
@@ -1417,7 +1417,7 @@ def test_a_remote_call_that_fails_records_its_error_and_no_answer(served):
     log = EpisodeLog(lambda: Time(world=0))
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
     with telemetry.records_to(log):
-        run = start_policy(runtime, RemotePolicy('websocket', address))
+        run = start_policy(runtime, RemotePolicy('websocket', address), offered=('fail',))
         try:
             run.send({'fail': True})
             runtime.wait(timeout_sec=5)
@@ -1838,7 +1838,7 @@ def test_act_codec_can_run_on_either_side_of_the_connection(served):
     ):
         address, model, _ = served(model=EchoStateModel(), **placement)
         runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-        run = start_policy(runtime, RemotePolicy(transport, address))
+        run = start_policy(runtime, RemotePolicy(transport, address), offered=obs)
         try:
             first = run.send(obs)
             assert isinstance(first, Step)
@@ -1932,7 +1932,7 @@ def test_each_policy_run_starts_a_decodable_video_stream_even_after_a_startup_re
     policy._client = InferenceClient(_FakeWire(dropped, reopened, following), _ADDRESS)
 
     for connection, levels in [(reopened, (50, 60)), (following, (70, 80))]:
-        with closing(start_policy(runtime, policy)) as run:
+        with closing(start_policy(runtime, policy, offered=(policy_keys.OBS_TIME_NS, 'cam'))) as run:
             for index, level in enumerate(levels):
                 image = np.full((48, 64, 3), level, dtype=np.uint8)
                 run.send({policy_keys.OBS_TIME_NS: index * 100_000_000, 'cam': image})
@@ -1992,7 +1992,7 @@ def test_a_stack_whose_encodes_depend_on_each_other_runs_one_call_at_a_time(
                 running -= 1
 
     session.infer.side_effect = infer
-    run = start_policy(runtime, policy)
+    run = start_policy(runtime, policy, offered=(policy_keys.OBS_TIME_NS, 'cam'))
     try:
         for index in range(session.max_in_flight):
             image = np.full((16, 16, 3), index, dtype=np.uint8)
@@ -2026,7 +2026,7 @@ def test_session_controls_its_own_capacity_and_workers(runtime, capacity):
 
     session.infer.side_effect = infer
     occupied = runtime.submit(release.wait, 5)
-    run = start_policy(runtime, policy)
+    run = start_policy(runtime, policy, offered=(policy_keys.OBS_TIME_NS,))
     try:
         for index in range(capacity):
             run.send({policy_keys.OBS_TIME_NS: index * 100_000_000})
@@ -2100,7 +2100,7 @@ def test_compression_follows_the_handshake(runtime, compressed):
     policy, session = _mock_remote_policy(
         {**CHUNKED_STACK, policy_keys.COMPRESS_IMAGES: compressed}, infer_return=[{'value': 42}]
     )
-    run = start_policy(runtime, policy)
+    run = start_policy(runtime, policy, offered=('image',))
     try:
         run.send({'image': _make_image(48, 64)})
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
@@ -2122,7 +2122,7 @@ def test_the_configured_jpeg_quality_reaches_the_encoder(runtime, monkeypatch):
     policy = RemotePolicy('websocket', _address('localhost', 0), jpeg_quality=75)
     policy._client = MagicMock()
     policy._client.new_session.return_value = session
-    run = start_policy(runtime, policy)
+    run = start_policy(runtime, policy, offered=('image',))
     try:
         run.send({'image': _make_image(48, 64)})
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
@@ -2196,21 +2196,17 @@ def test_a_run_keeps_the_dropped_session_when_the_reopened_one_never_answers(
         run.close()
 
 
-def _frames_meta(meta):
-    return {name: frame.site for name, frame in parse_ee_frames(meta[roboarm_keys.EE_FRAMES]).items()}
-
-
-def _recorded_frames(policy, runtime):
-    """The site of each pose signal that one run of ``policy`` records as it starts."""
-    start_policy(runtime, policy).close()
-    return _frames_meta(runtime.metadata_snapshot())
+def _declared_frames(policy: Policy, runtime: Executor) -> dict[str, str]:
+    with closing(start_policy(runtime, policy)) as run:
+        assert run.signature is not None
+        return {name: frame.site for name, frame in run.signature.ee_frames.items()}
 
 
 def test_a_run_records_the_frames_the_server_codec_states(runtime):
     server_frames = ee_frames_entry({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)})
     policy, session = _mock_remote_policy({**CHUNKED_STACK, **server_frames})
     session.protocol_version = protocol.ProtocolVersion.V3
-    assert _recorded_frames(policy, runtime) == {keys.EE_POSE: GRIPPER_SITE}
+    assert _declared_frames(policy, runtime) == {keys.EE_POSE: GRIPPER_SITE}
 
 
 def test_a_run_records_the_frames_both_sides_of_a_split_deployment_state(served, runtime):
@@ -2221,11 +2217,13 @@ def test_a_run_records_the_frames_both_sides_of_a_split_deployment_state(served,
     )
     codec = ChangeEEFrame(EEFrame(site=GRIPPER_SITE), keys=(keys.TARGET_EE_POSE,))
     address, _, _ = served(local=local, codec=codec)
-    frames = _recorded_frames(RemotePolicy('websocket', address), runtime)
+    frames = _declared_frames(RemotePolicy('websocket', address), runtime)
     assert frames == {keys.EE_POSE: GRIPPER_SITE, keys.TARGET_EE_POSE: GRIPPER_SITE}
 
 
-def test_a_run_records_the_needs_of_the_model_and_both_sides_of_a_split_deployment(served, make_mock_model, runtime):
+def test_a_signature_requires_inputs_of_the_model_and_both_sides_of_a_split_deployment(
+    served: Callable[..., tuple], make_mock_model: Callable, runtime: Executor
+):
     model = make_mock_model([{}], needs_entry(Needs(observations=(keys.TASK,))))
     codec = Metadata(needs_entry(Needs(observations=(keys.EXTERIOR_IMAGE,))))
     local = Sequential(
@@ -2234,9 +2232,9 @@ def test_a_run_records_the_needs_of_the_model_and_both_sides_of_a_split_deployme
         ChunkedSchedule(fps=10, horizon_sec=0.2),
     )
     address, _, _ = served(model=model, codec=codec, local=local)
-    start_policy(runtime, RemotePolicy('websocket', address)).close()
-    recorded = stated_needs(runtime.metadata_snapshot()).observations
-    assert sorted(recorded) == sorted([keys.TASK, keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE])
+    with closing(start_policy(runtime, RemotePolicy('websocket', address))) as run:
+        assert run.signature is not None
+        assert run.signature.required == {OBS.TIME_NS, keys.TASK, keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE}
 
 
 DROID_IMAGES = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2)
@@ -2258,7 +2256,7 @@ def test_a_policy_server_gets_only_the_images_that_its_codec_reads(served: Calla
     )
     address, model, _ = served(codec=_ReceivedKeys() & images)
     image = np.full((8, 8, 3), 7, dtype=np.uint8)
-    with closing(start_policy(runtime, RemotePolicy('websocket', address))) as run:
+    with closing(start_policy(runtime, RemotePolicy('websocket', address), offered=(keys.TASK, *DROID_IMAGES))) as run:
         run.send({keys.TASK: 'stack the cups', **dict.fromkeys(DROID_IMAGES, image)})
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
     assert [name for name in DROID_IMAGES if name in model.observations[0][RECEIVED]] == [
@@ -2274,8 +2272,9 @@ def test_a_server_built_for_the_franka_hand_frame_states_its_poses_at_the_franka
         ChunkedSchedule(fps=10, horizon_sec=0.2),
     )
     address, _, _ = served(local=local)
-    start_policy(runtime, RemotePolicy('websocket', address)).close()
-    frame = parse_ee_frames(runtime.metadata_snapshot()[roboarm_keys.EE_FRAMES])[keys.EE_POSE]
+    with closing(start_policy(runtime, RemotePolicy('websocket', address))) as run:
+        assert run.signature is not None
+        frame = run.signature.ee_frames[keys.EE_POSE]
     assert (frame.site, frame.offset) == (GRIPPER_SITE, FRANKA_HAND_FRAME)
 
 
@@ -2313,8 +2312,7 @@ def test_client_stack_cannot_declare_a_server_license(runtime):
 def test_a_run_records_no_frames_for_a_server_that_states_none(runtime):
     policy, session = _mock_remote_policy(CHUNKED_STACK)
     session.protocol_version = protocol.ProtocolVersion.V3
-    start_policy(runtime, policy).close()
-    assert roboarm_keys.EE_FRAMES not in runtime.metadata_snapshot()
+    assert _declared_frames(policy, runtime) == {}
 
 
 def _v3_policy_framing_each_pose(times, server_meta=None):
@@ -2361,20 +2359,20 @@ def test_server_frames_that_do_not_parse_fail_the_run_as_a_policy_command_error_
 
 def test_a_server_whose_metadata_repeats_the_frame_of_its_stack_records_that_frame(runtime):
     policy, _ = _v3_policy_framing_each_pose(1, ee_frames_entry({keys.EE_POSE: EEFrame(site=GRIPPER_SITE)}))
-    assert _recorded_frames(policy, runtime)[keys.EE_POSE] == GRIPPER_SITE
+    assert _declared_frames(policy, runtime)[keys.EE_POSE] == GRIPPER_SITE
 
 
 def test_a_v3_stack_that_frames_a_pose_once_records_its_frame(runtime):
     policy, _ = _v3_policy_framing_each_pose(1)
-    assert _recorded_frames(policy, runtime)[keys.EE_POSE] == GRIPPER_SITE
+    assert _declared_frames(policy, runtime)[keys.EE_POSE] == GRIPPER_SITE
 
 
-def test_a_frame_codec_around_a_server_that_states_none_states_the_frames_for_it():
+def test_a_frame_codec_around_a_server_that_states_none_states_the_frames_for_it(runtime: Executor):
     """A server that knows nothing of ``ee_frames`` reads poses at a frame the client side states for it."""
     policy, session = _mock_remote_policy(CHUNKED_STACK)
     session.protocol_version = protocol.ProtocolVersion.V3
     framed = Sequential(ChangeEEFrame(EEFrame(site=GRIPPER_SITE)), policy)
-    assert _frames_meta(framed.meta())[keys.EE_POSE] == GRIPPER_SITE
+    assert _declared_frames(framed, runtime)[keys.EE_POSE] == GRIPPER_SITE
 
 
 @pytest.mark.parametrize('side', ['client_stack', 'server_meta'])
@@ -2459,7 +2457,7 @@ def test_a_remote_server_that_repeats_its_client_stack_frame_in_its_metadata_run
         **ee_frames_entry({keys.EE_POSE: frame}),
     })
     session.protocol_version = protocol.ProtocolVersion.V3
-    assert _recorded_frames(policy, runtime) == {keys.EE_POSE: GRIPPER_SITE}
+    assert _declared_frames(policy, runtime) == {keys.EE_POSE: GRIPPER_SITE}
 
 
 def _policy_stating_offsets(in_metadata: list[float], in_stack: list[float]) -> RemotePolicy:
@@ -2477,8 +2475,9 @@ ROUNDED_OFFSET = [0.0, 0.05, 0.0, 0.7071068, 0.0, 0.0, -0.7071068]
 
 
 def test_a_server_that_states_one_rounded_quaternion_in_its_metadata_and_its_stack_runs(runtime: Executor):
-    start_policy(runtime, _policy_stating_offsets(ROUNDED_OFFSET, ROUNDED_OFFSET)).close()
-    recorded = parse_ee_frames(runtime.metadata_snapshot()[roboarm_keys.EE_FRAMES])
+    with closing(start_policy(runtime, _policy_stating_offsets(ROUNDED_OFFSET, ROUNDED_OFFSET))) as run:
+        assert run.signature is not None
+        recorded = run.signature.ee_frames
     assert recorded == {keys.EE_POSE: EEFrame.model_validate({'site': GRIPPER_SITE, 'offset': ROUNDED_OFFSET})}
 
 
@@ -2514,12 +2513,13 @@ def _policy_stating_needs(stack_needs=None, server_needs=None, version=protocol.
     [(WRIST_NEEDS, None), (None, WRIST_NEEDS), (WRIST_NEEDS, WRIST_NEEDS)],
     ids=['stack', 'server', 'server-repeats-stack'],
 )
-def test_a_run_records_the_needs_that_the_server_or_its_declared_stack_states(
+def test_a_signature_requires_the_inputs_that_the_server_or_its_declared_stack_states(
     runtime, version, stack_needs, server_needs
 ):
     policy, _ = _policy_stating_needs(stack_needs, server_needs, version)
-    start_policy(runtime, policy).close()
-    assert runtime.metadata_snapshot()[policy_keys.NEEDS] == needs_entry(WRIST_NEEDS)[policy_keys.NEEDS]
+    with closing(start_policy(runtime, policy)) as run:
+        assert run.signature is not None
+        assert run.signature.required == {*WRIST_NEEDS.observations, OBS.TIME_NS}
 
 
 @pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
@@ -2533,9 +2533,9 @@ def test_legacy_defaults_in_server_and_stack_preserve_observation_needs(
     stack = spec.sequence(Metadata(stack_meta).to_spec(), spec.component('chunked_schedule', version=2, fps=10))
     policy, session = _mock_remote_policy({offboard_keys.LOCAL_STACK: stack, policy_keys.NEEDS: server_needs})
     session.protocol_version = version
-    start_policy(runtime, policy).close()
-    assert stated_needs(runtime.metadata_snapshot()) == Needs(observations=(keys.TASK, keys.WRIST_IMAGE))
-    assert runtime.metadata_snapshot()[policy_keys.NEEDS] == {'observations': [keys.TASK, keys.WRIST_IMAGE]}
+    with closing(start_policy(runtime, policy)) as run:
+        assert run.signature is not None
+        assert run.signature.required == {keys.TASK, keys.WRIST_IMAGE, OBS.TIME_NS}
     assert server_needs['pause_while_not_driving'] is False
     assert server_needs['helpers'] == []
 
@@ -2552,17 +2552,17 @@ def test_a_remote_policy_refuses_unsupported_legacy_needs_before_inference(
     session.close.assert_called_once()
 
 
-def test_a_run_records_no_needs_for_a_server_that_states_none(runtime):
+def test_a_run_records_no_needs_for_a_server_that_states_none(runtime: Executor, statics: dict[str, Any]):
     policy, _ = _policy_stating_needs()
     start_policy(runtime, policy).close()
-    assert policy_keys.NEEDS not in runtime.metadata_snapshot()
+    assert policy_keys.NEEDS not in statics
 
 
-def test_a_run_records_the_needs_of_the_server_and_of_its_declared_stack_as_one_entry(runtime: Executor):
+def test_a_signature_combines_server_and_stack_requirements(runtime: Executor):
     policy, _ = _policy_stating_needs(WRIST_NEEDS, Needs(observations=(keys.TASK,)))
-    start_policy(runtime, policy).close()
-    needs = stated_needs(runtime.metadata_snapshot())
-    assert sorted(needs.observations) == sorted([keys.TASK, keys.WRIST_IMAGE])
+    with closing(start_policy(runtime, policy)) as run:
+        assert run.signature is not None
+        assert run.signature.required == {OBS.TIME_NS, keys.TASK, keys.WRIST_IMAGE}
 
 
 def test_a_remote_server_that_needs_an_observation_the_run_lacks_is_refused_before_it_gets_an_observation():
@@ -2599,11 +2599,9 @@ def _first_observation_sent(policy: RemotePolicy, session: MagicMock, runtime: E
     """The observation that the server gets for one call with a task and an image under each of ``names``, by default
     one depth image."""
     session.infer.return_value = [{keys.TARGET_GRIP: 0.5}]
-    with closing(start_policy(runtime, policy)) as run:
-        run.send({
-            keys.TASK: 'stack the cups',
-            **{name: np.zeros((2, 3), dtype=np.uint16) for name in names or (DEPTH,)},
-        })
+    names = names or (DEPTH,)
+    with closing(start_policy(runtime, policy, offered=(keys.TASK, *names))) as run:
+        run.send({keys.TASK: 'stack the cups', **{name: np.zeros((2, 3), dtype=np.uint16) for name in names}})
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
     return session.infer.call_args_list[0].args[0]
 
@@ -2611,7 +2609,7 @@ def _first_observation_sent(policy: RemotePolicy, session: MagicMock, runtime: E
 @pytest.mark.parametrize('version', [protocol.ProtocolVersion.V2, protocol.ProtocolVersion.V3])
 def test_a_server_whose_needs_name_no_depth_image_gets_none(runtime: Executor, version: protocol.ProtocolVersion):
     policy, session = _policy_stating_needs(WRIST_NEEDS, version=version)
-    sent = _first_observation_sent(policy, session, runtime)
+    sent = _first_observation_sent(policy, session, runtime, keys.WRIST_IMAGE, DEPTH)
     assert keys.TASK in sent and DEPTH not in sent
 
 
@@ -2718,15 +2716,6 @@ def test_a_run_with_no_depth_stops_a_server_whose_stack_encodes_depth_before_it_
     session.infer.assert_not_called()
 
 
-def test_policy_meta_holds_only_client_values_and_makes_no_call():
-    policy = RemotePolicy('websocket', _address('localhost', 0))
-    client = MagicMock()
-    policy._client = client
-
-    assert policy.meta() == {policy_keys.TYPE: 'remote'}
-    assert client.method_calls == []
-
-
 def test_waiting_for_the_server_opens_no_session():
     policy = RemotePolicy('websocket', _address('localhost', 0))
     client = MagicMock()
@@ -2744,7 +2733,6 @@ def test_a_run_with_an_invalid_v3_stack_records_no_metadata(runtime: Executor, s
     with pytest.raises(ValueError, match='Unknown local-stack entry'):
         start_policy(runtime, policy)
     assert statics == {}
-    assert runtime.metadata_snapshot() == {}
     assert session.close.call_count == 1
 
     session.metadata = CHUNKED_STACK
@@ -3188,3 +3176,24 @@ def test_an_end_command_in_the_codec_ends_the_client_run_when_its_element_plays(
     finally:
         runtime.close()
         run.close()
+
+
+@pytest.mark.parametrize('asked', [None, WRIST_NEEDS, Needs(observations=(DEPTH,))])
+def test_the_published_signature_selects_the_same_cameras_as_the_wire(runtime: Executor, asked: Needs | None):
+    policy, _ = _policy_stating_needs(asked)
+    offered = {
+        OBS.TIME_NS,
+        keys.TASK,
+        keys.JOINTS,
+        *DROID_IMAGES,
+        DEPTH,
+        RIGHT_VIEW,
+        keys.camera_meta_of(keys.EXTERIOR_IMAGE),
+    }
+    with closing(start_policy(runtime, policy, offered=offered)) as run:
+        assert run.signature is not None
+        if asked:
+            with pytest.raises(UnmetNeeds):
+                run.signature.resolve(offered.difference(asked.observations))
+        selected = run.signature.resolve(offered)
+        assert selected == {OBS.TIME_NS, keys.JOINTS, *_keys_sent(runtime, asked, protocol.ProtocolVersion.V3)}

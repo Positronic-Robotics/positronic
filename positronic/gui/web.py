@@ -30,8 +30,7 @@ from positronic.eval import Task
 from positronic.gui.station import Outcome, Refused, RunView, Station, Verdict, outcome_of
 from positronic.gui.video_stream import VideoStream, codec_string
 from positronic.policy import Policy
-from positronic.policy import keys as policy_keys
-from positronic.policy.harness import Rollout
+from positronic.policy.harness import Rollout, policy_label
 
 logger = logging.getLogger(__name__)
 
@@ -123,7 +122,7 @@ class StationConsole(pimm.ControlSystem):
         self._policy = policy
         self._writer = writer
         logger.info('Reading the policy metadata')
-        self._policy_label = policy.meta().get(policy_keys.TYPE, type(policy).__name__)
+        self._policy_label = policy_label(policy)
         self._host = host
         self._port = port
         self.cameras = pimm.ReceiverDict(self)

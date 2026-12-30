@@ -111,7 +111,8 @@ def execution(policy: LLMPolicy) -> Iterator[_Episode]:
     runtime = Executor(clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
     log = EpisodeLog()
     with telemetry.records_to(log):
-        run = start_policy(runtime, policy)
+        offered = observation().keys() | bimanual_observation().keys() | set(policy.camera_keys)
+        run = start_policy(runtime, policy, offered=offered)
         try:
             yield _Episode(run, runtime, clock, log.statics)
         finally:
@@ -156,6 +157,9 @@ def test_history_keeps_the_frames_of_the_last_observations_and_reports_actual_po
     replies.extend([move(), move(), move(), finish()])
     policy = LLMPolicy(Endpoint('test'), Motion(), image_size=8)
     with execution(policy) as episode:
+        assert episode.run.signature is not None
+        assert episode.run.signature.ee_frames.keys() == {keys.EE_POSE, keys.TARGET_EE_POSE}
+        assert episode.statics[policy_keys.MODEL] == policy.endpoint.model_id
         decisions = []
         for second in range(4):
             episode.clock.advance_to_ns(second * 1_000_000_000)

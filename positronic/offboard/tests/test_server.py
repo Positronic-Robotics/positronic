@@ -516,7 +516,6 @@ class _IdentityCodec(Codec):
     def _decode_single(self, data):
         return data
 
-    @property
     def meta(self):
         return {'codec': 'identity'}
 

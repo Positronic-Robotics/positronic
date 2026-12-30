@@ -358,7 +358,7 @@ def test_unpack_action_chunk_preserves_observations_and_training_columns():
 
     assert codec.encode(observation) is observation
     assert codec.training_encoder(episode) is episode
-    assert codec.meta == {}
+    assert codec.meta() == {}
 
 
 @pytest.mark.parametrize('num_joints', [6, 7])

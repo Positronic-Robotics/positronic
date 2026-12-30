@@ -150,7 +150,10 @@ def start_stack(client, clock: Clock):
     """
     runtime = Executor(clock, simulated=True, charge=InferenceCharge.NONE)
     run = start_policy(
-        runtime, roboarena_policy.local_stack(ANNOUNCED, binarize_grip=True), endpoint_over(client, ANNOUNCED, runtime)
+        runtime,
+        roboarena_policy.local_stack(ANNOUNCED, binarize_grip=True),
+        endpoint_over(client, ANNOUNCED, runtime),
+        offered=(*rig_observation(), rig.ROBOT_STATUS),
     )
     return runtime, run
 
@@ -428,7 +431,7 @@ class TestTheWire:
         address = RoboarenaAddress('localhost', silent_after_announcing)
         policy = roboarena_policy.RoboarenaPolicy(address, infer_timeout=INFER_TIMEOUT_S)
         runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
-        run = start_policy(runtime, policy)
+        run = start_policy(runtime, policy, offered=rig_observation())
         started = time.monotonic()
         try:
             run.send(rig_observation())
@@ -469,7 +472,7 @@ def played_grip(policy, grip: float) -> float:
     websocket = websocket_answering(serialize(ANNOUNCED), serialize({roboarena_policy.ACTIONS_FIELDS[0]: chunk}))
     runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
     with patch('positronic_wire.roboarena.connect', return_value=websocket):
-        run = start_policy(runtime, policy)
+        run = start_policy(runtime, policy, offered=rig_observation())
         try:
             run.send(rig_observation())
             wait_for_answer(runtime)
@@ -558,7 +561,7 @@ def logged_episode(websocket, drive) -> dict[str, list]:
     log = EpisodeLog(lambda: Time(world=0))
     runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
     with telemetry.records_to(log), patch('positronic_wire.roboarena.connect', return_value=websocket):
-        run = start_policy(runtime, roboarena_policy.RoboarenaPolicy(ADDRESS))
+        run = start_policy(runtime, roboarena_policy.RoboarenaPolicy(ADDRESS), offered=rig_observation())
         try:
             drive(runtime, run)
         finally:

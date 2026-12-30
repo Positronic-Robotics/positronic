@@ -18,7 +18,7 @@ from positronic_wire.wire import SessionAddress
 from positronic import keys, telemetry, telemetry_keys
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm import keys as roboarm_keys
-from positronic.drivers.roboarm.models import parse_ee_frames
+from positronic.drivers.roboarm.models import EEFrame, parse_ee_frames
 from positronic.offboard.client import (
     DEFAULT_CONNECT_DEADLINE,
     DEFAULT_INFER_TIMEOUT,
@@ -34,14 +34,14 @@ from positronic.offboard.client import (
     server_compute_ms,
 )
 from positronic.policy import keys as policy_keys
-from positronic.utils.lazy import OverlayMapping
+from positronic.utils import merge_compatible
 
-from .base import Capabilities, Policy, PolicyGenerator, PolicyRun, Processor, Runtime, Step
-from .codecs import PolicyCommandError
+from .base import Capabilities, Policy, PolicyGenerator, PolicyRun, Processor, Runtime, Signature, Step, select
+from .codecs import Codec, PolicyCommandError
 from .codecs.action import JointPositionAction
-from .compatibility import value_only_stack, without_legacy_defaults
+from .compatibility import published_inputs, value_only_stack, without_legacy_defaults
 from .executor import ExecutionRuntime, _episode_executor, report_server_time
-from .needs import Needs, joined_needs_entry, stated_needs
+from .needs import joined_needs, stated_needs
 from .sequential import Sequential
 from .spec import from_spec
 
@@ -146,8 +146,8 @@ def declared_stack(meta: cabc.Mapping[str, Any]) -> Processor:
         stack = from_spec(declared)
     except Exception as e:
         raise PolicyCommandError(f'This client cannot build the client stack that the server declares: {e!r}') from e
-    if not isinstance(stack, Processor):
-        raise PolicyCommandError('The declared client stack must be a processor')
+    if isinstance(stack, Codec):
+        raise PolicyCommandError('The declared client stack cannot consist only of codecs')
     return stack
 
 
@@ -187,7 +187,7 @@ def _log_late_close_failure(closed: Future[None]) -> None:
         logger.error('The session close failed after the run continued: %r', failure)
 
 
-def _server_frames(declared: dict[str, Any], from_stack: dict[str, Any]) -> dict[str, Any]:
+def _server_frames(declared: dict[str, Any], from_stack: dict[str, Any]) -> dict[str, EEFrame]:
     """The frame of each pose signal that a server states in its metadata or through its client stack."""
     # A server repeats its client stack's frames in its metadata, and the harness checks only the merged copy.
     in_metadata, in_stack = parse_ee_frames(declared), parse_ee_frames(from_stack)
@@ -196,7 +196,7 @@ def _server_frames(declared: dict[str, Any], from_stack: dict[str, Any]) -> dict
             f'The server states two different {roboarm_keys.EE_FRAMES} for {disagree}: one in its metadata and one '
             'in its client stack'
         )
-    return {**from_stack, **declared}
+    return in_stack | in_metadata
 
 
 def _encodes_in_order(stack: Processor) -> bool:
@@ -268,8 +268,8 @@ class RemotePolicy(Policy):
     Each run owns a server session and its connection. Submitted calls finish before the harness
     closes the generator; closing the session waits for the server to release its state, then closes the
     connection, and the run waits for that close only up to a bound. The declared stack determines when client
-    codecs run. ``meta`` holds only the client's own values. Before its first yield the run declares ``NEEDS`` and
-    ``EE_FRAMES`` on the runtime. It records settings and ``SESSION_ID`` with ``telemetry.set_static``.
+    codecs run. The signature declares observation inputs and pose frames. The run reports settings and
+    ``SESSION_ID`` with ``telemetry.set_static``.
     The declared stack gets an observation of ``keys.travels_on_ask`` only where those needs name it. Where those needs
     name a camera, it gets only the cameras that they name. A server that states usage gives the totals of its latest
     answer as ``USAGE``. Each call records the series of ``policy_keys.CallLog`` with ``telemetry.append``.
@@ -298,9 +298,6 @@ class RemotePolicy(Policy):
             infer_timeout=infer_timeout,
         )
         self._jpeg_quality = jpeg_quality
-
-    def meta(self) -> dict[str, Any]:
-        return {policy_keys.TYPE: 'remote'}
 
     def wait_for_server(self) -> None:
         """Return once the server has loaded its model. Opens no session."""
@@ -334,17 +331,6 @@ class RemotePolicy(Policy):
             raise ValueError('The client stack cannot supply server metadata')
         return stack
 
-    @staticmethod
-    def _unasked(names: cabc.Iterable[str], asked: Needs) -> frozenset[str]:
-        """Extra outputs travel on request. Naming a camera also restricts primary images to those named."""
-        names_a_camera = any(keys.is_camera(name) for name in asked.observations)
-        return frozenset(
-            name
-            for name in names
-            if name not in asked.observations
-            and (keys.travels_on_ask(name) or (names_a_camera and keys.is_camera(name)))
-        )
-
     @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, capabilities: Capabilities, /, *args: Any, **kwargs: Any) -> PolicyGenerator:
         session = self._client.new_session(args=args, kwargs=kwargs)
@@ -362,8 +348,7 @@ class RemotePolicy(Policy):
                 # The declared stack runs on this client under every protocol, so its frames and its needs count for
                 # each server.
                 stack_frames = stack_meta.pop(roboarm_keys.EE_FRAMES, {})
-                needs = joined_needs_entry(without_legacy_defaults(server_meta), stack_meta)
-                asked = stated_needs(needs)
+                asked = joined_needs(stated_needs(without_legacy_defaults(server_meta)), stated_needs(stack_meta))
                 stack_meta.pop(policy_keys.NEEDS, None)
                 client_meta = self._client_metadata(stack_meta, session.protocol_version)
                 # Either side of the server's deployment may state the frames, so the run records both as one entry
@@ -374,13 +359,10 @@ class RemotePolicy(Policy):
                 raise
             except Exception as e:
                 raise PolicyCommandError(f'This client cannot use the metadata that the server states: {e!r}') from e
-            if needs:
-                runtime.set_metadata(policy_keys.NEEDS, needs[policy_keys.NEEDS])
-            if frames:
-                runtime.set_metadata(roboarm_keys.EE_FRAMES, frames)
 
             for name, value in client_meta.items():
                 telemetry.set_static(name, value)
+            telemetry.set_static(policy_keys.TYPE, 'remote')
             telemetry.set_static(policy_keys.SERVER, server_meta)
             if server_compresses_images:
                 telemetry.set_static(policy_keys.JPEG_QUALITY, self._jpeg_quality)
@@ -390,13 +372,21 @@ class RemotePolicy(Policy):
 
             recorded_usage = None
             infer = _RecordedInference(runtime, session, compress_images, self._jpeg_quality)
-            offered = capabilities.observations - self._unasked(capabilities.observations, asked)
-            run = PolicyRun(value_only_stack(stack).run(execution, Capabilities(offered), infer))
-            obs = yield run.signature
+            accepts = published_inputs(asked.observations)
+            offered = Capabilities(frozenset(filter(accepts, capabilities.observations)))
+            run = PolicyRun(value_only_stack(stack).run(execution, offered, infer))
+            child = run.signature or Signature()
+            for name in sorted(child.required):
+                if not accepts(name):
+                    raise PolicyCommandError(f'The declared stack requires {name!r} but the server does not request it')
+            obs = yield Signature(
+                child.required.union(asked.observations),
+                optional=offered.observations,
+                ee_frames=merge_compatible(frames, child.ee_frames),
+            )
             while True:
                 try:
-                    unasked = self._unasked(obs, asked)
-                    step = run.send(OverlayMapping(obs, remove=unasked) if unasked else obs)
+                    step = run.send(select(obs, run.signature))
                     if isinstance(step, Step):
                         self._require_robot_commands(step)
                 except StopIteration as end:

@@ -14,7 +14,7 @@ Usage
 """
 
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Executor as WorkerExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -41,15 +41,9 @@ from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy, Sample
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Capabilities, PolicyRun, QueueFull, Step
+from positronic.policy.base import Answer, Capabilities, PolicyRun, QueueFull, Step, select
 from positronic.policy.executor import Executor, WaitStatus
-from positronic.policy.harness import (
-    next_wake_ns,
-    policy_end,
-    policy_frames,
-    refuse_unstated_pose_commands,
-    stated_pose_signals,
-)
+from positronic.policy.harness import next_wake_ns, policy_end, refuse_unstated_pose_commands, stated_pose_signals
 
 TIMELINES = (HARNESS_WORLD, RECEIVED_WORLD, RECORDED_TIME)
 """The timelines to play an episode on, in order of preference. An older recording carries only the later ones."""
@@ -74,7 +68,7 @@ class _Rig:
     """The pose signals whose frame the policy states. A pose command names only their channels."""
 
     @classmethod
-    def of(cls, ep: Episode, timeline: str, observed: list[str], declared: dict[str, EEFrame]) -> Self:
+    def of(cls, ep: Episode, timeline: str, observed: list[str], declared: Mapping[str, EEFrame]) -> Self:
         rig_frames = ee_frames(ep.static)
         stated = stated_pose_signals(declared, rig_frames)
         # A recording can state no frame for a pose, so the suffix also marks a pose.
@@ -172,7 +166,7 @@ class _Recording:
                 obs[keys.camera_meta_of(image)] = meta
         try:
             obs.update(runtime.start_tick())
-            step = run.send(obs)
+            step = run.send(select(obs, run.signature))
         except StopIteration as end:
             self.say(time_ns, f'the policy ended the run: {policy_end(end)}')
             return None
@@ -288,8 +282,9 @@ def play(
     answered = 0
     try:
         with _started(runtime, policy, recording.capabilities(observed)) as run:
-            rig = _Rig.of(ep, timeline, observed, policy_frames(policy, runtime))
-            out(f'Observations sent: {rig.sent}')
+            frames = run.signature.ee_frames if run.signature is not None else {}
+            rig = _Rig.of(ep, timeline, observed, frames)
+            out(f'Observations offered: {rig.sent}')
             answered = _play_steps(recording, runtime, run, rig, now, stop_ns)
     except QueueFull:
         if not runtime.refused:

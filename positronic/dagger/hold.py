@@ -26,7 +26,17 @@ from positronic.drivers.roboarm.command import (
     JointPosition,
 )
 from positronic.policy import control
-from positronic.policy.base import Capabilities, Commands, Policy, PolicyGenerator, Runtime, Step, prepare
+from positronic.policy.base import (
+    Capabilities,
+    Commands,
+    Policy,
+    PolicyGenerator,
+    Runtime,
+    Signature,
+    Step,
+    prepare,
+    select,
+)
 from positronic.policy.codecs import UnpackSamples
 from positronic.utils.lazy import OverlayMapping
 
@@ -132,14 +142,23 @@ class _Hold:
         feedback = {name for name, (_, measured) in self._grips.items() if measured in capabilities.observations}
         return Capabilities(capabilities.observations | feedback)
 
+    def inputs(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        if child is None:
+            return None
+        measured = {name: grip for name, (_, grip) in self._grips.items()}
+        limits = tuple(
+            keys.arm_signal(key, arm) for arm in self._step_limits for key in (keys.JOINTS, keys.EE_POSE, keys.GRIP)
+        )
+        return Signature.merge(parent, Signature.remap(child, measured), Signature(optional=limits))
+
     def grips(self, obs: Mapping[str, Any]) -> dict[str, float]:
         """The ``CONTROL_GRIP`` of each arm with a grip command channel and a grip in ``obs``: the grip command that the
         rig got last, or the measured grip before the first one."""
-        return {
-            name: float(self._sent.get(channel, obs[measured]))
-            for name, (channel, measured) in self._grips.items()
-            if measured in obs
-        }
+        grips = {}
+        for name, (channel, measured) in self._grips.items():
+            if measured in obs:
+                grips[name] = float(self._sent[channel] if channel in self._sent else obs[measured])
+        return grips
 
     def _over_limit(self, targets: Commands, obs: Mapping[str, Any]) -> str | None:
         limits = self._step_limits.items()
@@ -215,19 +234,16 @@ class SwitchHold(Policy):
         self._channels = tuple(channels)
         self._step_limits = dict(step_limits)
 
-    def meta(self) -> dict[str, Any]:
-        return self._policy.meta()
-
     @telemetry.instrument(profile=telemetry.Level.STEP)
     def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         hold = _Hold(self._channels, self._step_limits)
         unpack = UnpackSamples()
         with prepare(self._policy.run(runtime, hold.offered(capabilities))) as run:
-            obs = yield run.signature
+            obs = yield hold.inputs(capabilities, run.signature)
             while True:
                 values = unpack.encode(obs)
                 try:
-                    step = run.send(OverlayMapping(obs, add=hold.grips(values)))
+                    step = run.send(select(OverlayMapping(obs, add=hold.grips(values)), run.signature))
                 except StopIteration as end:
                     return end.value
                 assert step is not None, 'a policy must yield a Step for each observation'

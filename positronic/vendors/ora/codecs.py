@@ -15,8 +15,9 @@ from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Capabilities
+from positronic.policy.base import Capabilities, Signature
 from positronic.policy.codecs import Codec, EndCommand, bimanual_joints_state
+from positronic.policy.codecs.observation import BIMANUAL_JOINTS_INPUTS
 from positronic.utils import check_rgb_frame
 from positronic.vendors import ora
 from positronic.vendors.ora.episode import Sampling
@@ -181,6 +182,12 @@ class OraObservationCodec(Codec):
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return Capabilities(frozenset({ora.IMAGES, ora.JOINTS, ora.PROMPT, ora.RIG, ora.REPLAN, ora.CALL, ora.ELAPSED}))
 
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(
+            required=(*CAMERAS, *BIMANUAL_JOINTS_INPUTS, keys.TASK),
+            optional=(policy_keys.REPLAN_NOW, policy_keys.CALL_ID, policy_keys.CALL_TIMINGS),
+        )
+
     def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
         images = []
         for view, key in zip(self._rig.views, CAMERAS, strict=True):
@@ -201,7 +208,6 @@ class OraObservationCodec(Codec):
             },
         }
 
-    @property
     def meta(self) -> dict[str, Any]:
         return {RIG_META: self._rig_name.value, PROMPTS_META: dict(self._prompts)}
 

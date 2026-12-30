@@ -6,7 +6,6 @@ import time
 from bisect import bisect_left, bisect_right
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
 from functools import cache, partial
@@ -34,16 +33,15 @@ from positronic.drivers.recording import (
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition
 from positronic.drivers.roboarm.ik import ee_frames
 from positronic.drivers.roboarm.keys import EE_FRAMES, WORKSPACE_BOUNDS
-from positronic.drivers.roboarm.models import EEFrame
+from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.eval import Embodiment, InferenceCharge, Task, only_keep_written_signals
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Capabilities, Commands, Obs, Policy, PolicyEnd, PolicyRun, Sample
+from positronic.policy.base import Answer, Capabilities, Commands, Obs, Policy, PolicyEnd, PolicyRun, Sample, select
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.keys import OBS
-from positronic.policy.needs import Needs, check, joined_needs, stated_needs
 from positronic.utils import flatten_dict, frozen_view, merge_dicts
 from positronic.utils.lazy import OverlayMapping
 from positronic.utils.opening import cancel_opening_if
@@ -54,6 +52,11 @@ MIN_POLL_PERIOD_SEC = 0.005
 MAX_POLL_PERIOD_SEC = 1.0
 # Stop starting best-effort writes this long after the drain began.
 LOG_DRAIN_BUDGET_NS = 1_000_000
+
+
+def policy_label(policy: Policy) -> str:
+    """A label available before a policy starts, including during reset."""
+    return telemetry.component_name(policy).removesuffix('_policy')
 
 
 @dataclass
@@ -188,7 +191,7 @@ class _EpisodeTelemetry:
         self._counted_capture_by_signal: dict[str, int] = {}
         self._virtual_start: float | None = None
 
-    def begin(self, params: dict[str, Any]) -> None:
+    def begin(self, params: dict[str, Any], policy: Policy) -> None:
         """Open the episode span before preparation. Inert when telemetry is unbound."""
         self._index += 1
         self._steps = 0
@@ -201,17 +204,16 @@ class _EpisodeTelemetry:
         self._virtual_start = None
         attrs: dict[str, Any] = {telemetry_keys.ATTR_EPISODE_INDEX: self._index}
         attrs.update(self._scalars(params))
+        attrs[f'{policy_keys.POLICY_META}.{policy_keys.TYPE}'] = policy_label(policy)
         self._span = telemetry.start_span(telemetry_keys.SPAN_EPISODE, **attrs)
         telemetry.push_anchor(self._span)
 
-    def describe_policy(self, recorded_policy_meta: Callable[[], dict[str, Any]]) -> None:
-        """Copy the scalar fields of the policy's recorded metadata onto the open episode span.
-
-        Takes a callable so that an unbound run does not build the metadata.
-        """
-        if self._span is None or not telemetry.enabled():
-            return
-        telemetry.set_attrs(self._span, **self._scalars(recorded_policy_meta()))
+    def record_statics(self, log: EpisodeLog) -> dict[str, Any]:
+        """Share the closed log's static fields between the recording and the episode span."""
+        fields = {f'{policy_keys.POLICY_META}.{k}': v for k, v in flatten_dict(log.statics).items()}
+        if self._span is not None:
+            telemetry.set_attrs(self._span, **self._scalars(fields))
+        return fields
 
     def start_rollout(self, virtual_now: float) -> None:
         """Exclude preparation from the rollout's virtual duration."""
@@ -410,28 +412,7 @@ def policy_end(end: StopIteration) -> PolicyEnd:
     return end.value
 
 
-def policy_frames(policy: Policy, runtime: Executor) -> dict[str, EEFrame]:
-    """The frames that ``policy`` states. Call it after priming the run, before the first observation.
-
-    The policy states its frames as ``EE_FRAMES`` in ``meta()``, or its run writes them to ``runtime`` as it
-    starts, as a remote run does once its session opens. Raise when both state the frame of one pose signal.
-    """
-    stated, recorded = ee_frames(policy.meta()), ee_frames(runtime.metadata_snapshot())
-    if both := stated.keys() & recorded.keys():
-        raise ValueError(f'Only one component of the policy may state the {EE_FRAMES} of {sorted(both)}')
-    return stated | recorded
-
-
-def policy_needs(policy: Policy, runtime: Executor) -> Needs:
-    """The needs that ``policy`` states. Call it after priming the run, before the first observation.
-
-    The policy states its needs as ``NEEDS`` in ``meta()``, and its run can write more to ``runtime`` as it starts, as a
-    remote run does once its session opens.
-    """
-    return joined_needs(stated_needs(policy.meta()), stated_needs(runtime.metadata_snapshot()))
-
-
-def stated_pose_signals(declared: dict[str, EEFrame], rig: dict[str, EEFrame]) -> frozenset[str]:
+def stated_pose_signals(declared: Mapping[str, EEFrame], rig: dict[str, EEFrame]) -> frozenset[str]:
     """The pose signals of ``rig`` whose frame ``declared`` states. A policy observes and commands only these poses.
 
     Raise when the policy states another site than the rig, or states frames on a rig that states none, such as an
@@ -661,14 +642,6 @@ class Harness(pimm.ControlSystem):
             if (msg := receiver.read()) is not None:
                 merge_dicts(statics, {key: {joint_signal: value} for key, value in msg.data.items()})
         return statics
-
-    @staticmethod
-    def _recorded_policy_meta(
-        own_meta: dict[str, Any], runtime_meta: dict[str, Any], statics: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Include static telemetry only in the recording and spans, never in the policy's startup declarations."""
-        merged = flatten_dict(statics) | deepcopy(flatten_dict(own_meta)) | flatten_dict(runtime_meta)
-        return {f'{policy_keys.POLICY_META}.{k}': v for k, v in merged.items()}
 
     def _now_ns(self) -> int:
         assert self._clock is not None, 'the episode clock is available only inside run'
@@ -921,7 +894,6 @@ class Harness(pimm.ControlSystem):
         self,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
-        needs: Needs,
         runtime: Executor,
         policy_run: PolicyRun,
         due_ns: int | None,
@@ -932,8 +904,7 @@ class Harness(pimm.ControlSystem):
 
         ``due_ns`` is the wake-up time the previous step returned, or ``None`` for the first step. The step span
         records the step's durations, and the garbage-collection time before and inside the step. A pose command on a
-        channel whose pose is not in ``stated_poses`` fails the step. A first observation that does not give ``needs``
-        fails the step before the policy gets it.
+        channel whose pose is not in ``stated_poses`` fails the step. Check the run signature after withholding poses.
         """
         step_ms: dict[str, float] = {}
         with telemetry.span(telemetry_keys.SPAN_HARNESS_STEP, telemetry.Level.STEP) as span, gc_steps.step(span):
@@ -949,13 +920,11 @@ class Harness(pimm.ControlSystem):
                 if obs is None:
                     return None
                 obs = OverlayMapping(obs, add=runtime.start_tick())
-                if due_ns is None:
-                    check(needs, obs.keys())
                 started_at_ns = obs[OBS.TIME_NS]
                 if span.is_recording():
                     self._signal_ages(obs, step_ms)
                 try:
-                    step = policy_run.send(obs)
+                    step = policy_run.send(select(obs, policy_run.signature))
                 except StopIteration as end:
                     return _PolicyEnded(policy_end(end), self._now_ns())
                 finally:
@@ -1097,7 +1066,6 @@ class Harness(pimm.ControlSystem):
         should_stop: pimm.SignalReceiver,
         withheld_poses: frozenset[str],
         stated_poses: frozenset[str],
-        needs: Needs,
         runtime: Executor,
         policy_run: PolicyRun,
         deadline_ns: int | None,
@@ -1113,9 +1081,7 @@ class Harness(pimm.ControlSystem):
             sampled_ns = self._now_ns()
             if completed or resume_at_ns is None or sampled_ns >= resume_at_ns:
                 with telemetry.records_to(log):
-                    stepped = self._step(
-                        withheld_poses, stated_poses, needs, runtime, policy_run, resume_at_ns, gc_steps
-                    )
+                    stepped = self._step(withheld_poses, stated_poses, runtime, policy_run, resume_at_ns, gc_steps)
                 if isinstance(stepped, _PolicyEnded):
                     ended = stepped
                 else:
@@ -1182,9 +1148,7 @@ class Harness(pimm.ControlSystem):
         """Prepare, run and record the episode, and return the rig, except after an ending fault. Return None when
         stopped without a terminal payload."""
         task = rollout.task
-        self._telemetry.begin(task.meta)
-        # Name the policy before the reset, so that an episode that ends in its reset still names it.
-        self._telemetry.describe_policy(lambda: self._recorded_policy_meta(rollout.policy.meta(), {}, {}))
+        self._telemetry.begin(task.meta, rollout.policy)
         with telemetry.span(telemetry_keys.SPAN_RESET):
             yield from self._prepare(should_stop, task.prepare_args)
         if should_stop.value:
@@ -1207,10 +1171,7 @@ class Harness(pimm.ControlSystem):
 
         @cache
         def final_policy_meta() -> dict[str, Any]:
-            """The recording and the episode span share one snapshot, even if a worker reports later."""
-            return self._recorded_policy_meta(
-                rollout.policy.meta(), runtime.metadata_snapshot(), log.statics if log is not None else {}
-            )
+            return self._telemetry.record_statics(log) if log is not None else {}
 
         # Start the policy in the scope, so that the calls it submits before its first step count too.
         with self._telemetry.counting_encodes():
@@ -1218,9 +1179,11 @@ class Harness(pimm.ControlSystem):
             try:
                 with cancel_opening_if(rollout.cancelled), telemetry.records_to(log):
                     policy_run = PolicyRun(rollout.policy.run(runtime, self._capabilities()))
-                stated_poses = stated_pose_signals(policy_frames(rollout.policy, runtime), ee_frames(self._statics()))
+                frames = policy_run.signature.ee_frames if policy_run.signature is not None else {}
+                if frames and log is not None:
+                    log.set_static(EE_FRAMES, ee_frames_entry(frames)[EE_FRAMES])
+                stated_poses = stated_pose_signals(frames, ee_frames(self._statics()))
                 withheld_poses = self._pose_signals() - stated_poses
-                needs = policy_needs(rollout.policy, runtime)
                 deadline_ns = clock.now_ns() + round(task.timeout_sec * 1e9) if task.timeout_sec is not None else None
                 self.deadline_ns.emit(deadline_ns)
                 self._telemetry.start_rollout(clock.now())
@@ -1228,15 +1191,7 @@ class Harness(pimm.ControlSystem):
                 try:
                     with self._recording(rollout.writer):
                         payload = yield from self._rollout(
-                            should_stop,
-                            withheld_poses,
-                            stated_poses,
-                            needs,
-                            runtime,
-                            policy_run,
-                            deadline_ns,
-                            gc_steps,
-                            log,
+                            should_stop, withheld_poses, stated_poses, runtime, policy_run, deadline_ns, gc_steps, log
                         )
                         ended_by_fault = self._ending_fault is not None
                         if self._writer is not None:
@@ -1253,7 +1208,7 @@ class Harness(pimm.ControlSystem):
                 if log is not None:
                     log.close()
                 # Write the server's metadata before cleanup, so that a cleanup failure keeps it on the span.
-                self._telemetry.describe_policy(final_policy_meta)
+                final_policy_meta()
                 # Cleanup stops at the first error. Later resources may remain open; do not add nested
                 # finally blocks to guarantee their closure.
                 logging.info('Closing the policy runtime')

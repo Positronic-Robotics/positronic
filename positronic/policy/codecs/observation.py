@@ -12,7 +12,7 @@ from positronic import keys
 from positronic.dataset import Signal, transforms
 from positronic.dataset.episode import Episode
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Get, Identity
-from positronic.policy.base import Capabilities, Obs, Sample
+from positronic.policy.base import Capabilities, Obs, Sample, Signature, UnmetNeeds
 
 from .base import Codec
 from .metadata import LEROBOT_FEATURES, lerobot_vector
@@ -21,14 +21,15 @@ from .metadata import LEROBOT_FEATURES, lerobot_vector
 TASK_FIELD = 'task'
 
 
+BIMANUAL_JOINTS_INPUTS = tuple(
+    keys.arm_signal(key, arm) for arm in keys.BIMANUAL_ARMS for key in (keys.JOINTS, keys.GRIP)
+)
+
+
 def bimanual_joints_state(data: Obs) -> np.ndarray:
     """The two-arm state: per arm, the joints and then the grip, left arm first. ``FlipGrip(arms=...)`` turns the grip
     into a gripper width for a model that reads one."""
-    state = []
-    for arm in keys.BIMANUAL_ARMS:
-        state.append(np.asarray(data[keys.arm_signal(keys.JOINTS, arm)]).reshape(-1))
-        state.append(np.asarray(data[keys.arm_channel(keys.GRIP, arm)], dtype=np.float32).reshape(-1))
-    return np.concatenate(state).astype(np.float32)
+    return np.concatenate([np.asarray(data[key]).reshape(-1) for key in BIMANUAL_JOINTS_INPUTS]).astype(np.float32)
 
 
 class _SampleValues(Mapping[str, Any]):
@@ -54,6 +55,9 @@ class UnpackSamples(Codec):
 
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return child
 
     def encode(self, data: Obs) -> Obs:
         return _SampleValues(data)
@@ -82,6 +86,11 @@ class SelectObservationFields(Codec):
 
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return Capabilities(frozenset(name for name, source in self._mapping.items() if source in parent.observations))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        own = Signature(self._mapping.keys() - self._optional, self._optional)
+        requested = Signature.merge(self.capabilities(parent), own, child)
+        return Signature.remap(requested, self._mapping)
 
     def encode(self, data: Obs) -> dict[str, Any]:
         return {
@@ -132,6 +141,9 @@ class ChangesOnly(Codec):
 
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature.merge(parent, Signature(required=self._comparators), child)
 
     def encode(self, data: Obs) -> dict[str, Any]:
         encoded = dict(data)
@@ -191,6 +203,14 @@ class PackFields(Codec):
 
     WIRE_NAME = 'pack_fields'
 
+    @staticmethod
+    def _paths(layout: Mapping[str, Any]) -> Iterator[list[str | int]]:
+        for value in layout.values():
+            if isinstance(value, dict):
+                yield from PackFields._paths(value)
+            else:
+                yield value
+
     def __init__(
         self,
         *,
@@ -206,6 +226,9 @@ class PackFields(Codec):
         self._decode_layout = None if decode_layout is None else self._copy_layout(decode_layout)
         self._unsqueeze_dims = unsqueeze_dims
         self._squeeze_dims = squeeze_dims
+        paths = tuple(self._paths(self._encode_layout or {}))
+        self._required = frozenset(path[0] for path in paths if path and isinstance(path[0], str))
+        self._packs_all = any(not path for path in paths)
 
     @staticmethod
     def _copy_layout(layout: dict[str, Any]) -> dict[str, Any]:
@@ -262,13 +285,26 @@ class PackFields(Codec):
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return parent if self._encode_layout is None else Capabilities(frozenset(self._encode_layout))
 
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        if self._encode_layout is None:
+            return child
+        optional = parent.observations if self._packs_all else ()
+        if child is None or not child.ee_frames:
+            return Signature(self._required, optional)
+        sources = {
+            name: path[0]
+            for name, path in self._encode_layout.items()
+            if isinstance(path, list) and len(path) == 1 and isinstance(path[0], str)
+        }
+        return Signature(self._required, optional, Signature.remap(child, sources).ee_frames)
+
     def encode(self, data: Any) -> Any:
         if self._encode_layout is None:
             return data
         return self._pack(self._encode_layout, data, self._unsqueeze_dims)
 
     def decode(self, data: Any) -> Any:
-        if self._decode_layout is None:
+        if data is None or self._decode_layout is None:
             return data
         return self._pack(self._decode_layout, data, -self._squeeze_dims)
 
@@ -303,6 +339,22 @@ class RenameObservationFields(Codec):
 
     def capabilities(self, parent: Capabilities) -> Capabilities:
         return Capabilities(frozenset(self._mapping.get(name, name) for name in parent.observations))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        if child is None:
+            return None
+        sources: dict[str, str] = {}
+        optional = []
+        for source in parent.observations:
+            target = self._mapping.get(source, source)
+            if target in child.required or target in child.ee_frames:
+                if target in sources:
+                    raise UnmetNeeds(f'Multiple observation fields map to input {target!r}')
+                sources[target] = source
+            if target in child.optional:
+                optional.append(source)
+        upstream = Signature.remap(child, sources)
+        return Signature(upstream.required, optional, upstream.ee_frames)
 
     def encode(self, data: Obs) -> dict[str, Any]:
         renamed: dict[str, Any] = {}
@@ -352,8 +404,9 @@ class StateObservationCodec(Codec):
     WIRE_NAME = 'state_observation'
 
     def __init__(self, state: dict[str, dict[str, int]], task_field: str = TASK_FIELD):
-        self._state = state
+        self._state = {name: dict(fields) for name, fields in state.items()}
         self._task_field = task_field
+        self._required = frozenset(key for fields in self._state.values() for key in fields)
 
         self._derive_transforms: dict[str, Any] = {k: partial(self._derive_state, k) for k in state.keys()}
         self._derive_transforms[TASK_FIELD] = Get(keys.TASK, '')
@@ -375,6 +428,11 @@ class StateObservationCodec(Codec):
         if keys.TASK in parent.observations:
             names.add(self._task_field)
         return Capabilities(frozenset(names))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        if child is not None and self._task_field in child.required and self._task_field not in self._state:
+            return Signature(self._required | {keys.TASK})
+        return Signature(self._required, optional=(keys.TASK,))
 
     def encode(self, data: Obs) -> dict[str, Any]:
         obs: dict[str, Any] = {}

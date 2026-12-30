@@ -85,7 +85,7 @@ def unstated_reads(preset: cfn.Config, data: dict[str, Any]) -> list[str]:
     """The cameras and camera outputs of ``data`` that ``preset`` does not state and whose absence changes its encoding
     of ``data``."""
     codec = preset.instantiate()
-    stated = stated_needs(codec.meta).observations
+    stated = stated_needs(codec.meta()).observations
     expected = codec.encode(data)
     unstated = sorted(key for key in data if keys.camera_of(key) is not None and key not in stated)
     read = [key for key in unstated if not _encodes_as(preset, data, {key}, expected)]
