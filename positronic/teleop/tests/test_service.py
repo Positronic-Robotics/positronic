@@ -497,9 +497,12 @@ class _Headset:
     def __init__(self, service: TeleopService):
         self._service = service
         self.pose: geom.Transform3D | None = HAND
-        self._buttons = _buttons()
+        # A page sends an unknown view for each button before its first press
+        unpressed = _buttons()
+        unpressed = replace(unpressed, press_views=(None,) * len(unpressed.values))
+        self._buttons = unpressed
         self.left_pose: geom.Transform3D | None = LEFT_HAND
-        self._left_buttons = _buttons()
+        self._left_buttons = unpressed
         # Whether the samples carry the buttons of the right controller, and whether the headset sends samples
         self.right_buttons_sent = True
         self.sending = True
@@ -581,7 +584,7 @@ class _Headset:
     def lose_right_in_a_dropped_sample(self) -> None:
         """Count one more loss of the right controller, as after a sample without it that did not arrive."""
         buttons = self._buttons
-        self._buttons = ControllerButtons(buttons.values, buttons.presses, buttons.losses + 1)
+        self._buttons = replace(buttons, losses=buttons.losses + 1)
         self._samples(3)
 
     def press_a_twice_in_one_sample(self) -> None:
@@ -1437,7 +1440,7 @@ def _rolled_hands(angle: float, shift: float = 0.0) -> dict[str, geom.Transform3
 def _arm_targets(
     service: TeleopService, connection: TeleopConnection, hands: dict[str, geom.Transform3D]
 ) -> dict[str, geom.Transform3D]:
-    service.take_sample(hands, {webxr.LEFT: _buttons(), webxr.RIGHT: _buttons()})
+    service.take_sample(hands, dict.fromkeys(hands, _with_current_view(service, _buttons())))
     element = connection.frame(ACROSS_REQUEST)
     return {
         arm: geom.Transform3D.from_vector(element[keys.arm_channel(ACTION, arm)][:7], geom.Rotation.Representation.QUAT)
@@ -3766,6 +3769,29 @@ def test_the_headset_video_keeps_its_own_prompt_when_the_phone_poll_already_sees
     assert state['button_view'] != view.button_view
     assert state['approval_number'] == 1 and state['confirm_tap'] == 'yes'
     assert APPROVE.reason not in json.dumps(state)
+
+
+@pytest.mark.parametrize('takeover', [False, True])
+def test_the_panel_asks_for_a_reload_while_the_page_sends_no_press_views(
+    service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection], takeover: bool
+):
+    connect(socket_path, session_query(takeover=takeover))
+    _until_phase(service, Phase.READY_WAIT)
+    reload_line = Badge(service.RELOAD_LINE, service.HELP_COLOUR)
+    _take(service, _buttons())
+    assert reload_line not in service.view_text().lines
+    service.take_sample({webxr.RIGHT: HAND}, {webxr.RIGHT: _buttons(b=1, presses={Button.B: 1})})
+    assert service.phase is Phase.READY_WAIT
+    assert service.view_text().lines == (reload_line,)
+    _take(service, _buttons())
+    assert reload_line not in service.view_text().lines
+
+
+def test_the_panel_asks_an_old_page_for_a_reload_before_a_trial(service: TeleopService):
+    assert not service.phone_view().image.any()
+    service.take_sample({webxr.RIGHT: HAND}, {webxr.RIGHT: _buttons()})
+    assert service.view_text().lines == (Badge(service.RELOAD_LINE, service.HELP_COLOUR),)
+    assert service.phone_view().image.any()
 
 
 def test_an_old_clutch_press_cannot_engage_an_ordinary_replacement_trial(

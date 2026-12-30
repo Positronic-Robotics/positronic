@@ -1109,6 +1109,9 @@ class TeleopService:
         touch = None if buttons is None else buttons.touch
         if self._follows and self._phase is Phase.RUNNING and not self._frames:
             return set(Control)
+        if buttons is not None and buttons.press_views is None:
+            # The panel shows `RELOAD_LINE` to an old page in place of the prompt.
+            return set(Control)
         self._expire_prompt(time.monotonic_ns())
         if (
             state.press_views is None or self._approval_needs_station_prompt
@@ -1774,6 +1777,8 @@ class TeleopService:
         taken: bool
         # The turn mapping of each arm, `tool` or `world`, in a trial with tool rotation, else empty
         turns: Mapping[str | None, str]
+        # Whether the page of the last sample is older than this service
+        old_page: bool
 
     def text_snapshot(self, task: bool = True) -> tuple[TrialState, ViewText]:
         """The prompt and its controls from the same frame, even when the policy changes during layout."""
@@ -1826,6 +1831,8 @@ class TeleopService:
             snapshot = self._view_snapshot()
             shown = snapshot.shown
             until = self._mono_until(shown)
+        if snapshot.old_page:
+            return HeadsetView(self._view(None, (Badge(self.RELOAD_LINE, self.HELP_COLOUR),))[0], None)
         if snapshot.state.phase is not Phase.RUNNING or shown is None:
             return HeadsetView(self._view(None, ())[0], None)
         lines: list[str | Badge] = [] if snapshot.state.waiting_for_robot else [snapshot.state.task]
@@ -1868,7 +1875,13 @@ class TeleopService:
             {arm: self._turn_name(self._turns_in_tool_axes(arm)) for arm in self._trackers}
             if self._tool_rotation
             else {},
+            self._has_old_page(),
         )
+
+    def _has_old_page(self) -> bool:
+        """Whether the newest sample comes from a page that does not name the prompt of each press. Hold the lock."""
+        sample = self._newest_sample()
+        return sample is not None and any(state.press_views is None for state in sample.buttons.values())
 
     @staticmethod
     def _turn_name(tool: bool) -> str:
@@ -2012,6 +2025,8 @@ class TeleopService:
 
     def _text_of(self, snapshot: _ViewSnapshot, task: bool) -> ViewText:
         footer, trial_input = (CAMERA_HINT,), snapshot.trial_input
+        if snapshot.old_page:
+            return ViewText((Badge(self.RELOAD_LINE, self.HELP_COLOUR),), footer)
         names = trial_input.names
         match snapshot.state.phase:
             case Phase.IDLE | Phase.HEADS_UP:
@@ -2061,6 +2076,8 @@ class TeleopService:
     CONTROL_OFF_COLOUR = (255, 209, 102)
     WAIT_COLOUR = (17, 138, 178)
     HELP_COLOUR = (239, 71, 111)
+    # The line for a headset or phone page that is older than the service
+    RELOAD_LINE = 'This page is old. Exit and reload it.'
 
     def _shown_camera(self) -> str | None:
         """The camera that the headset shows. Hold the lock."""
