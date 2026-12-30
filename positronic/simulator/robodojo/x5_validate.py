@@ -22,6 +22,7 @@ import numpy as np
 import protocol
 from robodojo_env import RobodojoEnv
 from scipy.spatial.transform import Rotation
+from urdf_chain import UrdfChain
 
 _TOKEN = {keys.TOKEN_TASK: 'stack_bowls', keys.TOKEN_LAYOUT_SET: 0}
 _DRAWS = {0: {keys.DRAW_LAYOUT: 0}}
@@ -108,45 +109,22 @@ def _joints(obs: dict[str, Any], arm: str) -> np.ndarray:
 _MODEL = Path(__file__).resolve().parents[2] / 'assets' / 'arx_x5' / 'X5A.urdf'
 
 
-def _child(element: ET.Element, tag: str) -> ET.Element:
-    child = element.find(tag)
-    assert child is not None, f'{_MODEL} has a {element.tag} with no {tag}'
-    return child
-
-
-def _attribute(element: ET.Element, name: str) -> str:
-    value = element.get(name)
-    assert value is not None, f'{_MODEL} has a {element.tag} with no {name}'
-    return value
-
-
-def _vector(element: ET.Element, name: str) -> np.ndarray:
-    return np.array(_attribute(element, name).split(), dtype=np.float64)
-
-
 def _root_link(model: ET.Element) -> str:
-    return _attribute(_child(model, 'link'), 'name')
+    link = model.find('link')
+    assert link is not None, f'{_MODEL} has no link'
+    return link.attrib['name']
 
 
 def _model_poses(bodies: dict[str, np.ndarray], joints: dict[str, float]) -> dict[str, np.ndarray]:
     """Each link of the bundled X5 URDF at ``joints``, with its root link where the env has that body."""
     model = ET.parse(_MODEL).getroot()
-    root = _root_link(model)
-    poses = {root: bodies[root]}
-    pending = list(model.iter('joint'))
-    while pending:
-        joint = next(j for j in pending if _attribute(_child(j, 'parent'), 'link') in poses)
-        pending.remove(joint)
-        origin = _child(joint, 'origin')
-        offset = _pose(_vector(origin, 'xyz'), Rotation.from_euler('xyz', _vector(origin, 'rpy')).as_matrix())
-        kind = _attribute(joint, 'type')
-        if kind != 'fixed':
-            motion = _vector(_child(joint, 'axis'), 'xyz') * joints[_attribute(joint, 'name')]
-            slide = kind == 'prismatic'
-            offset = offset @ (
-                _pose(motion, np.eye(3)) if slide else _pose(np.zeros(3), Rotation.from_rotvec(motion).as_matrix())
-            )
-        poses[_attribute(_child(joint, 'child'), 'link')] = poses[_attribute(_child(joint, 'parent'), 'link')] @ offset
+    base = bodies[_root_link(model)]
+    poses = {}
+    for link in model.iter('link'):
+        name = link.attrib['name']
+        chain = UrdfChain(model, name)
+        position, rotation, _ = chain.kinematics([joints[joint] for joint in chain.joints])
+        poses[name] = base @ _pose(position, rotation)
     return poses
 
 
