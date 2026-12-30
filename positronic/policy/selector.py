@@ -88,19 +88,6 @@ class Mix:
 PickRule = Callable[[Mapping[str, Step]], str | Mix]
 
 
-def _advance(name: str, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step | PolicyEnd:
-    try:
-        with telemetry.scope(name):
-            offered = OverlayMapping(obs, remove=withheld) if withheld else obs
-            step = run.send(select(offered, run.signature))
-    except StopIteration as end:
-        return policy_end(end)
-    if step is None:
-        raise TypeError('A source policy must yield a Step for each observation')
-    refuse_unstated_pose_commands(step.commands, run.signature.ee_frames.keys() if run.signature else ())
-    return step
-
-
 @dataclass(frozen=True)
 class _Turn:
     """The steps of the sources on one observation without their help fields, the help fields, and the choice of the
@@ -149,6 +136,19 @@ class Selector(Policy):
             raise ValueError(f'A source has the name {control.NO_SOURCE!r}, which the record gives to a held step')
         self._pick = pick
 
+    @staticmethod
+    def _advance(name: str, run: PolicyRun, withheld: frozenset[str], obs: Obs) -> Step | PolicyEnd:
+        try:
+            with telemetry.scope(name):
+                offered = OverlayMapping(obs, remove=withheld) if withheld else obs
+                step = run.send(select(offered, run.signature))
+        except StopIteration as end:
+            return policy_end(end)
+        if step is None:
+            raise TypeError('A source policy must yield a Step for each observation')
+        refuse_unstated_pose_commands(step.commands, run.signature.ee_frames.keys() if run.signature else ())
+        return step
+
     @contextmanager
     def _runs(
         self, runtime: Runtime, capabilities: Capabilities
@@ -176,7 +176,7 @@ class Selector(Policy):
                     raise UnmetNeeds(
                         f'{name} requires poses without declaring their frames: {", ".join(sorted(missing))}'
                     )
-                advance[name] = partial(_advance, name, run, withheld)
+                advance[name] = partial(self._advance, name, run, withheld)
             yield inputs, advance
 
     def _call(

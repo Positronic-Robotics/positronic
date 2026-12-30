@@ -4440,7 +4440,11 @@ def test_robot_observation_serialization_and_typed_command_emission():
         device = Passive()
         embodiment = Embodiment(
             descriptor='robot',
-            observations={keys.ROBOT_STATE: Observation(pimm.ControlSystemEmitter(device), Serializers.robot_state)},
+            observations={
+                keys.ROBOT_STATE: Observation(
+                    pimm.ControlSystemEmitter(device), Serializers.robot_state, Serializers.ARM_STATE
+                )
+            },
             commands={
                 keys.ROBOT_COMMAND: Command(pimm.ControlSystemReceiver(device), Serializers.robot_command),
                 keys.TARGET_GRIP: Command(pimm.ControlSystemReceiver(device), None),
@@ -4460,7 +4464,7 @@ def test_robot_observation_serialization_and_typed_command_emission():
         emitter.emit(state)
         policy = FramedPolicy(RIG_FRAMES)
         runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
-        with prepare(policy.run(runtime, Capabilities())) as run, closing(runtime):
+        with prepare(policy.run(runtime, harness._capabilities())) as run, closing(runtime):
             harness._step(frozenset(), frozenset(RIG_FRAMES), runtime, run, None, _GcSteps(harness._gc))
         obs = policy.observations[0]
         np.testing.assert_allclose(obs[keys.EE_POSE][:3], state.ee_pose.translation)
