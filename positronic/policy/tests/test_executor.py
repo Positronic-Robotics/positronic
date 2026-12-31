@@ -3,6 +3,7 @@
 import concurrent.futures
 import contextvars
 import threading
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from types import SimpleNamespace
@@ -63,10 +64,10 @@ def test_worker_span_keeps_parent_after_processor_yields(executors, tmp_path):
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'async-stack'):
         with prepare(Submit().run(runtime, Capabilities())) as run, closing(runtime):
             try:
-                assert run.send({}) == Step({}, 1)
+                assert run.send(runtime.start_resumption()) == Step({}, 1)
                 release.set()
                 assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
-                assert run.send({}) == Step({}, 2)
+                assert run.send(runtime.start_resumption()) == Step({}, 2)
             finally:
                 release.set()
 
@@ -87,6 +88,7 @@ def test_completion_is_delivered_once_independently_of_result_reads(executors, r
     runtime, _ = executors()
     answer = cast(_UnchargedAnswer[int], runtime.submit(lambda: 42))
     assert answer.call.result(timeout=1) == 42
+    runtime.start_resumption()
     assert runtime.has_ready_answers()
     if read_first:
         assert answer.result() == 42
@@ -123,6 +125,26 @@ def test_submission_and_bounded_wait_do_not_wait_out_a_worker(executors):
     assert runtime.wait(timeout_sec=0) == WaitResult(WaitStatus.CAN_ADVANCE)
 
 
+def test_uncharged_completion_during_polling_wakes_before_time_can_advance(
+    executors: Callable[[], tuple[Executor, list[int]]], monkeypatch: pytest.MonkeyPatch
+):
+    runtime, _ = executors()
+    release = threading.Event()
+    answer = cast(_UnchargedAnswer[bool], runtime.submit(release.wait, 2))
+    done = answer.call.done
+
+    def finish_after_poll():
+        finished = done()
+        release.set()
+        assert answer.call.result(timeout=1)
+        return finished
+
+    monkeypatch.setattr(answer.call, 'done', finish_after_poll)
+    assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
+    runtime.start_resumption()
+    assert answer.result()
+
+
 def test_fast_call_completes_while_another_worker_is_pending(executors):
     runtime, _ = executors(max_in_flight=2)
     release = threading.Event()
@@ -130,8 +152,13 @@ def test_fast_call_completes_while_another_worker_is_pending(executors):
     try:
         fast = cast(_UnchargedAnswer[int], runtime.submit(lambda: 42))
         assert fast.call.result(timeout=1) == 42
-        assert runtime.has_ready_answers()
+        assert not runtime.has_ready_answers()
         assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.ANSWERS_READY, (fast,))
+        assert not fast.done()
+        assert not runtime.has_ready_answers()
+        with pytest.raises(NotAnswered):
+            fast.result()
+        runtime.start_resumption()
         assert runtime.has_ready_answers()
         with pytest.raises(QueueFull):
             runtime.submit(lambda: None)
@@ -167,6 +194,7 @@ def test_charged_completion_is_hidden_until_its_episode_time(executors, monkeypa
             _ = answer.execution_sec
     now[0] = 20_000_000
     assert runtime.wait(timeout_sec=0) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
+    runtime.start_resumption()
     assert runtime.has_ready_answers()
     assert answer.elapsed_sec == answer.execution_sec == 0.02
     assert answer.result() == 42
@@ -202,6 +230,7 @@ def test_durations_measure_the_call_and_ignore_late_reads(executors, monkeypatch
     assert answer.call.result(timeout=1) == 42
     now[0] = 50_000_000
     expected = 0.0 if simulated and charge is InferenceCharge.NONE else 0.05
+    runtime.start_resumption()
     assert answer.elapsed_sec == answer.execution_sec == expected
     runtime.take_completed()
     assert runtime.has_ready_answers()
@@ -365,6 +394,7 @@ def test_server_charge_shows_the_answer_after_the_reported_server_time(executors
     assert not answer.done()
     now[0] = 300_000_000
     assert runtime.wait(timeout_sec=0) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
+    runtime.start_resumption()
     assert answer.elapsed_sec == answer.execution_sec == pytest.approx(0.3)
     assert answer.result() == 42
 
@@ -372,9 +402,11 @@ def test_server_charge_shows_the_answer_after_the_reported_server_time(executors
 def test_server_charge_takes_the_wall_time_of_a_call_that_reports_none(executors, monkeypatch):
     runtime, now, answer = _run_server_charged(executors, monkeypatch, wall_ns=20_000_000, reports=[])
     now[0] = 19_999_999
+    runtime.start_resumption()
     assert not answer.done()
     now[0] = 20_000_000
     assert runtime.wait(timeout_sec=0) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
+    runtime.start_resumption()
     assert answer.elapsed_sec == answer.execution_sec == 0.02
 
 
@@ -399,6 +431,7 @@ def test_server_charge_of_a_call_that_reports_none_includes_its_wait_for_a_worke
         assert answer.call.result(timeout=1) == 42
     now[0] = 30_000_000
     assert runtime.wait(timeout_sec=0).status is WaitStatus.ANSWERS_READY
+    runtime.start_resumption()
     assert answer.elapsed_sec == answer.execution_sec == 0.03
 
 
@@ -408,6 +441,7 @@ def test_wall_charge_ignores_a_reported_server_time(executors, monkeypatch):
     )
     now[0] = 20_000_000
     assert runtime.wait(timeout_sec=0) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
+    runtime.start_resumption()
     assert answer.elapsed_sec == answer.execution_sec == 0.02
 
 
@@ -451,10 +485,15 @@ def test_real_execution_never_waits_for_simulated_time(executors, charge, monkey
     try:
         answer = cast(_UnchargedAnswer[int], runtime.submit(lambda: (release.wait(timeout=2), 42)[1]))
         assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.CAN_ADVANCE)
+        decision = runtime.start_resumption()
         assert not answer.done()
     finally:
         release.set()
     assert answer.call.result(timeout=1) == 42
+    assert not answer.done()
+    assert not runtime.has_ready_answers()
+    assert runtime.start_resumption() == decision
+    assert answer.done()
     assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
     assert now == [0]
     assert answer.result() == 42
@@ -478,6 +517,9 @@ def test_cancelling_running_work_releases_capacity_only_when_it_finishes(executo
     finally:
         release.set()
     assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
+    assert not answer.done()
+    runtime.start_resumption()
+    assert answer.done()
     assert not runtime.has_ready_answers()
     runtime.submit(lambda: None)
 
@@ -517,6 +559,7 @@ def test_failure_notifies_and_is_raised_by_result(executors, caplog):
 
     answer = runtime.submit(fail)
     assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
+    runtime.start_resumption()
     assert runtime.has_ready_answers()
     assert answer.elapsed_sec == answer.execution_sec == 0.0
     assert runtime.has_ready_answers()
@@ -549,16 +592,19 @@ def test_submission_preserves_context_and_keyword_arguments(executors):
     finally:
         context.reset(token)
     assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
+    runtime.start_resumption()
     assert answer.result() == ('episode', 42)
 
 
 def test_close_waits_for_running_work_and_refuses_new_calls(executors):
     runtime, _ = executors()
     started, release, closed = threading.Event(), threading.Event(), threading.Event()
+    finished = threading.Event()
 
     def work():
         started.set()
         assert release.wait(timeout=2)
+        finished.set()
 
     answer = runtime.submit(work)
     assert started.wait(timeout=1)
@@ -570,7 +616,8 @@ def test_close_waits_for_running_work_and_refuses_new_calls(executors):
         release.set()
         closer.join(timeout=2)
     assert closed.is_set()
-    assert answer.result() is None
+    assert finished.is_set()
+    assert not answer.done()
     with pytest.raises(RuntimeError):
         runtime.submit(lambda: None)
 
@@ -608,6 +655,7 @@ def test_all_admitted_calls_can_start_and_unread_answers_hold_capacity(executors
         completed += len(result.completed)
     with pytest.raises(QueueFull):
         runtime.submit(lambda: None)
+    runtime.start_resumption()
     assert answers[0].result() == 0
     runtime.submit(lambda: None)
     with pytest.raises(QueueFull):
@@ -629,7 +677,9 @@ def test_invisible_or_unread_answer_keeps_capacity(executors, monkeypatch):
     with pytest.raises(QueueFull):
         runtime.submit(work)
     now[0] = 100_000_000
-    runtime.take_completed()
+    assert runtime.take_completed() == (first,)
+    assert not first.done()
+    runtime.start_resumption()
     assert first.done()
     with pytest.raises(QueueFull):
         runtime.submit(work)
@@ -647,6 +697,7 @@ def test_consuming_none_or_failure_frees_capacity(executors, fails):
 
     answer = runtime.submit(work)
     assert runtime.wait(timeout_sec=1).status is WaitStatus.ANSWERS_READY
+    runtime.start_resumption()
     with pytest.raises(QueueFull):
         runtime.submit(lambda: None)
     if fails:
@@ -688,7 +739,7 @@ def test_execution_limits_are_independent_and_share_completions(executors):
                     with pytest.raises(QueueFull):
                         execution.submit(lambda: None)
                 now[0] = 123
-                assert runtime.start_tick() == {OBS.TIME_NS: 123, OBS.TICK: 0}
+                assert runtime.start_resumption() == {OBS.TIME_NS: 123, OBS.TICK: 0}
             finally:
                 release.set()
             completed = 0
@@ -696,6 +747,7 @@ def test_execution_limits_are_independent_and_share_completions(executors):
                 result = runtime.wait(timeout_sec=2)
                 assert result.status is WaitStatus.ANSWERS_READY
                 completed += len(result.completed)
+            runtime.start_resumption()
             assert runtime.has_ready_answers() and first.has_ready_answers() and second.has_ready_answers()
             assert answers[1].result() == 1
             first.submit(lambda: None)
@@ -703,9 +755,8 @@ def test_execution_limits_are_independent_and_share_completions(executors):
                 second.submit(lambda: None)
 
 
-@pytest.mark.parametrize(
-    'simulated, charge', [(False, InferenceCharge.NONE), (True, InferenceCharge.NONE), (True, InferenceCharge.WALL)]
-)
+@pytest.mark.parametrize('simulated', [False, True])
+@pytest.mark.parametrize('charge', list(InferenceCharge))
 def test_execution_inherits_episode_time_accounting(executors, monkeypatch, simulated, charge):
     wall = [0]
     monkeypatch.setattr(module, 'time', SimpleNamespace(monotonic_ns=lambda: wall[0]))
@@ -718,10 +769,20 @@ def test_execution_inherits_episode_time_accounting(executors, monkeypatch, simu
     with closing(ExecutionRuntime(runtime, max_in_flight=1)) as execution:
         answer = cast(_UnchargedAnswer[int], execution.submit(work))
         assert answer.call.result(timeout=1) == 42
-        if simulated and charge is InferenceCharge.WALL:
+        if simulated and charge is not InferenceCharge.NONE:
+            now[0] = 19_999_999
+            runtime.start_resumption()
             assert not answer.done()
-            assert not runtime.has_ready_answers()
-        now[0] = 20_000_000
+            now[0] = 20_000_000
+        assert not answer.done()
+        assert not execution.has_ready_answers()
+        with pytest.raises(NotAnswered):
+            answer.result()
+        with pytest.raises(NotAnswered):
+            _ = answer.elapsed_sec
+        with pytest.raises(NotAnswered):
+            _ = answer.execution_sec
+        runtime.start_resumption()
         assert answer.done()
         assert runtime.has_ready_answers()
         expected = 0.0 if simulated and charge is InferenceCharge.NONE else 0.02
@@ -733,10 +794,12 @@ def test_execution_inherits_episode_time_accounting(executors, monkeypatch, simu
 def test_closing_runtime_drains_every_execution(executors):
     runtime, _ = executors()
     started, release, closed = threading.Event(), threading.Event(), threading.Event()
+    finished = threading.Event()
 
     def work():
         started.set()
         assert release.wait(timeout=5)
+        finished.set()
 
     with closing(ExecutionRuntime(runtime, max_in_flight=1)) as execution:
         answer = execution.submit(work)
@@ -749,7 +812,8 @@ def test_closing_runtime_drains_every_execution(executors):
             release.set()
             closer.join(timeout=2)
         assert closed.is_set()
-        assert answer.result() is None
+        assert finished.is_set()
+        assert not answer.done()
         with pytest.raises(RuntimeError):
             execution.submit(lambda: None)
 
@@ -763,6 +827,7 @@ def test_closing_an_execution_leaves_other_executions_usable(executors):
             first.submit(lambda: None)
         answer = second.submit(lambda: 42)
         assert runtime.wait(timeout_sec=1).status is WaitStatus.ANSWERS_READY
+        runtime.start_resumption()
         assert answer.result() == 42
 
 
@@ -781,6 +846,7 @@ def test_a_submitted_function_inherits_the_recording_scope():
                 telemetry.append('plan', 1)
                 answer = execution.submit(report)
             assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
+            runtime.start_resumption()
             answer.result()
         finally:
             execution.close()

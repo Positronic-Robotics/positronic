@@ -76,7 +76,7 @@ class Person(Policy):
 def main() -> list[Step]:
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with prepare(Dagger(Base(), Person()).run(runtime, Capabilities())) as run:
-            steps = [run.send(runtime.start_tick()) for _ in range(10)]
+            steps = [run.send(runtime.start_resumption()) for _ in range(10)]
     for i, step in enumerate(steps, start=1):
         record = ''
         if CONTROL_HELP in step.outputs:
