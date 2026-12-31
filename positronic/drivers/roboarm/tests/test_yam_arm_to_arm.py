@@ -158,6 +158,35 @@ def test_an_arm_that_went_back_goes_on_to_its_last_pose_with_no_new_command(
     assert np.max(np.diff(turned[back:])) > 1e-3  # it goes on
 
 
+@pytest.mark.parametrize('servo_on', [False, True], ids=['follow', 'servo'])
+def test_a_hand_that_the_other_arm_keeps_from_a_still_target_rests_near_it(
+    servo_on: bool, judge_model: MenagerieYamPair
+):
+    """The left arm stands in the way of the right hand, whose target stands still from 2 s."""
+    joints = ([-0.9402, 1.691, 0.9511, -0.2708, -0.0202, -0.5269], [0.6838, 1.1482, 0.8627, -0.7467, -0.3307, 0.2465])
+    targets = (
+        geom.Transform3D(np.array([0.5156, -0.0371, 0.4064]), geom.Rotation.from_quat([0.3644, 0.7681, 0.5254, 0.035])),
+        geom.Transform3D(np.array([0.493, -0.0822, 0.4097]), geom.Rotation.from_quat([0.0142, 0.4839, 0.8257, 0.2896])),
+    )
+    duration_s = 8.0
+    arms = []
+    for start, target in zip(joints, targets, strict=True):
+        steps = (
+            harness.Step(0.0, harness.Kind.JOINTS, command.JointPosition(np.array(start))),
+            harness.Step(2.0, harness.Kind.POSE, command.CartesianPosition(target)),
+        )
+        arms.append(harness.Case(0, steps, harness.Faults(), duration_s=duration_s))
+    case = pair_harness.PairCase(0, (arms[0], arms[1]), CLEAN_LINK, duration_s=duration_s)
+    trace = pair_harness.run_pair(case, guard=True, servo_on=servo_on)
+    _assert_apart(pair_harness.judge_pair(trace, judge_model))
+    right = trace.traces[1]
+    last = (right.times > right.start_s + 5.0) & (right.times < right.start_s + duration_s)
+    mount, kin = pair_harness.MOUNTS[1], YamKinematics()
+    hand = np.array([(mount * kin.fk(q[:6])).translation for q in right.sent[last]])
+    assert np.sum(np.linalg.norm(np.diff(hand, axis=0), axis=1)) < 0.005
+    assert np.linalg.norm(hand[-1] - targets[1].translation) < 0.045
+
+
 def test_with_no_box_two_arms_that_reach_into_the_middle_stay_apart(judge_model: MenagerieYamPair):
     trace = pair_harness.run_pair(_into_the_middle(), guard=True, clear_boxes=True)
     _assert_apart(pair_harness.judge_pair(trace, judge_model))

@@ -47,12 +47,13 @@ from positronic.utils import check_finite_positive
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
 from ..arm_state import SixJointState
-from ..arm_to_arm import ArmPose, ArmToArmGuard, HeldByOtherArm, SharedSpace
+from ..arm_to_arm import Aim, ArmPose, ArmToArmGuard, HeldByOtherArm, SharedSpace
 from ..dls import Room
 from ..guard import Attachment, JointSpring, SetpointRest, gripper_report, refuse_box_while_moving
 from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
 from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
 from ..joint_range import JointRange, narrowed, reaching
+from ..mjcf_kinematics import FOLLOW_ROT_WEIGHT
 from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
 from ..motion import Motion, StepRange, travel_s, turned_step_range
 from ..obstacles import NO_OBSTACLES, Obstacles
@@ -705,7 +706,9 @@ class _Arm(DriverRun[command.CommandType]):
         step, rate = joints - sent, self._obstacles.approach_rate_per_s / _CONTROL_HZ
         return sent + self._obstacle_check.clear_step(sent, self._read_joints(), step, rate, step, step, False)
 
-    def _guard_step(self, joints: np.ndarray, open_width: float, bounds: 'sk.StepBounds | None') -> np.ndarray:
+    def _guard_step(
+        self, joints: np.ndarray, open_width: float, bounds: 'sk.StepBounds | None', aim: Aim | None
+    ) -> np.ndarray:
         """The joints to send in place of ``joints``: the box, the self pairs and the other arm of a shared space each
         cut the step from the joints sent."""
         if self._guard is None and self._arm_to_arm is None:
@@ -728,7 +731,7 @@ class _Arm(DriverRun[command.CommandType]):
             cut = sent + self._kept_clear(sent, cut - sent, within)
             return cut if self._guard is None else self._boxed(obs, sent, cut, open_width, bounds)
 
-        return self._arm_to_arm.step(start, read, joints, within, checked, shutting_down=self._shutting_down)
+        return self._arm_to_arm.step(start, read, joints, within, checked, shutting_down=self._shutting_down, aim=aim)
 
     def _boxed(
         self,
@@ -758,13 +761,18 @@ class _Arm(DriverRun[command.CommandType]):
         return joints if np.allclose(guarded, inside, rtol=0.0, atol=self._GUARD_ROUNDING_RAD) else guarded
 
     def _send(
-        self, joints: np.ndarray, open_width: float, from_servo: bool = False, bounds: 'sk.StepBounds | None' = None
+        self,
+        joints: np.ndarray,
+        open_width: float,
+        from_servo: bool = False,
+        bounds: 'sk.StepBounds | None' = None,
+        aim: Aim | None = None,
     ) -> None:
         # The control thread of the chain can take a command at once, so the newest cap goes in force first. The park on
         # shutdown keeps the cap in force.
         if not self._shutting_down:
             self._force_cap_n = self._take_gripper_force_cap()
-        joints = self._guard_step(joints, open_width, bounds)
+        joints = self._guard_step(joints, open_width, bounds, aim)
         # The time of the send is read before the chain takes the command, as each step reads the time it covers
         sent_at = self.clock.now()
         with _chain_call():
@@ -804,11 +812,13 @@ class _Arm(DriverRun[command.CommandType]):
         receipt: CommandReceipt | None,
         from_servo: bool = False,
         bounds: 'sk.StepBounds | None' = None,
+        aim: Aim | None = None,
     ) -> None:
         """Command the joints and the grip as ``command_target`` does, for joints that a stream or the servo already
         kept clear of the obstacles. ``from_servo`` says whether the servo sent ``joints``, as
-        ``Setpoint.from_servo``. A step that slides along a side of the box keeps each joint inside ``bounds``."""
-        self._send(joints, aperture.flip_grip(grip), from_servo, bounds)
+        ``Setpoint.from_servo``. A step that slides along a side of the box keeps each joint inside ``bounds``.
+        ``aim`` is where the servo asks the arm to go."""
+        self._send(joints, aperture.flip_grip(grip), from_servo, bounds, aim)
         if receipt is not None:
             receipt.applied()
 
@@ -971,12 +981,21 @@ class _Arm(DriverRun[command.CommandType]):
         if out.elapsed > 0:
             bounds = self._servo_bounds(sent, speeds, out.elapsed)
             step = self._servo_kept(sent, out.q - sent, bounds, out.elapsed)
-        self._command(sent + step, grip, receipt, from_servo=True, bounds=bounds)
+        self._command(sent + step, grip, receipt, from_servo=True, bounds=bounds, aim=self._pose_aim(goal))
         taken = cast(Setpoint, self._setpoint).q
         servo.record_sent(taken, out, now)
         speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else speeds
         self._joint_stream = self._stream_from(taken, now, speeds)
         self._sent_at = now
+
+    def _pose_aim(self, goal: geom.Transform3D) -> Aim:
+        """The aim of a stream of arm-base poses at ``goal``."""
+
+        def miss(q: np.ndarray) -> float:
+            pos, rot = self._kin.miss(goal, q)
+            return pos + FOLLOW_ROT_WEIGHT * rot
+
+        return Aim(np.concatenate([goal.translation, goal.rotation.as_quat]), miss)
 
     def _own_room(self, q: np.ndarray) -> Room | None:
         """How far the parts of the arm at joints ``q`` may still come toward each other; None with no guard."""
