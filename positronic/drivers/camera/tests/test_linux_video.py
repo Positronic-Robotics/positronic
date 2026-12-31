@@ -208,11 +208,13 @@ def _drive(loop: pimm.Run[None], clock: MockClock, until: float) -> None:
 
 
 def _drive_to_next_image(loop: pimm.Run[None], clock: MockClock, frames: RecordingEmitter) -> NumpySMAdapter:
-    """Drive ``loop`` until it sends an image, and return that image while it is the last one sent."""
+    """Drive ``loop`` for at most one simulated second until it sends an image, and return that image."""
+    deadline = clock.now() + 1.0
     sent = len(_images(frames))
     for command in loop:
         if len(_images(frames)) > sent:
             return _images(frames)[-1]
+        assert clock.now() < deadline, 'the camera sent no image within one simulated second'
         assert isinstance(command, pimm.Sleep)
         clock.advance(command.seconds)
     raise AssertionError('the loop ended before it sent an image')
