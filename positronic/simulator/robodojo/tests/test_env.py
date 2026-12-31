@@ -1037,6 +1037,17 @@ def test_a_batch_that_the_server_cannot_step_is_refused(make_env: _MakeEnv, slot
     assert built == []
 
 
+def test_a_batch_of_make_toast_that_crashes_isaac_sim_is_refused(make_env: _MakeEnv):
+    env, built = make_env(max_envs=10)
+    token = _token('make_toast')
+
+    with pytest.raises(ValueError, match='at most 5 episodes of make_toast'):
+        env.reset(token, _batch_draws(0), slots=6)
+    assert built == []
+    env.reset(token, _batch_draws(0), slots=5)
+    assert built[0].num_envs == 5
+
+
 def test_an_arm_keeps_its_last_grip_on_a_grip_that_is_not_finite_and_the_batch_goes_on(make_env: _MakeEnv):
     env, built = make_env(max_envs=2)
     env.reset(_token(), _batch_draws(0, 1), slots=2)
