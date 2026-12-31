@@ -503,7 +503,7 @@ def test_switch_hold_offers_feedback_to_the_suspended_source_only_with_measured_
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with prepare(policy.run(runtime, offered)) as run:
             obs = {GRIP: 0.2} if measured else {}
-            assert run.send({**obs, **runtime.start_tick()}).commands == {TARGET_GRIP: 0.3}
+            assert run.send({**obs, **runtime.start_resumption()}).commands == {TARGET_GRIP: 0.3}
 
 
 def test_the_hold_translates_required_control_grip_to_measured_grip():

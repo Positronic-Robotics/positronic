@@ -240,11 +240,13 @@ real latency.
   must also remain unchanged until the call finishes. The framework does not
   enforce this restriction; callers must copy buffers they need to reuse.
 - Submitted functions inherit the telemetry context but must not call runtime methods.
-- Submission returns an answer handle. The run can check it without waiting
-  when it next has control. Reading a result before it is available on the
-  episode clock raises an error.
-- `runtime.has_ready_answers()` checks for completed, unread answers anywhere
-  in the processor stack.
+- Submission returns an answer handle. At the start of each outermost resumption,
+  the harness fixes which answers are visible to the whole stack. A worker finishing
+  between two branches cannot change `answer.done()` halfway through a decision.
+  A new call can first become visible on a later resumption, even at the same time and tick.
+- Reading a result or duration before the answer is visible raises `NotAnswered`.
+  `runtime.has_ready_answers()` checks for visible, unread answers anywhere in
+  the stack, excluding cancelled calls.
 - If a call raises — for example, on a lost connection or a value that does
   not serialize — reading its result raises the failure. A call that never
   finishes can leave its handle pending indefinitely.
@@ -257,8 +259,8 @@ real latency.
 - A remote function's inputs and outputs must be supported by its transport.
 - A run computes only during its resumption or inside a submitted function.
 
-Real execution exposes finished answers immediately. Charged simulation exposes
-them only when simulated time includes their queueing and execution duration.
+On a real rig, a finished call is eligible at the next resumption. Charged simulation
+also requires that simulated time include the call's queueing and execution duration.
 A simulation that charges server time instead charges the compute time that a
 remote call reports through `report_server_time`, and holds the world while the
 call runs, because that time is known only at the answer. A call that reports
@@ -538,7 +540,9 @@ wrap `PolicyRun(generator)` in `with cancel_opening_if(discarded):` from `positr
 During startup, nested policies share that recording's signal. A startup wait can obtain it with
 `opening_cancellation()`. The signal expires when the policy first yields or startup raises.
 
-Add `executor.start_tick()` to each outer observation for its decision time and tick.
+Call `executor.start_resumption()` once per outer observation, even if the clock has not advanced.
+It fixes answer visibility and supplies the observation's decision time and tick.
+`executor.wait()` and `executor.take_completed()` report completions without making answers visible.
 
 ```python
 # One runtime shared by the runs in an episode.

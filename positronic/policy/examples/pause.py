@@ -32,7 +32,7 @@ class Scripted(Policy):
 def run(policy: Dagger) -> list[Step]:
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with prepare(policy.run(runtime, Capabilities())) as rollout:
-            return [rollout.send(runtime.start_tick()) for _ in range(4)]
+            return [rollout.send(runtime.start_resumption()) for _ in range(4)]
 
 
 def main() -> dict[str, list[Step]]:
