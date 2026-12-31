@@ -69,6 +69,8 @@ class V4l2Camera(pimm.ControlSystem):
     STALE_FRAME_SEC = 1.0
     # A camera that sends no image this long after it opens holds a camera fault.
     FIRST_FRAME_SEC = 5.0
+    # A camera that sends no image this long after its last one holds a camera fault, which fails a running episode.
+    SILENT_STREAM_SEC = 5.0
     POLL_SEC = 0.002
 
     def __init__(
@@ -243,7 +245,8 @@ class V4l2Camera(pimm.ControlSystem):
     def _read(self, clock: pimm.Clock) -> None:
         """Send each image of the frame that the device holds, if any.
 
-        Hold a camera fault when the read fails, or when the open sends no image by its deadline.
+        Hold a camera fault when the read fails, when the open sends no image by its deadline, or when the stream sends
+        no image for ``SILENT_STREAM_SEC``.
         """
         stream = self._stream
         assert stream is not None, 'a camera that holds no error is open'
@@ -273,6 +276,9 @@ class V4l2Camera(pimm.ControlSystem):
             self.fps_counter.tick()
         if stream.image_at is None and clock.now() >= stream.first_image_by:
             message = f'Camera {self.label} opened and sent no frame in {self.FIRST_FRAME_SEC:g} s'
+            self._hold(DeviceFault(message, FaultKind.CAMERA))
+        elif stream.image_at is not None and clock.now() - stream.image_at >= self.SILENT_STREAM_SEC:
+            message = f'Camera {self.label} sent no frame for {self.SILENT_STREAM_SEC:g} s'
             self._hold(DeviceFault(message, FaultKind.CAMERA))
 
     def _sends_recent_frames(self, clock: pimm.Clock) -> bool:
