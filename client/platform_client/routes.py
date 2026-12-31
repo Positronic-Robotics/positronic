@@ -43,6 +43,13 @@ CATALOG_EVALS = f'{API_PREFIX}/catalog.evals'
 CATALOG_TASKS = f'{API_PREFIX}/catalog.tasks'
 CATALOG_EMBODIMENTS = f'{API_PREFIX}/catalog.embodiments'
 
+# The tasks that an organization writes for itself.
+OWN_TASKS_FILE = f'{API_PREFIX}/own_tasks.file'
+OWN_TASKS_LIST = f'{API_PREFIX}/own_tasks.list'
+OWN_TASKS_GET = f'{API_PREFIX}/own_tasks.get'
+OWN_TASKS_ACCEPT = f'{API_PREFIX}/own_tasks.accept'
+OWN_TASKS_WITHDRAW = f'{API_PREFIX}/own_tasks.withdraw'
+
 # The terms of a program, the caller's entry in it, and the acceptance of the platform terms. `terms.get` needs no key.
 TERMS_GET = f'{API_PREFIX}/terms.get'
 PROGRAMS_ENTRY = f'{API_PREFIX}/programs.entry'

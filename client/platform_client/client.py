@@ -59,6 +59,16 @@ from platform_client.leaderboards import (
     LeaderboardTag,
     LeaderboardTaskId,
 )
+from platform_client.own_tasks import (
+    OwnTaskAcceptRequest,
+    OwnTaskFileRequest,
+    OwnTaskGetQuery,
+    OwnTaskListQuery,
+    OwnTaskListResponse,
+    OwnTaskTextInput,
+    OwnTaskView,
+    OwnTaskWithdrawRequest,
+)
 from platform_client.requests import (
     DEFAULT_PURCHASE_PAGE_SIZE,
     BillingLedgerListQuery,
@@ -103,6 +113,7 @@ from platform_client.responses import (
     UserSettings,
 )
 from platform_client.shares import ShareListResponse, ShareView
+from platform_client.tasks import TaskRef
 from platform_client.terms import (
     AcceptTermsRequest,
     Program,
@@ -521,6 +532,30 @@ class PlatformClient:
         """The real robots that a new plan can name now, for the organizations of this key. The list changes, and it
         holds no simulator."""
         return self._get(routes.CATALOG_EMBODIMENTS, EmbodimentListResponse)
+
+    def file_own_task(self, org: OrgSlug, text: OwnTaskTextInput, *, replaces: TaskRef | None = None) -> OwnTaskView:
+        """File a task that `org` writes for itself, or the next version of its own task `replaces`. The task then waits
+        for the check of the staff. An organization that the platform did not invite is refused `forbidden`. After no
+        answer, read `own_tasks` before you file the text again: a second call files a second task."""
+        request = OwnTaskFileRequest(org=org, text=text, replaces=replaces)
+        return self._post(routes.OWN_TASKS_FILE, request, OwnTaskView)
+
+    def own_tasks(self, org: OrgSlug) -> OwnTaskListResponse:
+        """Every version of the own tasks of `org`, newest first."""
+        return self._get(routes.OWN_TASKS_LIST, OwnTaskListResponse, query=OwnTaskListQuery(org=org))
+
+    def own_task(self, task_id: TaskRef) -> OwnTaskView:
+        """One version of an own task. The task of an organization that the caller is not in is refused `not_found`."""
+        return self._get(routes.OWN_TASKS_GET, OwnTaskView, query=OwnTaskGetQuery(id=task_id))
+
+    def accept_own_task(self, task_id: TaskRef, change: int) -> OwnTaskView:
+        """Accept, for the organization, the text that the staff changed, which approves the task. `change` is the
+        `change` of the view that the person read. The platform answers 409 where the task has a newer step."""
+        return self._post(routes.OWN_TASKS_ACCEPT, OwnTaskAcceptRequest(id=task_id, change=change), OwnTaskView)
+
+    def withdraw_own_task(self, task_id: TaskRef, reason: str) -> OwnTaskView:
+        """Take an own task from new plans. A filed plan keeps it."""
+        return self._post(routes.OWN_TASKS_WITHDRAW, OwnTaskWithdrawRequest(id=task_id, reason=reason), OwnTaskView)
 
     # --- plumbing ----------------------------------------------------------------------------
 
