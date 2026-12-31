@@ -15,6 +15,7 @@ from typing import Any
 import isaacsim.core.prims  # pyright: ignore[reportMissingImports]
 import numpy as np
 import torch  # pyright: ignore[reportMissingImports]
+from isaaclab.sim import SimulationContext  # pyright: ignore[reportMissingImports]
 from isaacsim.core.prims import SingleXFormPrim  # pyright: ignore[reportMissingImports]
 from omni.physx import get_physx_cooking_interface  # pyright: ignore[reportMissingImports]
 from omni.physx.scripts import deformableUtils, physicsUtils  # pyright: ignore[reportMissingImports]
@@ -42,6 +43,9 @@ _BODY = {
 }
 _CONTACT_OFFSET = 0.002
 _REST_OFFSET = 0.0005
+# The most cloth contacts of one scene, for the garments of all its slots. PhysX logs an error and drops the contacts
+# above it. Ten garments at rest already need more than the 1048576 of PhysX.
+_MAX_CONTACTS = 8 * 1024 * 1024
 
 
 def _apply(prim: Any, schema: str, values: dict[str, Any]) -> None:
@@ -102,6 +106,21 @@ def _settle_then_simulate(place_objects: Callable[..., None]) -> Callable[..., N
     return apply_saved_poses
 
 
+def _with_cloth_contacts(set_scene_params: Callable[..., None]) -> Callable[..., None]:
+    """``SimulationContext._set_additional_physx_params``, which also makes room for the contacts of the garments.
+
+    PhysX reads the size once, when it makes the scene.
+    """
+
+    @functools.wraps(set_scene_params)
+    def set_params(self: Any) -> None:
+        set_scene_params(self)
+        scene = self._physics_context._physx_scene_api
+        scene.GetPrim().GetAttribute('physxScene:gpuMaxDeformableSurfaceContacts').Set(_MAX_CONTACTS)
+
+    return set_params
+
+
 class _ClothMesh(SingleXFormPrim):
     """Takes the place of ``SingleClothPrim``, the base of ``GarmentObject``: the mesh, with no cloth on it."""
 
@@ -116,6 +135,9 @@ class _ClothMesh(SingleXFormPrim):
 def install() -> None:
     """Make every garment that RoboDojo spawns from here on a surface deformable."""
     isaacsim.core.prims.SingleClothPrim = _ClothMesh
+    SimulationContext._set_additional_physx_params = _with_cloth_contacts(
+        SimulationContext._set_additional_physx_params
+    )
     # The scene manager imports ``GarmentObject``, which takes its base from ``isaacsim.core.prims`` at import.
     from env.scene_manager.scene_manager import SceneManager  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
