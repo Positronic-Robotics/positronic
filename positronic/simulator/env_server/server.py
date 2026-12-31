@@ -438,11 +438,10 @@ class EnvServer:
 
     def _close_connections(self, reason: str) -> None:
         """Close the connection of each slot, so that its client gets ``reason`` as the failure of its request."""
-        with self._lock:
-            connections = [slot.connection for slot in self._slots if slot.connection is not None]
-        for connection in connections:
-            short = reason.encode()[:_MAX_CLOSE_REASON].decode(errors='ignore')
-            connection.close(CloseCode.INTERNAL_ERROR, short)
+        short = reason.encode()[:_MAX_CLOSE_REASON].decode(errors='ignore')
+        for slot in self._slots:
+            if slot.connection is not None:
+                slot.connection.close(CloseCode.INTERNAL_ERROR, short)
 
     def _stop(self) -> None:
         """Fail every request still open, so no client thread waits on an answer that never comes."""
