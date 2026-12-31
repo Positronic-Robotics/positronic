@@ -33,6 +33,7 @@ from typing import Any
 import configuronic as cfn
 import numpy as np
 import pos3
+from eval_vocabulary.episode import ROBODOJO_LAYOUT, ROBODOJO_LAYOUT_ATTEMPTS, ROBODOJO_PROCESS_SCORE_MAX
 
 from pimm.time import EMITTED_WORLD
 from positronic import keys
@@ -44,7 +45,6 @@ from positronic.policy.keys import OBS
 from positronic.simulator.env_server.launcher import PYTHONPATH_ENV, ensure_venv, serve_subprocess, uv_pip_install
 from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo import launcher
-from positronic.simulator.robodojo.adapter import EVAL_LAYOUT_ATTEMPTS
 from positronic.simulator.robodojo.tests import parity_record
 
 # The joints of each X5 arm, as ``demo_policy`` sets them.
@@ -207,9 +207,9 @@ def read_positronic(dataset: Path) -> list[EpisodeResult]:
     episodes, unstable = [], set()
     for episode in LocalDataset(dataset):
         static, signals = episode.static, episode.signals
-        layout = int(static[robodojo_keys.LAYOUT])
+        layout = int(static[ROBODOJO_LAYOUT])
         # RoboDojo's own eval gives an unstable layout no second attempt, so each episode of the layout says the same.
-        first_unstable = static[EVAL_LAYOUT_ATTEMPTS] > 1
+        first_unstable = static[ROBODOJO_LAYOUT_ATTEMPTS] > 1
         if first_unstable or static.get(eval_keys.FAULT) == robodojo_keys.FAULT_UNSTABLE_LAYOUT:
             unstable.add(layout)
             continue
@@ -221,7 +221,7 @@ def read_positronic(dataset: Path) -> list[EpisodeResult]:
                 unstable=False,
                 success=success,
                 actions=_actions(signals[robodojo_keys.PROCESS_SCORE], float(static[robodojo_keys.CONTROL_DT])),
-                score=1.0 if success else process_score / 100.0,
+                score=1.0 if success else process_score / ROBODOJO_PROCESS_SCORE_MAX,
                 object_pose={
                     f'.{name.removeprefix(pose_prefix)}': np.asarray(_last(signal))
                     for name, signal in signals.items()

@@ -1,7 +1,7 @@
 # positronic-evals
 
 The definitions of the public evals, the labelers that read a recorded episode, the rules that score
-a run, and MolmoSpaces' committed episode lists.
+a run, MolmoSpaces' committed episode lists, and the layouts that a RoboDojo eval runs.
 
 `positronic` runs these evals on your machine, `positronic-platform-client` names them on the wire,
 and a service that scores a run reads them. Each of them installs this distribution. It depends on
@@ -116,3 +116,15 @@ blocked = read_episode_list(RIGHT_VIEW_BLOCKED_PATH)
 A benchmark that a list does not name is unswept. Rebuild a list when the pinned MolmoSpaces revision
 or the asset packs change. A new list goes beside `right_view_blocked.json`, with its path constant in
 `positronic_evals.molmo_spaces`, and `read_episode_list` reads it.
+
+## RoboDojo layouts
+
+RoboDojo's stability check refuses some layouts every time. `UNSTABLE_LAYOUTS` holds them by task and layout set.
+`first_layouts(task, layout_set, count)` gives the layouts that an eval of `count` trials runs: the next
+layout takes the place of each unstable one.
+
+```python
+from positronic_evals.robodojo import first_layouts
+
+layouts = first_layouts('general_pickup', layout_set=0, count=50)
+```

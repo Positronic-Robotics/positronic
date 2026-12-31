@@ -10624,12 +10624,12 @@ dev = [
 
 [[package]]
 name = "positronic-eval-vocabulary"
-version = "0.7.9"
+version = "0.7.10"
 source = { editable = "vocabulary" }
 
 [[package]]
 name = "positronic-evals"
-version = "0.2.31"
+version = "0.2.32"
 source = { editable = "evals" }
 dependencies = [
     { name = "positronic-eval-vocabulary" },
@@ -10690,7 +10690,7 @@ provides-extras = ["websocket", "grpc"]
 
 [[package]]
 name = "positronic-platform-client"
-version = "0.47.81"
+version = "0.47.82"
 source = { editable = "client" }
 dependencies = [
     { name = "httpx" },

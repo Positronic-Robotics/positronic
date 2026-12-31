@@ -6,6 +6,14 @@ The env measures and drives each arm at link 6 of the ARX X5, so the control fra
 
 from typing import Any
 
+from eval_vocabulary.episode import (
+    ROBODOJO_LAYOUT,
+    ROBODOJO_LAYOUT_ATTEMPT,
+    ROBODOJO_LAYOUT_ATTEMPTS,
+    ROBODOJO_LAYOUT_SET,
+    ROBODOJO_MAX_LAYOUT_ATTEMPTS,
+)
+
 import pimm
 from positronic import keys
 from positronic.drivers.roboarm.models import ARX_X5_FLANGE_FRAME
@@ -21,10 +29,6 @@ CAMERAS = {
     keys.WRIST_LEFT_IMAGE: robodojo_keys.LEFT_WRIST_CAMERA,
     keys.WRIST_RIGHT_IMAGE: robodojo_keys.RIGHT_WRIST_CAMERA,
 }
-
-# The attempts of the layout of a trial up to an episode, in its statics. A count above 1 marks a layout that RoboDojo
-# found unstable.
-EVAL_LAYOUT_ATTEMPTS = f'{eval_keys.NAMESPACE}.{robodojo_keys.LAYOUT_ATTEMPTS}'
 
 
 class RobodojoAdapter(WireCommandAdapter):
@@ -48,15 +52,16 @@ class RobodojoAdapter(WireCommandAdapter):
     def _reset_token(self, params: dict[str, Any]) -> Any:
         return {
             robodojo_keys.TOKEN_TASK: params[eval_keys.TASK],
-            robodojo_keys.TOKEN_LAYOUT_SET: params[robodojo_keys.LAYOUT_SET],
+            robodojo_keys.TOKEN_LAYOUT_SET: params[ROBODOJO_LAYOUT_SET],
         }
 
     def reset_draw(self, params: dict[str, Any]) -> Any:
         self.unstable_attempts = None
         return {
-            robodojo_keys.DRAW_LAYOUT: params[robodojo_keys.LAYOUT],
+            robodojo_keys.DRAW_LAYOUT: params[ROBODOJO_LAYOUT],
             robodojo_keys.DRAW_SEED: params[eval_keys.SEED],
-            robodojo_keys.DRAW_ATTEMPT: params[robodojo_keys.LAYOUT_ATTEMPT],
+            robodojo_keys.DRAW_ATTEMPT: params[ROBODOJO_LAYOUT_ATTEMPT],
+            robodojo_keys.DRAW_MAX_ATTEMPTS: ROBODOJO_MAX_LAYOUT_ATTEMPTS,
         }
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:
@@ -76,7 +81,7 @@ class RobodojoAdapter(WireCommandAdapter):
             return None
         payload = {
             eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS]),
-            EVAL_LAYOUT_ATTEMPTS: result[robodojo_keys.LAYOUT_ATTEMPTS],
+            ROBODOJO_LAYOUT_ATTEMPTS: result[robodojo_keys.LAYOUT_ATTEMPTS],
         }
         if protocol.FRAME_FAULT in result:
             payload[eval_keys.FAULT] = result[protocol.FRAME_FAULT]

@@ -2,6 +2,13 @@
 terminal."""
 
 import numpy as np
+from eval_vocabulary.episode import (
+    ROBODOJO_LAYOUT,
+    ROBODOJO_LAYOUT_ATTEMPT,
+    ROBODOJO_LAYOUT_ATTEMPTS,
+    ROBODOJO_LAYOUT_SET,
+    ROBODOJO_MAX_LAYOUT_ATTEMPTS,
+)
 
 import pimm
 from positronic import geom, keys
@@ -10,7 +17,7 @@ from positronic.drivers.roboarm.models import ARX_X5_FLANGE_FRAME
 from positronic.eval import keys as eval_keys
 from positronic.simulator.env_server import protocol
 from positronic.simulator.robodojo import keys as robodojo_keys
-from positronic.simulator.robodojo.adapter import CAMERAS, EVAL_LAYOUT_ATTEMPTS, RobodojoAdapter
+from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
 
 
 def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_and_its_action_period():
@@ -33,14 +40,14 @@ def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_and_its_a
     }
 
 
-def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_the_layout_the_seed_and_the_attempt():
+def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_the_layout_the_seed_and_the_attempts():
     params = {
         eval_keys.TASK: 'stack_bowls',
         robodojo_keys.STEP_LIMIT: 800,
-        robodojo_keys.LAYOUT_SET: 1,
-        robodojo_keys.LAYOUT: 12,
+        ROBODOJO_LAYOUT_SET: 1,
+        ROBODOJO_LAYOUT: 12,
         eval_keys.SEED: 512,
-        robodojo_keys.LAYOUT_ATTEMPT: 2,
+        ROBODOJO_LAYOUT_ATTEMPT: 2,
     }
 
     adapter = RobodojoAdapter(CAMERAS)
@@ -50,6 +57,7 @@ def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_th
         robodojo_keys.DRAW_LAYOUT: 12,
         robodojo_keys.DRAW_SEED: 512,
         robodojo_keys.DRAW_ATTEMPT: 2,
+        robodojo_keys.DRAW_MAX_ATTEMPTS: ROBODOJO_MAX_LAYOUT_ATTEMPTS,
     }
 
 
@@ -137,7 +145,7 @@ def test_a_step_that_goes_on_has_no_terminal():
 def test_the_terminal_is_robodojos_verdict_and_the_attempts_of_the_layout():
     result = {protocol.FRAME_DONE: True, protocol.FRAME_SUCCESS: True, robodojo_keys.LAYOUT_ATTEMPTS: 2}
 
-    assert RobodojoAdapter(CAMERAS).terminal(result) == {eval_keys.SUCCESS: True, EVAL_LAYOUT_ATTEMPTS: 2}
+    assert RobodojoAdapter(CAMERAS).terminal(result) == {eval_keys.SUCCESS: True, ROBODOJO_LAYOUT_ATTEMPTS: 2}
 
 
 def test_a_fault_ends_the_trial_beside_a_failed_verdict():
@@ -151,5 +159,5 @@ def test_a_fault_ends_the_trial_beside_a_failed_verdict():
     assert RobodojoAdapter(CAMERAS).terminal(result) == {
         eval_keys.SUCCESS: False,
         eval_keys.FAULT: robodojo_keys.FAULT_UNSTABLE_LAYOUT,
-        EVAL_LAYOUT_ATTEMPTS: 3,
+        ROBODOJO_LAYOUT_ATTEMPTS: 3,
     }
