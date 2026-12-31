@@ -53,7 +53,6 @@ from ..guard import Attachment, JointSpring, SetpointRest, gripper_report, refus
 from ..heat import Hold, Overheat, PoweredOff, Stop, StopRule, StopWords, hold_off, open_between_holds, overheat_fault
 from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
 from ..joint_range import JointRange, narrowed, reaching
-from ..mjcf_kinematics import FOLLOW_ROT_WEIGHT
 from ..models import YAM_JOINT_NAMES, YAM_PARK_JOINTS, bundled_yam_model
 from ..motion import Motion, StepRange, travel_s, turned_step_range
 from ..obstacles import NO_OBSTACLES, Obstacles
@@ -981,21 +980,12 @@ class _Arm(DriverRun[command.CommandType]):
         if out.elapsed > 0:
             bounds = self._servo_bounds(sent, speeds, out.elapsed)
             step = self._servo_kept(sent, out.q - sent, bounds, out.elapsed)
-        self._command(sent + step, grip, receipt, from_servo=True, bounds=bounds, aim=self._pose_aim(goal))
+        self._command(sent + step, grip, receipt, from_servo=True, bounds=bounds, aim=Aim.at_pose(goal, self._kin))
         taken = cast(Setpoint, self._setpoint).q
         servo.record_sent(taken, out, now)
         speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else speeds
         self._joint_stream = self._stream_from(taken, now, speeds)
         self._sent_at = now
-
-    def _pose_aim(self, goal: geom.Transform3D) -> Aim:
-        """The aim of a stream of arm-base poses at ``goal``."""
-
-        def miss(q: np.ndarray) -> float:
-            pos, rot = self._kin.miss(goal, q)
-            return pos + FOLLOW_ROT_WEIGHT * rot
-
-        return Aim(np.concatenate([goal.translation, goal.rotation.as_quat]), miss)
 
     def _own_room(self, q: np.ndarray) -> Room | None:
         """How far the parts of the arm at joints ``q`` may still come toward each other; None with no guard."""

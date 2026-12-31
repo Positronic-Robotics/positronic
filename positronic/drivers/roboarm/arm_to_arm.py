@@ -22,6 +22,10 @@ from positronic.drivers.roboarm.motion import StepRange
 if TYPE_CHECKING:
     import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
 
+    from positronic import geom
+
+    from .mjcf_kinematics import MjcfKinematics
+
 logger = logging.getLogger(__name__)
 
 
@@ -40,6 +44,10 @@ class SharedSpace:
     An arm holds still while the newest pose of the other arm is older than ``silent_s``. A blocking move waits
     ``meet_timeout_s`` at most for a pose of the other arm, and ``blocked_timeout_s`` longer than a free move while the
     other arm is in its way.
+
+    An arm with an ``Aim`` rests where a slide along the other arm turns its joints ``slide_rad`` and brings it no
+    nearer to a still target than ``nearer_m``. At rest, a step goes apart where it widens the least room by
+    ``apart_m_per_rad`` per radian of joint turn; a slide widens it less.
     """
 
     goes_back: bool
@@ -51,6 +59,9 @@ class SharedSpace:
     silent_s: float = 0.06
     meet_timeout_s: float = 30.0
     blocked_timeout_s: float = 10.0
+    slide_rad: float = 0.03
+    nearer_m: float = 1e-4
+    apart_m_per_rad: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -111,10 +122,15 @@ def connect_shared_space(world: pimm.World, devices: Iterable[object]) -> None:
 @dataclass(frozen=True)
 class Aim:
     """Where a streamed command asks an arm to go. ``target`` holds the numbers of the target: a target that stands
-    still keeps each of them. ``miss`` gives how far the arm at some joints is from the target, in m or in rad."""
+    still keeps each of them. ``miss`` gives how far the arm at some joints is from the target, in m."""
 
     target: np.ndarray
     miss: Callable[[np.ndarray], float]
+
+    @classmethod
+    def at_pose(cls, target: 'geom.Transform3D', kin: 'MjcfKinematics') -> 'Aim':
+        """The aim of a command that asks for the arm-base pose ``target``."""
+        return cls(np.concatenate([target.translation, target.rotation.as_quat]), lambda q: kin.miss_m(target, q))
 
 
 class HeldByOtherArm(TimeoutError):
@@ -220,10 +236,6 @@ class ArmToArmGuard:
     # How often a cut step goes through the other checks of the arm and back before the arm holds
     _ROUNDS = 3
     _ROUNDING_RAD = 1e-9
-    # A slide that turns the joints this far and brings the arm no nearer than _NEARER to a still target is over
-    _SLIDE_RAD, _NEARER = 0.03, 1e-4
-    # A step goes apart where it widens the least room by this much per radian of joint turn; a slide widens it less
-    _APART_M_PER_RAD = 0.15
     # A pair nearer than its gap by less than this is at its gap
     _ROUNDING_M = 1e-5
     _LOG_EVERY_S = 5.0
@@ -397,12 +409,12 @@ class ArmToArmGuard:
         if slide is None:
             slide = self._slide = _Slide(aim.target, sent)
         slide.miss = aim.miss(sent)
-        if slide.miss < slide.nearest - self._NEARER:
+        if slide.miss < slide.nearest - self.shared.nearer_m:
             slide.nearest, slide.turned_rad = slide.miss, 0.0
         else:
             slide.turned_rad += float(np.max(np.abs(sent - slide.at)))
         slide.at = sent
-        if not slide.over and slide.turned_rad > self._SLIDE_RAD:
+        if not slide.over and slide.turned_rad > self.shared.slide_rad:
             slide.over = True
             self.holds += 1
 
@@ -417,7 +429,7 @@ class ArmToArmGuard:
 
     def _goes_apart(self, sent: np.ndarray, read: np.ndarray, step: np.ndarray) -> bool:
         """Whether a pair is nearer than its gap at the joints ``sent`` or ``read``, and ``step`` takes it apart."""
-        least = self._APART_M_PER_RAD * float(np.max(np.abs(step)))
+        least = self.shared.apart_m_per_rad * float(np.max(np.abs(step)))
         pose = cast(ArmPose, self._pose)
         others = (pose.sent, pose.read)
         for start in (sent, read):

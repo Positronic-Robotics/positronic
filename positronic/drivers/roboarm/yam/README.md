@@ -113,7 +113,7 @@ The two drivers send each other their parts in each tick, from `pose` of each ar
   waits 1 s at most for the other arm to move on, and takes its command again. The path back goes through each check of
   the arm. An arm that a check stops on the path ends the way back and waits there.
 - **A slide along the other arm that ends.** The target of the servo stands still, and so does the other arm. The arm
-  then slides along the other arm toward its target. Where the joints turn 0.03 rad and the arm comes no nearer, the
+  then slides along the other arm toward its target. Where the joints turn `slide_rad` (0.03 rad) and the arm comes no nearer, the
   slide is over and the arm rests. It then takes only a free step, a step that brings it nearer to its target, or a step
   that moves a pair nearer than its gap clearly apart. A new target or a move of the other arm ends the rest. An arm
   that does not run on the servo does not rest this way.
