@@ -222,6 +222,16 @@ def test_each_isaac_stack_syncs_and_serves_its_own_venv(synced: list[_UvRun], mo
     assert len(set(venvs.values())) == len(launcher.IsaacStack)
 
 
+def test_isaac_sim_6_serves_with_no_geometry_streaming(synced: list[_UvRun], monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv(launcher.ISAAC_STACK_ENV, launcher.IsaacStack.ISAAC60)
+
+    with launcher.serve_robolab():
+        pass
+
+    (kit_args,) = [arg for arg in _uv(synced, 'run').command if arg.startswith('--kit_args=')]
+    assert '--/persistent/UJITSO/geometry=false' in kit_args.removeprefix('--kit_args=').split()
+
+
 def test_an_unknown_isaac_stack_fails_before_the_setup(synced: list[_UvRun], monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv(launcher.ISAAC_STACK_ENV, 'isaac45')
 
