@@ -162,8 +162,12 @@ def test_a_task_whose_step_limit_is_no_integer_is_refused(root: Path):
         class make_coffee:
             def __init__(self, limit):
                 self.step_lim = limit
+
+            def gen_instruction(self, env_idx):
+                templates = ["Make coffee."]
+                return templates
         """)
     )
 
-    with pytest.raises(ValueError, match='step_lim'):
+    with pytest.raises(ValueError, match='sets step_lim to'):
         task_catalog.tasks(root, {})
