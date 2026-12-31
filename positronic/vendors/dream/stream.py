@@ -10,7 +10,7 @@ from positronic_model_server.spec import ARGS, NAME, VERSION
 
 from positronic import keys, telemetry
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Capabilities, Obs, Policy, PolicyGenerator, Runtime, Signature, Step
+from positronic.policy.base import At, Capabilities, Obs, OnAnswer, Policy, PolicyGenerator, Runtime, Signature, Step
 from positronic.policy.codecs import EncodeVideo, ResizeMode, TransformImages
 from positronic.policy.executor import ExecutionRuntime, report_server_time
 from positronic.policy.keys import OBS
@@ -133,4 +133,9 @@ class DreamStream(Policy):
                 elif index != last_sample:
                     video = calls.submit(upload, request)
                 last_sample = index
-            obs = yield Step(update, now)
+            wake = At(now)
+            if prediction is not None:
+                wake |= OnAnswer(prediction)
+            if video is not None:
+                wake |= OnAnswer(video)
+            obs = yield Step(update, wake)

@@ -73,7 +73,7 @@ from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM, StreamTuning
 from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.eval import Embodiment, Task, mount_pose
 from positronic.eval import keys as eval_keys
-from positronic.policy.base import Capabilities, Policy, PolicyGenerator, Step
+from positronic.policy.base import At, Capabilities, Policy, PolicyGenerator, Step
 from positronic.policy.harness import Harness, Rollout
 from positronic.policy.keys import OBS
 from positronic.simulator.amazon_abc import mapping as abc_mapping
@@ -5704,7 +5704,7 @@ class _Idle(Policy):
         obs = yield
         while True:
             self.observed = True
-            obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
+            obs = yield Step({}, At(obs[OBS.TIME_NS] + 100_000_000))
 
 
 def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:

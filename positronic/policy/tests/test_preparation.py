@@ -5,6 +5,7 @@ import pytest
 from positronic import keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.policy.base import (
+    At,
     Obs,
     PolicyEnd,
     PolicyGenerator,
@@ -66,14 +67,14 @@ def test_resolving_optional_inputs_does_not_read_values():
 def test_a_bare_yield_leaves_the_choice_of_inputs_to_the_parent():
     def child() -> PolicyGenerator:
         obs = yield
-        yield Step({keys.TARGET_GRIP: obs[keys.GRIP]}, 10)
+        yield Step({keys.TARGET_GRIP: obs[keys.GRIP]}, At(10))
         return PolicyEnd.COMPLETE
 
     with prepare(child()) as run:
         assert run.signature is None
         step = run.send({keys.GRIP: 0.3})
         assert_type(step, Step)
-        assert step == Step({keys.TARGET_GRIP: 0.3}, 10)
+        assert step == Step({keys.TARGET_GRIP: 0.3}, At(10))
 
 
 def test_an_empty_signature_explicitly_selects_no_inputs():
@@ -106,7 +107,7 @@ def test_missing_inputs_close_the_run_before_it_receives_an_observation():
 def test_the_caller_gets_a_typed_signature_and_steps_and_the_original_return():
     def child() -> PolicyGenerator:
         obs = yield Signature(required=(keys.GRIP,))
-        yield Step({keys.TARGET_GRIP: obs[keys.GRIP]}, 10)
+        yield Step({keys.TARGET_GRIP: obs[keys.GRIP]}, At(10))
         return PolicyEnd.GIVE_UP
 
     with prepare(child()) as run:
@@ -115,7 +116,7 @@ def test_the_caller_gets_a_typed_signature_and_steps_and_the_original_return():
         assert_type(run, PolicyRun)
         step = run.send({keys.GRIP: 0.3})
         assert_type(step, Step)
-        assert step == Step({keys.TARGET_GRIP: 0.3}, 10)
+        assert step == Step({keys.TARGET_GRIP: 0.3}, At(10))
         with pytest.raises(StopIteration) as end:
             run.send({keys.GRIP: 0.4})
         assert end.value.value is PolicyEnd.GIVE_UP
@@ -137,7 +138,7 @@ def test_a_step_in_place_of_a_signature_closes_the_run():
 
     def child() -> PolicyGenerator:
         try:
-            yield Step({}, 0)
+            yield Step({}, At(0))
         finally:
             closed.append(True)
         return PolicyEnd.COMPLETE
@@ -155,13 +156,13 @@ def test_throw_reaches_the_child_and_leaving_the_context_closes_it():
             try:
                 yield Signature()
             except InterruptedError:
-                yield Step({}, 10)
+                yield Step({}, At(10))
         finally:
             closed.append(True)
         return PolicyEnd.COMPLETE
 
     with prepare(child()) as run:
-        assert run.throw(InterruptedError()) == Step({}, 10)
+        assert run.throw(InterruptedError()) == Step({}, At(10))
         assert not closed
     assert closed == [True]
 
@@ -172,7 +173,7 @@ def test_yield_from_delegates_the_signature_inputs_exceptions_and_final_result()
     def child() -> PolicyGenerator:
         obs = yield signature
         try:
-            yield Step({keys.TARGET_GRIP: obs[keys.GRIP]}, 1)
+            yield Step({keys.TARGET_GRIP: obs[keys.GRIP]}, At(1))
         except InterruptedError:
             return PolicyEnd.GIVE_UP
         return PolicyEnd.COMPLETE
@@ -182,7 +183,7 @@ def test_yield_from_delegates_the_signature_inputs_exceptions_and_final_result()
 
     with prepare(parent()) as run:
         assert run.signature is signature
-        assert run.send({keys.GRIP: 0.3}) == Step({keys.TARGET_GRIP: 0.3}, 1)
+        assert run.send({keys.GRIP: 0.3}) == Step({keys.TARGET_GRIP: 0.3}, At(1))
         with pytest.raises(StopIteration) as done:
             run.throw(InterruptedError())
         assert done.value.value is PolicyEnd.GIVE_UP
@@ -213,14 +214,14 @@ def test_delegation_hands_the_finishing_observation_to_the_next_child_without_an
     def approach() -> PolicyGenerator:
         obs = yield Signature(required=(keys.JOINTS,))
         seen.append(obs)
-        obs = yield Step({}, 10)
+        obs = yield Step({}, At(10))
         seen.append(obs)
         return PolicyEnd.COMPLETE
 
     def grasp() -> PolicyGenerator:
         obs = yield Signature(required=(keys.GRIP,))
         seen.append(obs)
-        yield Step({keys.TARGET_GRIP: obs[keys.GRIP]}, 20)
+        yield Step({keys.TARGET_GRIP: obs[keys.GRIP]}, At(20))
         return PolicyEnd.GIVE_UP
 
     def parent() -> PolicyGenerator:
@@ -239,8 +240,8 @@ def test_delegation_hands_the_finishing_observation_to_the_next_child_without_an
         assert run.signature == Signature(required=(keys.JOINTS, keys.GRIP))
         initial = {keys.JOINTS: [0.1], keys.GRIP: 0.1}
         handoff = {keys.JOINTS: [0.2], keys.GRIP: 0.4}
-        assert run.send(initial) == Step({}, 10)
-        assert run.send(handoff) == Step({keys.TARGET_GRIP: 0.4}, 20)
+        assert run.send(initial) == Step({}, At(10))
+        assert run.send(handoff) == Step({keys.TARGET_GRIP: 0.4}, At(20))
         assert seen[0] is initial
         assert seen[1] is seen[2] is handoff
         with pytest.raises(StopIteration) as done:
@@ -263,7 +264,7 @@ def test_delegation_forwards_exceptions_and_returns_the_last_input_when_the_chil
     def child() -> PolicyGenerator:
         yield
         try:
-            yield Step({}, 10)
+            yield Step({}, At(10))
         except ValueError:
             return PolicyEnd.GIVE_UP
         return PolicyEnd.COMPLETE
@@ -271,7 +272,7 @@ def test_delegation_forwards_exceptions_and_returns_the_last_input_when_the_chil
     with prepare(child()) as run:
         obs = {keys.GRIP: 0.1}
         delegated = run.delegate(obs)
-        assert next(delegated) == Step({}, 10)
+        assert next(delegated) == Step({}, At(10))
         with pytest.raises(StopIteration) as done:
             delegated.throw(ValueError())
         end, last = done.value.value
@@ -285,14 +286,14 @@ def test_closing_delegation_closes_the_active_child():
     def child() -> PolicyGenerator:
         try:
             yield
-            yield Step({}, 10)
+            yield Step({}, At(10))
         finally:
             closed.append(True)
         return PolicyEnd.COMPLETE
 
     with prepare(child()) as run:
         delegated = run.delegate({})
-        assert next(delegated) == Step({}, 10)
+        assert next(delegated) == Step({}, At(10))
         delegated.close()
         assert closed == [True]
     assert closed == [True]

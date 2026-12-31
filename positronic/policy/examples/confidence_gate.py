@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from contextlib import closing
 
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Capabilities, Policy, PolicyEnd, Step, prepare
+from positronic.policy.base import At, Capabilities, Policy, PolicyEnd, Step, prepare
 from positronic.policy.control import CONTROL_SOURCE
 from positronic.policy.dagger import BASE, MANAGER
 from positronic.policy.executor import Executor
@@ -40,8 +40,10 @@ class Scripted(Policy):
 
 
 def main() -> list[Step]:
-    base = Scripted(*(Step({'joint': joint}, 10, {CONFIDENCE: c}) for joint, c in ((0.0, 0.9), (0.1, 0.2), (0.2, 0.3))))
-    manager = Scripted(Step({'joint': 1.0}, 10), Step({'joint': 1.1}, 10), Step({}, 10))
+    base = Scripted(
+        *(Step({'joint': joint}, At(10), {CONFIDENCE: c}) for joint, c in ((0.0, 0.9), (0.1, 0.2), (0.2, 0.3)))
+    )
+    manager = Scripted(Step({'joint': 1.0}, At(10)), Step({'joint': 1.1}, At(10)), Step({}, At(10)))
     gate = Selector(Source(BASE, Role.DRIVER, base), Source(MANAGER, Role.HELPER, manager), pick=confidence_gate(0.5))
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(gate.run(runtime, Capabilities())) as run:

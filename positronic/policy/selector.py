@@ -14,6 +14,7 @@ from positronic.drivers.roboarm.keys import EE_FRAMES
 from positronic.drivers.roboarm.models import ee_frames_entry
 from positronic.policy import control, keys
 from positronic.policy.base import (
+    At,
     Capabilities,
     Commands,
     Obs,
@@ -25,6 +26,7 @@ from positronic.policy.base import (
     Signature,
     Step,
     UnmetNeeds,
+    Wake,
     select,
 )
 from positronic.policy.blend import mix
@@ -314,13 +316,15 @@ class Selector(Policy):
                 values = self._recorded(turn, source, held) | help_values
                 if source in ended:
                     if owner != source or values:
-                        yield Step({}, obs[OBS.TIME_NS], {control.CONTROL_SOURCE: source, **values})
+                        yield Step({}, At(obs[OBS.TIME_NS]), {control.CONTROL_SOURCE: source, **values})
                     end = ended[source]
                     break
                 owner = source
                 # While the rig holds, no source has a step when each source that has not ended pauses.
-                due = min((step.resume_at_ns for step in turn.steps.values()), default=obs[OBS.TIME_NS])
-                obs = yield Step({} if held else turn.commands(), due, {control.CONTROL_SOURCE: source, **values})
+                wake = Wake() if turn.steps else At(obs[OBS.TIME_NS])
+                for step in turn.steps.values():
+                    wake |= step.wake
+                obs = yield Step({} if held else turn.commands(), wake, {control.CONTROL_SOURCE: source, **values})
 
             telemetry.set_static(f'{control.CONTROL_END}.{source}', end.value)
             return end

@@ -16,6 +16,7 @@ from positronic.eval import InferenceCharge
 from positronic.geom import Transform3D
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import (
+    At,
     Capabilities,
     Commands,
     Obs,
@@ -110,7 +111,7 @@ def test_codec_work_is_inside_submit(nested):
         completed = run.send(runtime.start_resumption())
         assert isinstance(completed, Step)
         assert dict(first.commands) | dict(completed.commands) == {'value': 52}
-        assert completed.resume_at_ns == 100_000_000
+        assert completed.wake.at_ns == 100_000_000
         assert len(threads) == 2
         assert all(thread != caller_thread for thread in threads)
 
@@ -147,7 +148,7 @@ def test_sequence_preserves_normal_processor_completion_and_its_return(with_code
         def run(self, runtime, capabilities: Capabilities):
             try:
                 yield
-                yield Step({'value': 1}, 123)
+                yield Step({'value': 1}, At(123))
                 return PolicyEnd.GIVE_UP
             finally:
                 closed.append(True)
@@ -158,7 +159,7 @@ def test_sequence_preserves_normal_processor_completion_and_its_return(with_code
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     with telemetry.timings_to(lambda *_: None) if timed else nullcontext():
         with prepare(stack.run(runtime, Capabilities())) as run, closing(runtime):
-            assert run.send({}) == Step({'value': 1}, 123)
+            assert run.send({}) == Step({'value': 1}, At(123))
             with pytest.raises(StopIteration) as end:
                 run.send({})
             assert end.value.value is PolicyEnd.GIVE_UP
@@ -207,7 +208,7 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
             try:
                 while True:
                     events.append('processor')
-                    obs = yield Step(infer(obs) if not obs.get('skip') else {}, 123, outputs=outputs)
+                    obs = yield Step(infer(obs) if not obs.get('skip') else {}, At(123), outputs=outputs)
             finally:
                 events.append('processor.close')
 
@@ -220,11 +221,11 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
     runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'mixed-stack'):
         with prepare(stack.run(runtime, Capabilities(), infer)) as run, closing(runtime):
-            assert run.send({'value': 1}) == Step({'value': 11}, 123, outputs=outputs)
+            assert run.send({'value': 1}) == Step({'value': 11}, At(123), outputs=outputs)
             assert events == ['outer.encode', 'processor', 'inner.encode', 'infer', 'inner.decode', 'outer.decode']
             with telemetry.span('between_calls'):
                 events.clear()
-            assert run.send({'value': 1, 'skip': True}) == Step({}, 123, outputs=outputs)
+            assert run.send({'value': 1, 'skip': True}) == Step({}, At(123), outputs=outputs)
             assert events == ['outer.encode', 'processor', 'outer.decode']
     assert events[-1] == 'processor.close'
     spans = list(telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS)))
@@ -251,9 +252,9 @@ def test_generator_forwards_signature_exceptions_and_close(finish: str, timed: b
             try:
                 yield signature
                 try:
-                    yield Step({}, 1)
+                    yield Step({}, At(1))
                 except ValueError:
-                    yield Step({}, 2)
+                    yield Step({}, At(2))
                 return PolicyEnd.COMPLETE
             finally:
                 closed.append(True)
@@ -264,8 +265,8 @@ def test_generator_forwards_signature_exceptions_and_close(finish: str, timed: b
         with prepare(policy.run(runtime, Capabilities())) as run, closing(runtime):
             assert run.signature is signature
             if finish != 'close':
-                assert run.send({}) == Step({}, 1)
-                assert run.throw(ValueError('recover')) == Step({}, 2)
+                assert run.send({}) == Step({}, At(1))
+                assert run.throw(ValueError('recover')) == Step({}, At(2))
                 if finish == 'return':
                     with pytest.raises(StopIteration) as done:
                         run.send({})
@@ -295,7 +296,7 @@ def test_parent_offers_names_before_starting_a_child_and_owns_its_lifetime():
             events.append(capabilities.observations)
             try:
                 obs = yield signature
-                yield Step(infer(obs), 1)
+                yield Step(infer(obs), At(1))
                 return PolicyEnd.COMPLETE
             finally:
                 events.append('closed')
@@ -305,7 +306,7 @@ def test_parent_offers_names_before_starting_a_child_and_owns_its_lifetime():
         with prepare(stack.run(runtime, Capabilities(frozenset({keys.JOINTS})), dict)) as run:
             assert events == ['parent', {keys.JOINTS, keys.GRIP}]
             assert run.signature == Signature()
-            assert run.send({}) == Step({keys.GRIP: 1}, 1)
+            assert run.send({}) == Step({keys.GRIP: 1}, At(1))
         assert events[-1] == 'closed'
 
 
@@ -314,7 +315,7 @@ def test_parallel_codec_offers_only_possible_outputs_after_renaming():
         def run(self, runtime: Runtime, capabilities: Capabilities):
             assert capabilities.observations == {'position', 'gripper'}
             obs = yield
-            yield Step({}, 1, outputs=obs)
+            yield Step({}, At(1), outputs=obs)
             return PolicyEnd.COMPLETE
 
     fields = SelectObservationFields({'position': keys.JOINTS, 'camera': keys.WRIST_IMAGE}, optional=('camera',))
@@ -339,7 +340,7 @@ def test_a_child_can_choose_a_generated_field_before_the_first_sample():
             }
             field = 'sampled_at' if 'sampled_at' in capabilities.observations else policy_keys.OBS.TIME_NS
             obs = yield Signature(required=(field,))
-            yield Step({}, 1, outputs={field: obs[field]})
+            yield Step({}, At(1), outputs={field: obs[field]})
             return PolicyEnd.COMPLETE
 
     stack = Sequential(
@@ -374,7 +375,7 @@ def test_declared_inputs_are_translated_through_a_rename_and_an_optional_selecti
     class Inspect(Policy):
         def run(self, runtime: Runtime, capabilities: Capabilities):
             obs = yield Signature(required=('view',), optional=('extra',))
-            yield Step({keys.TARGET_GRIP: obs['view']}, 42)
+            yield Step({keys.TARGET_GRIP: obs['view']}, At(42))
             return PolicyEnd.COMPLETE
 
     depth = keys.camera_output(keys.EXTERIOR_IMAGE, keys.DEPTH)
@@ -425,7 +426,7 @@ def test_parallel_field_selectors_can_supply_different_required_inputs_of_the_sa
     class Inspect(Policy):
         def run(self, runtime: Runtime, capabilities: Capabilities):
             obs = yield Signature(required=('view', 'state'))
-            yield Step({}, 1, outputs=obs)
+            yield Step({}, At(1), outputs=obs)
             return PolicyEnd.COMPLETE
 
     views = SelectObservationFields({'view': keys.WRIST_IMAGE}, optional=('view',))
@@ -444,7 +445,7 @@ def test_a_pass_through_branch_cannot_require_a_field_only_its_sibling_produces(
         def run(self, runtime: Runtime, capabilities: Capabilities):
             assert capabilities.observations == {keys.JOINTS, 'position'}
             obs = yield Signature(required=('position',))
-            yield Step({}, 1, outputs=obs)
+            yield Step({}, At(1), outputs=obs)
             return PolicyEnd.COMPLETE
 
     codec = Metadata({}) & SelectObservationFields({'position': keys.JOINTS})

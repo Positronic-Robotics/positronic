@@ -16,7 +16,7 @@ from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.geom import Rotation
-from positronic.policy import Sample, Step
+from positronic.policy import At, Sample, Step
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Capabilities, Processor, Runtime, prepare
 from positronic.policy.codecs import ACTION, LEROBOT_FEATURES, AbsolutePositionAction, Codec
@@ -44,7 +44,7 @@ def test_select_map_and_unpack_preserve_sample_times_until_unpacking():
 
 
 def test_unpack_samples_around_a_run_reads_only_requested_fields_and_preserves_steps():
-    step = Step({'move': 1}, 42, outputs={'state': 'ready'})
+    step = Step({'move': 1}, At(42), outputs={'state': 'ready'})
     image = Mock(return_value=Sample(np.array([1]), 15, 23))
 
     class Child(Processor):

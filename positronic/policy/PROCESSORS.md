@@ -24,11 +24,11 @@ every step, including early wakeups.
 
 Choose what the base does during an intervention:
 
-- **Keep running** (default). Both policies advance and the earlier deadline wins. The selector
+- **Keep running** (default). Both policies advance. Either can request the next call by time or answer. The selector
   records the base's commands as shadow predictions. The base can use a trajectory predicted
   during the intervention when the operator hands back control.
-- **Pause** (`Dagger(base, manager, shadow_base=False)`). Only the manager advances and sets the
-  next deadline. On handback the same base generator resumes with a fresh observation. Time passes
+- **Pause** (`Dagger(base, manager, shadow_base=False)`). Only the manager advances and requests
+  the next call. On handback the same base generator resumes with a fresh observation. Time passes
   and outstanding work can finish during the pause.
 
 In [pause.py](examples/pause.py) a person drives steps two and three. On handback the base issues

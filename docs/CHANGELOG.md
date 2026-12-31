@@ -10,6 +10,7 @@
 - In phone pose mode, keep the question in view on the station to answer an approval request.
 
 ### Inference
+- [Policy steps](../positronic/policy/DESIGN.md#the-policy-step) request the next call with `Step(commands, At(time_ns))`, `Step(commands, OnAnswer(answer))` or a combination with `|`. `Step.wake` replaces `resume_at_ns`. An unrelated completion no longer requests a call. Use `answer.done()` or `step.wake.ready(now_ns)` instead of `runtime.has_ready_answers()`
 
 - **Simulation timing.** The default `WALL` charge includes inline policy work. The previous command stays active until the decision finishes. The harness checks the trial verdict after emission. Submitted work overlaps with inline work from the point of submission. Synchronous `HoldLatestCommands` now supports `WALL`. See [evaluation](evaluation.md).
 
