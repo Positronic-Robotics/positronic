@@ -69,9 +69,8 @@ class ServoTuning:
     point lies on the line to the wrist point of the streamed target. In the IK, a turn of 1 rad about the tool axis
     (the z axis of the site) weighs as ``turn_cost_m_per_rad`` m, and a tilt of the tool axis by 1 rad weighs as
     ``tilt_cost_m_per_rad`` m. So the IK gives up the turn about the tool axis first, then the tilt, then the point.
-    While the target lies past the reach, both weigh ``past_reach_rotation_scale`` times as much, so the arm keeps the
-    grip and gives up the point. The IK state moves a joint no faster than ``ik_speed_rad_s`` and keeps each joint
-    ``limit_margin_rad`` inside its range.
+    The IK state moves a joint no faster than ``ik_speed_rad_s`` and keeps each joint ``limit_margin_rad`` inside its
+    range.
     """
 
     lead_m: float = 0.02
@@ -79,7 +78,6 @@ class ServoTuning:
     hold_after_s: float = 0.3
     turn_cost_m_per_rad: float = 0.05
     tilt_cost_m_per_rad: float = 0.1
-    past_reach_rotation_scale: float = 10.0
     posture_cost: float = 1e-3
     limit_margin_rad: float = 0.05
     ik_speed_rad_s: float = 30.0
@@ -133,10 +131,10 @@ class Servo:
     # The usual tick is the median of this many ticks, so fewer than half of them can be slow without a longer step
     _USUAL_TICK_OF = 15
 
-    def _turn_weights(self, scale: float) -> np.ndarray:
+    def _turn_weights(self) -> np.ndarray:
         """The IK weight of a turn about each axis of the site frame: x and y tilt the tool axis, z turns about it."""
         tuning = self.tuning
-        return scale * np.array([tuning.tilt_cost_m_per_rad, tuning.tilt_cost_m_per_rad, tuning.turn_cost_m_per_rad])
+        return np.array([tuning.tilt_cost_m_per_rad, tuning.tilt_cost_m_per_rad, tuning.turn_cost_m_per_rad])
 
     def __init__(self, arm: ServoModel, tuning: ServoTuning):
         self.arm, self.tuning = arm, tuning
@@ -144,7 +142,7 @@ class Servo:
         self._dofs = model.nv
         self._config = mink.Configuration(model)
         self._frame = mink.FrameTask(
-            arm.site, 'site', position_cost=1.0, orientation_cost=self._turn_weights(1.0), lm_damping=1.0
+            arm.site, 'site', position_cost=1.0, orientation_cost=self._turn_weights(), lm_damping=1.0
         )
         self._posture = mink.PostureTask(model, cost=tuning.posture_cost)
         names = [model.joint(i).name for i in range(model.njnt)]
@@ -154,7 +152,7 @@ class Servo:
         ]
         self._site = model.site(arm.site).id
         self._jacobian = np.empty((6, model.nv))
-        self._weights = np.concatenate([np.ones(3), self._turn_weights(1.0)])[:, None]
+        self._weights = np.concatenate([np.ones(3), self._turn_weights()])[:, None]
         self._otg = ruckig.Ruckig(self._dofs)
         self._input = ruckig.InputParameter(self._dofs)
         self._input.max_velocity = arm.motion.speed.tolist()
@@ -222,16 +220,13 @@ class Servo:
         local[3:] = config.data.site_xmat[self._site].reshape(3, 3).T @ self._jacobian[3:]
         return float(np.linalg.svd(self._weights * local, compute_uv=False)[-1])
 
-    def _ik_step(self, target: geom.Transform3D, dt: float, past_reach: bool) -> Limit:
+    def _ik_step(self, target: geom.Transform3D, dt: float) -> Limit:
         """Take one QP step of the IK state toward ``target``, and return the limits of the new IK state."""
         config = self._config
         config.update(self._ik)
         matrix = np.eye(4)
         matrix[:3, :3], matrix[:3, 3] = target.rotation.as_rotation_matrix, target.translation
         self._frame.set_target(mink.SE3.from_matrix(matrix))
-        self._frame.set_orientation_cost(
-            self._turn_weights(self.tuning.past_reach_rotation_scale if past_reach else 1.0)
-        )
         # The speed limit of the IK lets a joint in the limit margin step out of it in one step
         dt = max(dt, self.tuning.limit_margin_rad / self.tuning.ik_speed_rad_s)
         velocity = mink.solve_ik(
@@ -328,7 +323,7 @@ class Servo:
             limits = Limit.HELD
         else:
             target, limits = self._clamped(self._target, self.fk(self._ik))
-            limits |= self._ik_step(target, dt, past_reach=bool(limits & Limit.OUT_OF_REACH))
+            limits |= self._ik_step(target, dt)
         goal = self._ik if guard is None else guard(sent.q, self._ik)
         q, dq, ddq = self._plan(sent, goal, dt) if dt > 0 else (sent.q, sent.dq, sent.ddq)
         return ServoOutput(q, dq, ddq, goal, limits, dt, stalled)
