@@ -396,15 +396,21 @@ def _build_access_url(host: str, port: int, use_https: bool) -> str:
 _DELAY_BASE_RISE = 1e-3
 
 
-class _ConnectionPresses:
-    """The press counts of one connection on ``/ws``, from a base for each controller.
+class _Arrival(StrEnum):
+    """Whether a message came with no more than the usual delay of its connection."""
 
-    The first message of a controller sets its base, so a press that the page counted before it connected does
-    nothing. The delay of a message is its arrival time less its timestamp, so it holds the offset of the two clocks
-    too. The delay base is the least delay of the connection. It rises at ``_DELAY_BASE_RISE`` with the arrival time,
-    and never above the delay of the newest fresh message. A message whose delay is more than ``stale_limit`` seconds
-    above the delay base is stale, as in a backlog after a stall of the network: its counts become the base, so the
-    presses of the stall do nothing. Only differences of delays count, so the clocks need not agree."""
+    FRESH = 'fresh'
+    STALE = 'stale'
+
+
+class _ConnectionDelay:
+    """The delay history of one connection on ``/ws``.
+
+    The delay of a message is its arrival time less its timestamp, so it holds the offset of the two clocks too. The
+    delay base is the least delay of the connection. It rises at ``_DELAY_BASE_RISE`` with the arrival time, and never
+    above the delay of the newest fresh message. A message whose delay is more than ``stale_limit`` seconds above the
+    delay base is stale, as in a backlog after a stall of the network. Only differences of delays count, so the clocks
+    need not agree."""
 
     def __init__(self, stale_limit: float) -> None:
         self._stale_ms = stale_limit * 1000
@@ -412,23 +418,34 @@ class _ConnectionPresses:
         self._delay_base_ms = math.inf
         self._fresh_delay_ms = math.inf
         self._last_received_ms = 0.0
-        self._base: dict[str, tuple[int, ...]] = {}
 
-    def counted(
-        self, buttons: Mapping[str, ControllerButtons | None], sent_ms: float, received_ms: float
-    ) -> tuple[dict[str, ControllerButtons | None], bool]:
-        """The presses since the base of each controller and whether this message is stale."""
+    def add(self, sent_ms: float, received_ms: float) -> _Arrival:
+        """Add a message to the history."""
         delay_ms = received_ms - sent_ms
         risen_ms = self._delay_base_ms + _DELAY_BASE_RISE * (received_ms - self._last_received_ms)
         self._delay_base_ms = min(risen_ms, self._fresh_delay_ms, delay_ms)
         self._last_received_ms = received_ms
-        stale = delay_ms - self._delay_base_ms > self._stale_ms
-        if not stale:
-            self._fresh_delay_ms = delay_ms
-        counted = {
+        if delay_ms - self._delay_base_ms > self._stale_ms:
+            return _Arrival.STALE
+        self._fresh_delay_ms = delay_ms
+        return _Arrival.FRESH
+
+
+class _HolderPresses:
+    """The press counts of a page since it took control, from a base for each controller. The first message of a
+    controller sets its base, so a press that the page counted before it does nothing. The counts of a stale message
+    become the base, so the presses of a stall do nothing."""
+
+    def __init__(self) -> None:
+        self._base: dict[str, tuple[int, ...]] = {}
+
+    def counted(
+        self, buttons: Mapping[str, ControllerButtons | None], stale: bool
+    ) -> dict[str, ControllerButtons | None]:
+        """``buttons`` with the presses since the base of each controller."""
+        return {
             side: None if state is None else self._since_base(side, state, stale) for side, state in buttons.items()
         }
-        return counted, stale
 
     def _since_base(self, side: str, buttons: ControllerButtons, stale: bool) -> ControllerButtons:
         """A stale message, counts that go down, or a new number of counts set the base again."""
@@ -530,12 +547,25 @@ class _ControllerArrivals:
         return f'{median:.0f}/{p95:.0f}/{max(values_ms):.0f} ms (median/95th/max)'
 
 
+# The count of the releases of control at a sample of ``WebXR.controller_positions``, in the time of the sample.
+CONTROL_RELEASES = 'control.releases'
+
+
+@dataclass(frozen=True)
+class ViewerHold:
+    """Whether each open page stays a viewer when the page in control goes. The sender decided it after it read a sample
+    with ``releases`` as its ``CONTROL_RELEASES``."""
+
+    held: bool
+    releases: int
+
+
 class _PageControl:
     """Which connection on ``/ws`` has control, so that only one page commands the arms of ``webxr``. A connection has
     control until ``release``, or until another one takes it after no message for ``silence_limit`` seconds on
-    ``clock``. While ``webxr.keeps_viewers`` is true, only a page that connected after the last message of the holder
-    takes its control, as the holder does when it connects again. A release is a loss of tracking of both
-    controllers."""
+    ``clock``. A page that connected after the last message of the holder takes its control at once, as the holder does
+    when it connects again. When something sends ``webxr.viewer_hold``, each other page waits until the hold has the
+    last release and is not held. A release is a loss of tracking of both controllers."""
 
     def __init__(self, webxr: 'WebXR', silence_limit: float, clock: Callable[[], float] = time.monotonic) -> None:
         self._webxr = webxr
@@ -543,6 +573,7 @@ class _PageControl:
         self.clock = clock
         self._holder: _ControllerStream | None = None
         self._holder_number = 0
+        self.releases = 0
         # The time of the last message of the last holder
         self._heard_at = -math.inf
 
@@ -552,8 +583,10 @@ class _PageControl:
             return False
         if self._holder is not None and self.clock() - self._heard_at <= self._silence_limit:
             return True
-        keeps_viewers = self._webxr.keeps_viewers.read()
-        return keeps_viewers is not None and keeps_viewers.data and page.connected_at < self._heard_at
+        hold = self._webxr.viewer_hold.read()
+        if hold is None or page.connected_at >= self._heard_at:
+            return False
+        return hold.data.held or hold.data.releases != self.releases
 
     def take(self, page: '_ControllerStream') -> int | None:
         """Give control to ``page``, or let it keep control. Return its number as the holder, or None when control
@@ -563,6 +596,9 @@ class _PageControl:
         if self._holder is not page:
             if self._holder is not None:
                 self.release(self._holder)
+                # The last sample of the silent page can start a trial until the sender of the hold reads the release.
+                if self.refuses(page):
+                    return None
             self._holder = page
             self._holder_number += 1
             logger.info('Page %d took control', self._holder_number)
@@ -574,12 +610,19 @@ class _PageControl:
         if self._holder is not page:
             return
         self._holder = None
+        self.releases += 1
         logger.info('Page %d released control', self._holder_number)
         # A receiver may see the next holder before it reads the empty sample, so the loss counts too.
         for side in (LEFT, RIGHT):
             self._webxr.tracking_losses[side] += 1
-        self._webxr.controller_positions.emit({LEFT: None, RIGHT: None})
-        self._webxr.buttons.emit({LEFT: None, RIGHT: None})
+        self.emit({LEFT: None, RIGHT: None}, {LEFT: None, RIGHT: None})
+
+    def emit(
+        self, controller_positions: dict[str, geom.Transform3D | None], buttons: dict[str, ControllerButtons | None]
+    ) -> None:
+        """Emit a sample of ``webxr`` with the count of the releases."""
+        self._webxr.controller_positions.emit(controller_positions, time=pimm.Time(**{CONTROL_RELEASES: self.releases}))
+        self._webxr.buttons.emit(buttons)
 
 
 class _ControllerStream:
@@ -607,11 +650,18 @@ class _ControllerStream:
         self._newest_ms = -math.inf
         self._newest_channel_ms = -math.inf
         self._arrivals = _ControllerArrivals(self.connected_at * 1000)
+        self._delay = _ConnectionDelay(webxr.stale_limit)
+        self._closed = False
         self._count_from_next_message()
+
+    def close(self) -> None:
+        """Release control. A later message, such as one from a channel that is still open, does nothing."""
+        self._closed = True
+        self._control.release(self)
 
     def _count_from_next_message(self) -> None:
         """Make the counts of the next message the base, so that the presses and the losses before it do nothing."""
-        self._presses = _ConnectionPresses(self._webxr.stale_limit)
+        self._presses = _HolderPresses()
         # The last loss count of each controller since the page took control
         self._losses: dict[str, int] = {}
         self._stale_touch = False
@@ -632,13 +682,16 @@ class _ControllerStream:
     def _take(self, data: Mapping[str, Any], sent_ms: float, received_ms: float) -> None:
         self._newest_ms = max(self._newest_ms, sent_ms)
         controller_positions, buttons = parse_controller_message(data)
+        if self._closed:
+            return
+        stale = self._delay.add(sent_ms, received_ms) is _Arrival.STALE
         holder = self._control.take(self)
         if holder is None:
             return
         if holder != self._holder:
             self._holder = holder
             self._count_from_next_message()
-        buttons, stale = self._presses.counted(buttons, sent_ms, received_ms)
+        buttons = self._presses.counted(buttons, stale)
         buttons = {
             side: None if state is None else replace(self._with_total_losses(side, state), holder=holder)
             for side, state in buttons.items()
@@ -655,8 +708,7 @@ class _ControllerStream:
             if transform is not None:
                 transform.translation *= self._webxr.sensitivity
         # A sample with no controller in it tells a reader that the controllers are not tracked
-        self._webxr.controller_positions.emit(controller_positions)
-        self._webxr.buttons.emit(buttons)
+        self._control.emit(controller_positions, buttons)
         counts = data.get(FRAMES_FIELD)
         frames = None if counts is None else _PageFrames(counts[LATE_FRAMES], counts[POSELESS_FRAMES])
         self._arrivals.applied(received_ms, sent_ms, frames)
@@ -718,7 +770,7 @@ class WebXR(pimm.ControlSystem):
                             Only the messages of the page in control emit samples. The first headset page that sends a
                             controller message takes control. It keeps control until its socket closes, or until
                             another page sends a controller message after ``holder_silence_limit`` with none from the
-                            page in control. While ``keeps_viewers`` is true, only a page that connected after the last
+                            page in control. While ``viewer_hold`` is held, only a page that connected after the last
                             controller message of the page in control takes its control. Each other headset page is a
                             viewer: it gets the video, and a message with a ``viewer`` field tells it each change. A
                             phone takes control when it connects and keeps it until its socket closes. Until then, the
@@ -813,9 +865,9 @@ class WebXR(pimm.ControlSystem):
         self.page_input = pimm.ControlSystemEmitter(self)
         # The count of the buzzes of each hand since the start, as a dict. ``/ws`` sends the hands whose count grew.
         self.buzz = pimm.ControlSystemReceiver(self)
-        # Whether a page that is open stays a viewer when the page in control goes, as true or false. It is false while
-        # nothing sends it.
-        self.keeps_viewers = pimm.ControlSystemReceiver(self)
+        # A ``ViewerHold``. While nothing sends one, an open page can take the control that another page lost.
+        self.viewer_hold = pimm.ControlSystemReceiver(self)
+        # The poses of each controller. The time of each sample has ``CONTROL_RELEASES``.
         self.controller_positions = pimm.ControlSystemEmitter(self)
         # The buttons of each controller. Their loss count is the count of ``tracking_losses``.
         self.buttons = pimm.ControlSystemEmitter(self)
@@ -973,10 +1025,9 @@ class WebXR(pimm.ControlSystem):
             except Exception as e:
                 logger.error(f'WebSocket error: {e}')
             finally:
-                try:
-                    await peer.close()
-                finally:
-                    control.release(controllers)
+                # The channel can bring messages until the peer is closed.
+                controllers.close()
+                await peer.close()
 
     def _server(self, app: FastAPI) -> uvicorn.Server:
         files = None

@@ -63,13 +63,15 @@ page closes, or until another headset takes it after 3 s with no controller data
 `--webxr.holder_silence_limit=<seconds>` changes the 3 s. Each other headset page shows the video and "Another headset
 has control", and its controllers do not move the robot.
 
-While a trial runs, a page that was open before the loss does not get the right. The headset that lost its connection
-gets it back when its page connects again. To use another headset in the same trial, reload the page of that headset.
-Outside a running trial, the next headset in VR gets the right.
+From Ready to the end of a trial, a page that connected before the last controller data of the lost headset does not get
+the right. The first page that connected after that data and sends controller data gets it. This is usually the headset
+that lost its connection, when its page connects again. The service does not know who wears a headset, so another page
+that connects in that time can get the right first. Keep only one headset page open during a trial. To use another
+headset in the same trial, reload the page of that headset. Outside a trial, the next headset in VR gets the right.
 
-At each such change, control of each arm goes off until a press of A or X, and a takeover fails. In UMI mode control is
-always on, so the arm follows the hand of the new page at once. A second phone page gets no connection while another
-phone page is open.
+At each such change, control of each arm goes off until a press of A or X, and a takeover fails. The next takeover needs
+a new B for Ready, then A. In UMI mode control is always on, so the arm follows the hand of the new page at once. A
+second phone page gets no connection while another phone page is open.
 
 With no STUN or TURN server, the phone or headset must reach an address of the laptop, as on a LAN or a VPN.
 `--webxr.ice_servers_file=<file>` gives the servers. The file is a JSON list in the form of `iceServers` in the browser:
