@@ -1073,7 +1073,9 @@ class Harness(pimm.ControlSystem):
         self, should_stop: pimm.SignalReceiver, runtime: Executor, wake: Wake | None, now_ns: int, deadline: Wake
     ) -> pimm.Run[pimm.Message[dict] | None]:
         """Wait for the next requested call or a verdict. With no observation, retry on the first wake."""
-        sample_at_ns = now_ns + self._recording_period_ns
+        # An answer may never arrive. Check for device faults even without a recorder.
+        sample_period_ns = self._recording_period_ns if self._writer is not None else round(POLL_PERIOD_SEC * 1e9)
+        sample_at_ns = now_ns + sample_period_ns
         request = wake if wake is not None else Wake(at_ns=now_ns + round(POLL_PERIOD_SEC * 1e9))
         request |= deadline
         while not should_stop.value and self._ending_fault is None:
@@ -1091,12 +1093,12 @@ class Harness(pimm.ControlSystem):
             delay_ns = request.at_ns - now_ns if request.at_ns is not None else round(POLL_PERIOD_SEC * 1e9)
             if request.answers:
                 delay_ns = min(delay_ns, round(MIN_POLL_PERIOD_SEC * 1e9))
+            if now_ns >= sample_at_ns:
+                self._sample_between_steps()
+                if self._ending_fault is not None:
+                    return None
+                sample_at_ns = now_ns + sample_period_ns
             if self._writer is not None:
-                if now_ns >= sample_at_ns:
-                    self._sample_between_steps()
-                    sample_at_ns = now_ns + self._recording_period_ns
-                    if self._ending_fault is not None:
-                        return None
                 delay_ns = min(delay_ns, sample_at_ns - now_ns)
             yield self._yield(delay_ns / 1e9)
             if should_stop.value:

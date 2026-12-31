@@ -87,6 +87,7 @@ from positronic.policy.keys import OBS
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.remote import round_trip
 from positronic.policy.sequential import Sequential
+from positronic.policy.tests.fakes import DueAnswer
 from positronic.utils.lazy import LazyDict
 from positronic.utils.opening import opening_cancellation
 
@@ -993,6 +994,32 @@ def test_an_e_stop_ends_the_episode_with_its_record_and_the_rig_gets_no_command_
 
 
 OVERHEAT = DeviceFault('the arm parks and powers off to cool', FaultKind.OVERHEAT)
+
+
+@pytest.mark.parametrize(
+    'fault, ended_by', [(ESTOP, eval_keys.EndedBy.OPERATOR), (OVERHEAT, eval_keys.EndedBy.STATION)]
+)
+def test_a_device_fault_ends_an_unrecorded_answer_only_wait(
+    episode_harness: SimpleNamespace, fault: DeviceFault, ended_by: eval_keys.EndedBy
+):
+    h = episode_harness
+    h.embodiment.simulated = False
+    pending = DueAnswer(h.world.clock, None, 1_000_000_000)
+
+    class Waiting(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            yield
+            yield Step({}, OnAnswer(pending))
+            pytest.fail('A fault must end the episode without calling the waiting policy')
+
+    h.observation.emit(1)
+    trial = h.caller(Rollout(Task('move', None), Waiting(), None))
+    next(h.loop)
+    h.observation.emit(fault)
+    h.world.clock.advance_to_ns(round(POLL_PERIOD_SEC * 1e9))
+    next(h.loop)
+    assert not pending.done()
+    assert trial.done() and trial.result()[eval_keys.ENDED_BY] == ended_by
 
 
 def test_an_overheat_ends_the_episode_with_its_record_and_the_rig_gets_no_command_and_no_move_back_after_it(
