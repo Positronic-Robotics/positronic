@@ -477,6 +477,7 @@ class _Arm(DriverRun[command.CommandType]):
         out: pimm.SignalEmitter[SixJointState],
         grip_out: pimm.SignalEmitter[float],
         setpoint_out: pimm.SignalEmitter[Setpoint],
+        sent_speed_share_out: pimm.SignalEmitter[float],
         other_arm_bindings_out: pimm.SignalEmitter[int],
         base_pose: geom.Transform3D,
         should_stop: pimm.SignalReceiver,
@@ -513,6 +514,7 @@ class _Arm(DriverRun[command.CommandType]):
         self.out = out
         self.grip_out = grip_out
         self.setpoint_out = setpoint_out
+        self.sent_speed_share_out = sent_speed_share_out
         self.other_arm_bindings_out = other_arm_bindings_out
         self.state = state
         self._base_pose = base_pose
@@ -537,6 +539,7 @@ class _Arm(DriverRun[command.CommandType]):
         self.servo_on = False  # whether a stream of world poses that starts runs on the servo
         self.servo_speed_share = 0.0  # the share of the joint speed of the servo that the motors get
         self._speed_feed = SpeedFeed(vendor, self._MAX_CATCH_UP_S, clock.now)
+        self._sent_speed_share = 0.0  # the share that the motors got with the setpoint; 0 where they got no speed
         self._out_of_reach = LogEvery(logger, clock, self._LOG_EVERY_S)
         # The stream of the steps since the last send outside it: a move, a hold and a park end it at rest
         self._joint_stream: sk.GuardedStream | None = None
@@ -689,6 +692,7 @@ class _Arm(DriverRun[command.CommandType]):
             self.grip_out.emit(self.read_grip(obs))
             if self._setpoint is not None:
                 self.setpoint_out.emit(self._setpoint)
+                self.sent_speed_share_out.emit(self._sent_speed_share)
             if self._arm_to_arm is not None:
                 self.other_arm_bindings_out.emit(self._arm_to_arm.held_commands)
             if self._force_cap_n != self._reported_force_cap_n:
@@ -768,16 +772,14 @@ class _Arm(DriverRun[command.CommandType]):
         if not self._shutting_down:
             self._force_cap_n = self._take_gripper_force_cap()
         joints = self._guard_step(joints, open_width, bounds)
-        speed_share = self.servo_speed_share if from_servo and self._speed_feed.attached else 0.0
+        self._sent_speed_share = self.servo_speed_share if from_servo and self._speed_feed.attached else 0.0
         if not from_servo:
             self._speed_feed.stop()
         # The time of the send is read before the chain takes the command, as each step reads the time it covers
         sent_at = self.clock.now()
         with _chain_call():
             self.vendor.command_joint_pos(np.append(joints, open_width))
-        self._setpoint = Setpoint(
-            np.array(joints, dtype=np.float64), aperture.flip_grip(open_width), from_servo, speed_share
-        )
+        self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width), from_servo)
         self._rest.sent(self._setpoint.q, sent_at)
         self._sent_at = sent_at
         if (period := self._send_rate.sent(sent_at)) is not None:
@@ -981,10 +983,9 @@ class _Arm(DriverRun[command.CommandType]):
             bounds = self._servo_bounds(sent, speeds, out.elapsed)
             step = self._servo_kept(sent, out.q - sent, bounds, out.elapsed)
         self._command(sent + step, grip, receipt, from_servo=True, bounds=bounds)
-        setpoint = cast(Setpoint, self._setpoint)
-        taken = setpoint.q
+        taken = cast(Setpoint, self._setpoint).q
         servo.record_sent(taken, out, now)
-        self._speed_feed.feed(setpoint.speed_share * servo.speed)
+        self._speed_feed.feed(self._sent_speed_share * servo.speed)
         speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else speeds
         self._joint_stream = self._stream_from(taken, now, speeds)
         self._sent_at = now
@@ -1833,6 +1834,8 @@ class Robot(ParkingArm):
         # The joints and the grip that the driver sent to the chain last, with each state it publishes: the joints
         # after IK, and the grip before the gripper force cap of the chain
         self.setpoint = pimm.ControlSystemEmitter[Setpoint](self)
+        # The share of the joint speed of the servo that the motors got with ``setpoint``: 0 where they got no speed
+        self.sent_speed_share = pimm.ControlSystemEmitter[float](self)
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         # Gives the guard a box in the world frame at rest, and answers the hash that the arm meta carries.
@@ -1966,6 +1969,7 @@ class Robot(ParkingArm):
                 self.state,
                 self.grip,
                 self.setpoint,
+                self.sent_speed_share,
                 self.other_arm_bindings,
                 self._base_pose,
                 should_stop,

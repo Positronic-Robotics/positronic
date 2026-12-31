@@ -1,6 +1,6 @@
 import math
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import configuronic as cfn
 
@@ -129,6 +129,7 @@ def yam(robot_arm, cameras):
         keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state, _SIX_JOINT_STATE),
         keys.GRIP: Observation(robot_arm.grip, None),
         keys.ROBOT_SETPOINT: Observation(robot_arm.setpoint, Serializers.setpoint, Serializers.SETPOINT),
+        keys.SENT_SPEED_SHARE: Observation(robot_arm.sent_speed_share, None),
         **{
             name: Observation(
                 cam.frame, Serializers.camera_images, Serializers.camera_suffixes(camera_meta[CAMERAS][name])
@@ -181,13 +182,21 @@ class BimanualArm(Protocol):
     def base_pose(self) -> 'geom.Transform3D': ...
 
 
+@runtime_checkable
+class SpeedFedArm(Protocol):
+    """An arm that can send its motors a share of the joint speed of its servo."""
+
+    sent_speed_share: pimm.ControlSystemEmitter[float]
+
+
 def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[str, Any]) -> Embodiment:
     """Two real arms, keyed by the sides of ``keys.BIMANUAL_ARMS``, and ``cameras``, as one embodiment.
 
     Each port of an arm gets the name of its channel for that side, as ``positronic/MULTI_ARM.md`` states. Each arm
     places its base in the world frame at its ``base_pose``, so ``ee_pose`` lands in the world frame the training data
     uses, and static_meta records that mount. Each arm parks after a time with no command only between episodes. An arm
-    with a ``SharedSpace`` also gives the count of its commands that the other arm held.
+    with a ``SharedSpace`` also gives the count of its commands that the other arm held, and a ``SpeedFedArm`` the share
+    of the servo speed that its motors got.
     """
     if set(arms) != set(keys.BIMANUAL_ARMS):
         raise ValueError(f'bimanual wires the arms {list(keys.BIMANUAL_ARMS)}, got {list(arms)}')
@@ -206,6 +215,11 @@ def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[
                 arms[side].setpoint, Serializers.setpoint, Serializers.SETPOINT
             )
             for side in sides
+        },
+        **{
+            keys.arm_signal(keys.SENT_SPEED_SHARE, side): Observation(arm.sent_speed_share, None)
+            for side, arm in arms.items()
+            if isinstance(arm, SpeedFedArm)
         },
         **{
             keys.arm_signal(keys.GUARD_OTHER_ARM_BINDINGS, side): Observation(arm.other_arm_bindings, None)

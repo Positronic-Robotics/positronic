@@ -60,12 +60,13 @@ COMMAND_SUFFIXES = (JOINT_TARGETS_SUFFIX, JOINT_DELTAS_SUFFIX, POSE_SUFFIX, POSE
 TARGET_GRIP = 'target_grip'
 
 # The arm's setpoint channel: the joints and the grip that its driver sent to the arm last, after it converted a
-# command. The suffixes are ``Serializers.setpoint``'s: ``JOINTS_SUFFIX``, ``GRIP_SUFFIX``, ``FROM_SERVO_SUFFIX`` and
-# ``SPEED_SHARE_SUFFIX``.
+# command. The suffixes are ``Serializers.setpoint``'s: ``JOINTS_SUFFIX``, ``GRIP_SUFFIX`` and ``FROM_SERVO_SUFFIX``.
 ROBOT_SETPOINT = 'robot_setpoint'
 GRIP_SUFFIX = '.grip'
 FROM_SERVO_SUFFIX = '.from_servo'
-SPEED_SHARE_SUFFIX = '.speed_share'
+# The share of the joint speed of its servo that the motors of an arm got with the setpoint. The arm sends it beside its
+# setpoint.
+SENT_SPEED_SHARE = f'{ROBOT_SETPOINT}.speed_share'
 
 
 def is_robot_command(name: str) -> bool:

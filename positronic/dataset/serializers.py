@@ -48,7 +48,7 @@ class Serializers:
         keys.GUARD_DEEPEST_SUFFIX,
         keys.GUARD_COMMITTED_TARGET_SUFFIX,
     )
-    SETPOINT = (keys.JOINTS_SUFFIX, keys.GRIP_SUFFIX, keys.FROM_SERVO_SUFFIX, keys.SPEED_SHARE_SUFFIX)
+    SETPOINT = (keys.JOINTS_SUFFIX, keys.GRIP_SUFFIX, keys.FROM_SERVO_SUFFIX)
 
     @staticmethod
     def transform_3d(x: geom.Transform3D) -> np.ndarray:
@@ -91,7 +91,6 @@ class Serializers:
             keys.JOINTS_SUFFIX: setpoint.q,
             keys.GRIP_SUFFIX: setpoint.grip,
             keys.FROM_SERVO_SUFFIX: setpoint.from_servo,
-            keys.SPEED_SHARE_SUFFIX: setpoint.speed_share,
         }
 
     @staticmethod

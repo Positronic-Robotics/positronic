@@ -349,11 +349,13 @@ class Rig:
         self.grips = RecordingEmitter()
         self.arm_metas = RecordingEmitter()
         self.setpoints = RecordingEmitter()
+        self.speed_shares = RecordingEmitter()
         ports |= {
             'grip': self.grips,
             'robot_meta': RecordingEmitter(),
             'arm_meta': self.arm_metas,
             'setpoint': self.setpoints,
+            'sent_speed_share': self.speed_shares,
         }
         if watch is not None:
             ports = {port: Watched(target, port, watch) for port, target in ports.items()}
@@ -385,6 +387,7 @@ class Rig:
         self.driver.robot_meta._bind(ports['robot_meta'], clock=self.clock)
         self.driver.arm_meta._bind(ports['arm_meta'], clock=self.clock)
         self.driver.setpoint._bind(ports['setpoint'], clock=self.clock)
+        self.driver.sent_speed_share._bind(ports['sent_speed_share'], clock=self.clock)
         self.stop = StopFlag()
         self.loop = self.driver.run(self.stop, self.clock)
 
@@ -1826,7 +1829,7 @@ def test_the_speed_of_the_servo_takes_most_of_the_trail_off_the_arm():
         rig.loop.close()
         trails[share] = float(np.max(np.sum(gaps, axis=1)))
         assert np.max(gaps[-1]) < 0.01, 'the arm did not come to rest at its target'
-        assert _last(rig.setpoints).speed_share == share
+        assert _last(rig.speed_shares) == share
     assert trails[1.0] < 0.5 * trails[0.0]
 
 
@@ -1841,7 +1844,7 @@ def test_the_motors_get_the_share_of_the_servo_speed_and_no_speed_from_another_c
         rig.commands.push(command.JointPosition(RAISED))
         rig.tick(0.5)
         assert motors.speeds and not np.any(motors.speeds)
-        assert _last(rig.setpoints).speed_share == 0.0
+        assert _last(rig.speed_shares) == 0.0
     finally:
         rig.loop.close()
 
@@ -1876,7 +1879,7 @@ def test_a_chain_with_no_motor_loop_records_no_speed_share(rig: Rig):
     rig.ready()
     _stream_on_ticks(rig, YamKinematics().fk(RAISED), np.full(20, 0.01))
     assert _last(rig.setpoints).from_servo
-    assert _last(rig.setpoints).speed_share == 0.0
+    assert _last(rig.speed_shares) == 0.0
 
 
 @pytest.mark.parametrize('share', [-0.1, 1.1, float('nan')])
@@ -5759,7 +5762,7 @@ def test_an_episode_records_the_setpoint_of_each_arm_at_the_rate_of_its_state(ch
         grip = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.GRIP_SUFFIX]
         from_servo = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.FROM_SERVO_SUFFIX]
         measured = episode[keys.arm_channel(keys.ROBOT_STATE, side) + keys.JOINTS_SUFFIX]
-        speed_share = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.SPEED_SHARE_SUFFIX]
+        speed_share = episode[keys.arm_signal(keys.SENT_SPEED_SHARE, side)]
         assert len(joints) == len(grip) == len(from_servo) == len(speed_share) == len(measured) > 1
         np.testing.assert_allclose(joints[-1][0], RAISED)  # an idle episode holds the start pose
         assert grip[-1][0] == OPEN

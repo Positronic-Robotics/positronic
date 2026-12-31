@@ -41,8 +41,9 @@ The `servo_speed_share` input, from 0 to 1, sets how much of the joint speed of 
 target. At 0, the default, each motor gets the speed 0, so its damping brakes each move, and a moving joint trails its
 target by about kd / kp seconds: 0.06 s on joints 1 to 3 and 0.15 s on joints 4 to 6 with the gains of i2rt. At 1, the
 damping acts on the speed error alone. When the driver sends no servo step for 40 ms, the control thread of i2rt goes
-back to the speed 0. The sim chain of i2rt takes no speed. An episode records the share in the `speed_share` signal of
-the setpoint of each arm. No real arm has run a share above 0.
+back to the speed 0. The sim chain of i2rt takes no speed. The port `sent_speed_share` gives the share that the motors
+got, and an episode records it as `robot_setpoint.speed_share`, or as `robot_setpoint.{side}.speed_share` for an arm of
+a pair. No real arm has run a share above 0.
 
 ## Obstacle settings
 
