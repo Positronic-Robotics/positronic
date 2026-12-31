@@ -421,9 +421,10 @@ def run(
     value the image gets a 24 GB slice, else the smallest slice that holds the value.
 
     ``timing`` records wall-clock telemetry sidecars under ``output_dir`` (spans + machine-load stats) for a
-    simulated eval; reduce them with ``positronic eval timing-report``. ``inference_charge`` is what each model call
-    costs a simulated trial on its clock: ``wall`` (the call's wall time), ``server`` (the compute time its server
-    reports) or ``none`` (the world holds still). ``max_real_time_factor`` caps the simulated seconds that a trial
+    simulated eval; reduce them with ``positronic eval timing-report``. ``inference_charge`` sets the cost of
+    policy work in simulation: ``wall`` charges each decision and its overlapping calls, ``server`` charges
+    the server time of submitted calls and ``none`` pauses the world during computation.
+    ``max_real_time_factor`` caps the simulated seconds that a trial
     advances per wall second, in every rollout of the run; with no value a sim runs as fast as the machine allows.
 
     A run sent to the platform returns the platform's answer, so a caller holding this function has

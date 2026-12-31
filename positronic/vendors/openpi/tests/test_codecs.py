@@ -135,7 +135,7 @@ def test_libero_local_inputs_preserve_the_encoder_with_or_without_a_task(raw_obs
     codec = codecs.libero_obs.instantiate()
     if not task:
         del raw_observation[keys.TASK]
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(codec.run(runtime, Capabilities(frozenset(raw_observation)), Child())) as run:
             assert run.signature is not None
             selected = run.signature.resolve(raw_observation)

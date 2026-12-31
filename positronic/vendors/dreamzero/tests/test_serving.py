@@ -254,7 +254,7 @@ def test_periodic_recipe_plays_commands_while_history_calls_return_none(mode):
         'prediction_period_sec': 0.4,
     })
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
 
     def round_trip(obs):
         return session.infer(serialization.deserialise(serialization.serialise(obs)))

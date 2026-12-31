@@ -50,7 +50,7 @@ def socket_path():
 
 @pytest.fixture
 def runtime():
-    executor = Executor(time.monotonic_ns, simulated=False, charge=InferenceCharge.NONE)
+    executor = Executor(time.monotonic_ns, simulated=False, charge=InferenceCharge.ZERO)
     yield executor
     executor.close()
 

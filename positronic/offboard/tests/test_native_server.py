@@ -113,7 +113,7 @@ def test_priming_passes_arguments_to_remote_model_preparation(serving: Serving):
 
     target = np.arange(3)
     with serving(partial(TargetModel, parameters={'fps': 20})) as (client, address):
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
         try:
             start_policy(runtime, RemotePolicy(client.NAME, address), target, params='goal', runtime='sim').close()
         finally:
@@ -150,7 +150,7 @@ def test_each_session_restores_complete_observations_from_field_changes(serving)
     with serving(RecordingModel) as (client, address):
         policy = RemotePolicy(client.NAME, address)
         for episode in [steps, [steps[-1]]]:
-            runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+            runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
             run = start_policy(runtime, policy, offered=(policy_keys.OBS_TIME_NS, 'frame', 'prompt', 'clip'))
             try:
                 for frame, (prompt, video) in enumerate(episode):
@@ -361,7 +361,7 @@ def test_remote_calls_match_responses_when_encoding_reorders_observations(servin
     monkeypatch.setattr('positronic.policy.remote.declared_stack', lambda *_: stack)
     now = [0]
     with serving(ObservingModel) as (client, address):
-        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
         run = start_policy(runtime, RemotePolicy(client.NAME, address), offered=('index', policy_keys.REPLAN_NOW))
         try:
             run.send({'index': 0, policy_keys.REPLAN_NOW: False})
@@ -425,7 +425,7 @@ def test_stack_failure_drains_sent_inference_before_closing_session(
             return BlockingSession(stack)
 
     with serving(BlockingModel) as (client, address):
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
         run = start_policy(runtime, RemotePolicy(client.NAME, address), offered=('image',))
         releaser = threading.Timer(0.05, release.set)
         try:
@@ -479,7 +479,7 @@ def test_remote_policy_derives_client_metadata_without_changing_the_server_repor
 ):
     with serving(EchoModel) as (client, address):
         policy = RemotePolicy(client.NAME, address)
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
         try:
             start_policy(runtime, policy).close()
         finally:
@@ -509,7 +509,7 @@ def answering(answer, description):
 
 
 def first_step(client, address):
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     run = start_policy(runtime, RemotePolicy(client.NAME, address))
     try:
         run.send({})
@@ -597,7 +597,7 @@ def test_remote_rtc_preserves_prefix_offsets_and_decodes_commands(serving, versi
 
     with serving(RTCModel) as (client, address):
         now = [1_000_000_000]
-        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
         run = start_policy(runtime, RemotePolicy(client.NAME, address))
         try:
             run.send({})
@@ -651,7 +651,7 @@ def test_remote_rtc_decodes_two_arm_actions_and_sends_the_prefix_as_model_action
     right_grip = obs_keys.arm_channel(obs_keys.TARGET_GRIP, obs_keys.RIGHT_ARM)
     with serving(TwoArmModel) as (client, address):
         now = [1_000_000_000]
-        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
         run = start_policy(runtime, RemotePolicy(client.NAME, address))
         try:
             run.send({})

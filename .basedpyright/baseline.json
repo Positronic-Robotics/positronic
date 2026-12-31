@@ -48600,22 +48600,6 @@
             {
                 "code": "reportMissingParameterType",
                 "range": {
-                    "startColumn": 57,
-                    "endColumn": 68,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 22,
-                    "endColumn": 29,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
                     "startColumn": 22,
                     "endColumn": 29,
                     "lineCount": 1
@@ -50798,14 +50782,6 @@
                 "range": {
                     "startColumn": 26,
                     "endColumn": 33,
-                    "lineCount": 1
-                }
-            },
-            {
-                "code": "reportMissingParameterType",
-                "range": {
-                    "startColumn": 76,
-                    "endColumn": 82,
                     "lineCount": 1
                 }
             },

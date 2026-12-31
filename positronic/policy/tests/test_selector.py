@@ -57,7 +57,7 @@ def person_on_commands(steps):
 
 @pytest.fixture
 def runtime():
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         yield runtime
 
 

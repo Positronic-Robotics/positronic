@@ -11,12 +11,15 @@
 
 ### Inference
 
+- **Simulation timing.** The default `WALL` charge includes inline policy work. The previous command stays active until the decision finishes. The harness checks the trial verdict after emission. Submitted work overlaps with inline work from the point of submission. Synchronous `HoldLatestCommands` now supports `WALL`. See [evaluation](evaluation.md).
+
 #### Python API
 
+- **Simulation timing.** Use `InferenceCharge.ZERO` instead of `InferenceCharge.NONE` in Python. The CLI flag `--inference_charge=none` and recorded value `none` are unchanged.
 - **Processor runs.** Pass `Capabilities` after `runtime` in `Processor.run` and its overrides. Annotate generators with `PolicyGenerator` or `ProcessorGenerator`. `PolicyRun` and `ProcessorRun` now describe prepared runs.
 - **Composition.** In `Sequential`, a parent receives a child processor. Start it with `with prepare(child.run(runtime, offered)) as run:` and read `run.signature` instead of unpacking a pair. Delegate directly with `return (yield from child.run(runtime, offered))` or delegate a prepared run with `result, obs = yield from run.delegate(obs)`.
 - **Observation inputs.** Local policies [declare inputs](../positronic/policy/DESIGN.md#observation-signatures) with `obs = yield Signature(required=..., optional=...)`. Include any decision clock keys you read. Both fields accept iterables and now expose `frozenset`s instead of tuples. A bare yield leaves selection to the caller; `Signature()` selects nothing. Declare expanding observation sources with `Observation(..., suffixes=...)`.
-- **[Submitted work](../positronic/policy/DESIGN.md#submitted-work).** All processors see the same completed answers throughout one outer resumption. Yield before reading a new answer, even if the worker has already finished. Direct drivers must replace `executor.start_tick()` with `executor.start_resumption()` before each outer `send()`. A completion notification alone no longer makes an answer readable.
+- **[Submitted work](../positronic/policy/DESIGN.md#submitted-work).** All processors see the same completed answers throughout one outer resumption. Yield before reading a new answer, even if the worker has already finished. Direct drivers must use `executor.start_resumption()` for the snapshot before each outer `send()`. `start_tick()` and `finish_tick()` bracket the timed call in the harness. A completion notification alone no longer makes an answer readable.
 - **Pose frames.** Declare the [frame](../positronic/drivers/roboarm/README.md#declaring-pose-frames-in-a-policy) of each pose you read or command with `Signature(ee_frames=...)`. Declaring a command frame does not request the target as an observation.
 - **Episode metadata.** `Runtime.set_metadata()` and `Executor.metadata_snapshot()` are removed. The harness and replay read requirements from the run signature. Report episode settings with [`telemetry.set_static(name, value)`](#telemetry).
 - **Codecs.** `Codec` is a `Processor`. Use `prepare(codec.run(runtime, capabilities, child))` around a child processor. `codec.wrap()` takes synchronous functions only. Implement `capabilities(parent)` to describe encoded fields and `signature(parent, child)` to declare encoder inputs. By default, inputs are unspecified.

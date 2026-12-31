@@ -11,7 +11,7 @@ You ship a new checkpoint and want a clean answer to one question: is it actuall
 - **One checkpoint, every target.** Sim: LIBERO, RoboLab (NVIDIA Isaac Lab), MolmoSpaces. Real hardware: the DROID setup (Franka FR3 + Robotiq 2F-85), bimanual next. Serve a DROID policy once and it runs across all of them, and on the rig, with nothing to port. Sim for cheap, broad iteration; real hardware as ground truth.
 - **Blinded A/B.** Your checkpoint against your own previous checkpoints, or against our maintained baselines (π0.5, GR00T, SmolVLA, ACT) — randomized and blinded, so lighting and setup drift don't bias the result.
 - **Every run returned.** Multi-view video, full telemetry, and the complete run dataset — not just a success rate. Yours to analyze.
-- **Latency-honest execution.** On real hardware, inference and network delay are real — a slow model is scored as slow. Sim charges the model's measured inference time too, so sim scores reflect the delay the robot would actually feel — something sim-only harnesses can't model. Pass `--inference_charge=none` to pause the world during inference instead, which scores a slow model as if it answered at once. Pass `--inference_charge=server` to charge only the time that the server reports it computed for each call. The network and a wait at a server that other sessions share then cost the episode nothing. A server that reports no time costs its wall time. Pass `--max_real_time_factor=0.5` to hold each trial's clock to at most 0.5 simulated seconds per wall second, so that the trials that share one server call it at a known rate.
+- **Latency-honest execution.** By default, simulation accounts for time spent running the policy, including preprocessing, inference and network delays.
 
 ## How it works
 
@@ -39,11 +39,19 @@ uv run positronic-dataset-viewer --dataset.path=~/evals/libero \
 
 **One server, many targets.** Every target publishes the same observation keys (see [the wire format](connect-your-model.md#the-wire-format)), so a DROID policy served once is scored on LIBERO, RoboLab, MolmoSpaces and our rig without a restart. Running everywhere is not the same as being comparable everywhere: each benchmark points `image.exterior` at its own camera, so a checkpoint scored on a target it was never trained for measures the viewpoint gap as much as the policy. Your own model is served the same way — [Connect your model](connect-your-model.md).
 
-`--eval` takes any target the catalog exposes: a whole benchmark (`.sim.libero.all`), a suite or category (`.sim.robolab.visual`), or one task (`.sim.robolab.banana_in_bowl`). A sim run charges the model's inference time; add `--inference_charge=none` to pause the world during inference instead. Every trial is recorded as a Positronic dataset under `--output_dir`, carrying whatever verdict its benchmark reported.
+`--eval` takes any target the catalog exposes: a whole benchmark (`.sim.libero.all`), a suite or category (`.sim.robolab.visual`), or one task (`.sim.robolab.banana_in_bowl`). Every trial is recorded as a Positronic dataset under `--output_dir`, carrying whatever verdict its benchmark reported.
 
 RoboDojo (`.sim.robodojo.benchmark`, a dimension such as `.sim.robodojo.precision`, or one task such as `.sim.robodojo.stack_bowls`) runs two ARX X5 arms in Isaac Lab. Each arm takes joint commands and end-effector poses at `gripper` of the bundled ARX X5 model. The garment of the two `fold_clothes` tasks is a PhysX surface deformable, not the particle cloth of RoboDojo's published results.
 
-With `--inference_charge=none` the simulator stops while the model computes each answer, so thinking time costs the episode nothing. The score then shows what the policy does, apart from its speed:
+Choose how policy latency affects a simulated trial:
+
+- `--inference_charge=wall` (default) counts elapsed time for the whole decision. Work that runs in parallel counts only once.
+- `--inference_charge=server` counts the compute time the server reports for each call, excluding network and queue delays. If the server reports no duration, the call costs its full wall time.
+- `--inference_charge=none` pauses the world during computation, so you can evaluate the policy independently of its speed.
+
+When trials share a server, `--max_real_time_factor=0.5` limits each trial to half a simulated second per wall second.
+
+For example, to run ten LIBERO trials without charging for computation:
 
 ```bash
 uv run positronic eval run --eval=.sim.libero.object \

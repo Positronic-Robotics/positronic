@@ -37,7 +37,7 @@ def doubt(base: Step) -> float:
 
 def play(weight: float | Callable[[Step], float], base: Scripted, manager: Scripted) -> list[Step]:
     blend = Blend(base, manager, weight=weight)
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(blend.run(runtime, Capabilities())) as run:
             steps = [run.send(runtime.start_resumption()) for _ in range(3)]
     for step in steps:

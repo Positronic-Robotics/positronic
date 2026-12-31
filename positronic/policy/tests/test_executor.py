@@ -17,7 +17,7 @@ from positronic.eval import InferenceCharge
 from positronic.policy import executor as module
 from positronic.policy.base import Capabilities, NotAnswered, Policy, PolicyEnd, QueueFull, Step, prepare
 from positronic.policy.episode_log import EpisodeLog
-from positronic.policy.executor import ExecutionRuntime, Executor, WaitResult, WaitStatus, _UnchargedAnswer
+from positronic.policy.executor import ExecutionRuntime, Executor, WaitResult, WaitStatus, _WorkerAnswer
 from positronic.policy.keys import OBS
 
 
@@ -25,7 +25,7 @@ from positronic.policy.keys import OBS
 def executors():
     created = []
 
-    def make(*, simulated=True, charge=InferenceCharge.NONE, max_real_time_factor=None, max_in_flight=16):
+    def make(*, simulated=True, charge=InferenceCharge.ZERO, max_real_time_factor=None, max_in_flight=16):
         now = [0]
         runtime = Executor(
             lambda: now[0],
@@ -86,7 +86,7 @@ def test_worker_span_keeps_parent_after_processor_yields(executors, tmp_path):
 @pytest.mark.parametrize('read_first', [False, True])
 def test_completion_is_delivered_once_independently_of_result_reads(executors, read_first):
     runtime, _ = executors()
-    answer = cast(_UnchargedAnswer[int], runtime.submit(lambda: 42))
+    answer = cast(_WorkerAnswer[int], runtime.submit(lambda: 42))
     assert answer.call.result(timeout=1) == 42
     runtime.start_resumption()
     assert runtime.has_ready_answers()
@@ -130,7 +130,7 @@ def test_uncharged_completion_during_polling_wakes_before_time_can_advance(
 ):
     runtime, _ = executors()
     release = threading.Event()
-    answer = cast(_UnchargedAnswer[bool], runtime.submit(release.wait, 2))
+    answer = cast(_WorkerAnswer[bool], runtime.submit(release.wait, 2))
     done = answer.call.done
 
     def finish_after_poll():
@@ -150,7 +150,7 @@ def test_fast_call_completes_while_another_worker_is_pending(executors):
     release = threading.Event()
     slow = runtime.submit(lambda: release.wait(timeout=2))
     try:
-        fast = cast(_UnchargedAnswer[int], runtime.submit(lambda: 42))
+        fast = cast(_WorkerAnswer[int], runtime.submit(lambda: 42))
         assert fast.call.result(timeout=1) == 42
         assert not runtime.has_ready_answers()
         assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.ANSWERS_READY, (fast,))
@@ -180,7 +180,7 @@ def test_charged_completion_is_hidden_until_its_episode_time(executors, monkeypa
         wall[0] = 20_000_000
         return 42
 
-    answer = cast(_UnchargedAnswer[int], runtime.submit(work))
+    answer = cast(_WorkerAnswer[int], runtime.submit(work))
     assert answer.call.result(timeout=1) == 42
     for instant in (0, 19_999_999):
         now[0] = instant
@@ -204,10 +204,10 @@ def test_charged_completion_is_hidden_until_its_episode_time(executors, monkeypa
 @pytest.mark.parametrize(
     'simulated, charge',
     [
-        (False, InferenceCharge.NONE),
+        (False, InferenceCharge.ZERO),
         (False, InferenceCharge.WALL),
         (True, InferenceCharge.WALL),
-        (True, InferenceCharge.NONE),
+        (True, InferenceCharge.ZERO),
     ],
 )
 def test_durations_measure_the_call_and_ignore_late_reads(executors, monkeypatch, simulated, charge):
@@ -222,14 +222,14 @@ def test_durations_measure_the_call_and_ignore_late_reads(executors, monkeypatch
         wall[0] = 50_000_000
         return 42
 
-    answer = cast(_UnchargedAnswer[int], runtime.submit(work))
+    answer = cast(_WorkerAnswer[int], runtime.submit(work))
     try:
         assert started.wait(timeout=1)
     finally:
         release.set()
     assert answer.call.result(timeout=1) == 42
     now[0] = 50_000_000
-    expected = 0.0 if simulated and charge is InferenceCharge.NONE else 0.05
+    expected = 0.0 if simulated and charge is InferenceCharge.ZERO else 0.05
     runtime.start_resumption()
     assert answer.elapsed_sec == answer.execution_sec == expected
     runtime.take_completed()
@@ -382,7 +382,7 @@ def _run_server_charged(executors, monkeypatch, *, wall_ns, reports, charge=Infe
         wall[0] = wall_ns
         return 42
 
-    answer = cast(_UnchargedAnswer[int], runtime.submit(work))
+    answer = cast(_WorkerAnswer[int], runtime.submit(work))
     assert answer.call.result(timeout=1) == 42
     return runtime, now, answer
 
@@ -396,6 +396,14 @@ def test_server_charge_shows_the_answer_after_the_reported_server_time(executors
     assert runtime.wait(timeout_sec=0) == WaitResult(WaitStatus.ANSWERS_READY, (answer,))
     runtime.start_resumption()
     assert answer.elapsed_sec == answer.execution_sec == pytest.approx(0.3)
+    assert answer.result() == 42
+
+
+def test_server_report_of_zero_costs_no_episode_time(executors: Callable, monkeypatch: pytest.MonkeyPatch):
+    runtime, now, answer = _run_server_charged(executors, monkeypatch, wall_ns=20_000_000, reports=[0.0])
+    assert now[0] == 0
+    runtime.start_resumption()
+    assert answer.elapsed_sec == answer.execution_sec == 0
     assert answer.result() == 42
 
 
@@ -426,7 +434,7 @@ def test_server_charge_of_a_call_that_reports_none_includes_its_wait_for_a_worke
 
     with ThreadPoolExecutor(max_workers=1) as workers:
         runtime._submit_on(workers, 2, occupy_the_worker)
-        answer = cast(_UnchargedAnswer[int], runtime._submit_on(workers, 2, work))
+        answer = cast(_WorkerAnswer[int], runtime._submit_on(workers, 2, work))
         release.set()
         assert answer.call.result(timeout=1) == 42
     now[0] = 30_000_000
@@ -467,7 +475,7 @@ def test_server_charge_holds_the_world_while_the_call_runs(executors):
 def test_worker_span_holds_the_time_that_the_server_charge_costs(executors, tmp_path):
     runtime, _ = executors(charge=InferenceCharge.SERVER)
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'charged'):
-        cast(_UnchargedAnswer[None], runtime.submit(module.report_server_time, 0.125)).call.result(timeout=5)
+        cast(_WorkerAnswer[None], runtime.submit(module.report_server_time, 0.125)).call.result(timeout=5)
     spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
     [worker] = [s for s in spans if s.name == telemetry_keys.SPAN_POLICY_SUBMIT]
     assert worker.attrs[telemetry_keys.ATTR_CHARGED_MS] == pytest.approx(125.0)
@@ -483,7 +491,7 @@ def test_real_execution_never_waits_for_simulated_time(executors, charge, monkey
     _stub_futures_wait(monkeypatch, forbidden_wait)
     release = threading.Event()
     try:
-        answer = cast(_UnchargedAnswer[int], runtime.submit(lambda: (release.wait(timeout=2), 42)[1]))
+        answer = cast(_WorkerAnswer[int], runtime.submit(lambda: (release.wait(timeout=2), 42)[1]))
         assert runtime.wait(timeout_sec=1) == WaitResult(WaitStatus.CAN_ADVANCE)
         decision = runtime.start_resumption()
         assert not answer.done()
@@ -671,7 +679,7 @@ def test_invisible_or_unread_answer_keeps_capacity(executors, monkeypatch):
         wall[0] += 100_000_000
         return 42
 
-    first = cast(_UnchargedAnswer, runtime.submit(work))
+    first = cast(_WorkerAnswer, runtime.submit(work))
     assert first.call.result(timeout=1) == 42
     assert not first.done()
     with pytest.raises(QueueFull):
@@ -767,9 +775,9 @@ def test_execution_inherits_episode_time_accounting(executors, monkeypatch, simu
         return 42
 
     with closing(ExecutionRuntime(runtime, max_in_flight=1)) as execution:
-        answer = cast(_UnchargedAnswer[int], execution.submit(work))
+        answer = cast(_WorkerAnswer[int], execution.submit(work))
         assert answer.call.result(timeout=1) == 42
-        if simulated and charge is not InferenceCharge.NONE:
+        if simulated and charge is not InferenceCharge.ZERO:
             now[0] = 19_999_999
             runtime.start_resumption()
             assert not answer.done()
@@ -785,7 +793,7 @@ def test_execution_inherits_episode_time_accounting(executors, monkeypatch, simu
         runtime.start_resumption()
         assert answer.done()
         assert runtime.has_ready_answers()
-        expected = 0.0 if simulated and charge is InferenceCharge.NONE else 0.02
+        expected = 0.0 if simulated and charge is InferenceCharge.ZERO else 0.02
         assert answer.elapsed_sec == answer.execution_sec == expected
         assert answer.result() == 42
         assert not runtime.has_ready_answers()
@@ -839,7 +847,7 @@ def test_a_submitted_function_inherits_the_recording_scope():
         telemetry.append('call', {'id': 2})
         telemetry.set_static('calls', 1)
 
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         execution = ExecutionRuntime(runtime)
         try:
             with telemetry.records_to(log), telemetry.scope('base'):
