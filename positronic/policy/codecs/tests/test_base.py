@@ -14,7 +14,7 @@ from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, parse_ee_frames
 from positronic.geom import Rotation, Transform3D
 from positronic.policy import PolicyEnd, spec
-from positronic.policy.base import Capabilities, Obs, Processor, Runtime, Signature, Step, UnmetNeeds, prepare
+from positronic.policy.base import At, Capabilities, Obs, Processor, Runtime, Signature, Step, UnmetNeeds, prepare
 from positronic.policy.codecs import (
     ACTION,
     LEROBOT_FEATURES,
@@ -349,13 +349,13 @@ def test_a_pass_through_codec_keeps_a_lazy_mapping_around_a_run():
     class Child(Processor):
         def run(self, runtime: Runtime, capabilities: Capabilities):
             obs = yield
-            yield Step({'move': obs['position']}, 42)
+            yield Step({'move': obs['position']}, At(42))
 
     image = LazyDict({}, {'image': lambda: pytest.fail('read an unused image')})
     obs = OverlayMapping(image, add={'position': 7})
     codec = Metadata({})
     with prepare(codec.run(Mock(spec=Runtime), Capabilities(frozenset({'position', 'image'})), Child())) as wrapped:
-        assert wrapped.send(obs) == Step({'move': 7}, 42)
+        assert wrapped.send(obs) == Step({'move': 7}, At(42))
 
 
 @pytest.mark.parametrize('declared', [False, True])
@@ -374,14 +374,14 @@ def test_a_custom_encoder_decides_whether_to_declare_its_sources(declared: bool)
     class Child(Processor):
         def run(self, runtime: Runtime, capabilities: Capabilities):
             obs = yield Signature(required=('position',))
-            yield Step({}, 1, outputs=obs)
+            yield Step({}, At(1), outputs=obs)
 
     position = DeclaredPosition() if declared else Position()
     codec = FlipGrip() | position
     with prepare(codec.run(Mock(spec=Runtime), Capabilities(frozenset({obs_keys.JOINTS})), Child())) as run:
         expected = Signature(required=(obs_keys.JOINTS,)) if declared else None
         assert run.signature == expected
-        assert run.send({obs_keys.JOINTS: 7}) == Step({}, 1, outputs={'position': 7})
+        assert run.send({obs_keys.JOINTS: 7}) == Step({}, At(1), outputs={'position': 7})
 
 
 def test_a_name_preserving_codec_passes_through_the_child_signature():
@@ -511,7 +511,7 @@ def test_a_codec_translates_inputs_and_closes_its_child():
             assert capabilities.observations == {'q', 'extra'}
             try:
                 obs = yield Signature(required=('q',))
-                yield Step({}, 42, outputs=obs)
+                yield Step({}, At(42), outputs=obs)
             finally:
                 closed.append(True)
 
@@ -519,7 +519,7 @@ def test_a_codec_translates_inputs_and_closes_its_child():
     parent = Capabilities(frozenset({'position', 'optional'}))
     with prepare(codec.run(Mock(spec=Runtime), parent, Read())) as run:
         assert run.signature == Signature(required=('position',), optional=('optional',))
-        assert run.send({'position': 7, 'optional': 8}) == Step({}, 42, outputs={'q': 7})
+        assert run.send({'position': 7, 'optional': 8}) == Step({}, At(42), outputs={'q': 7})
     assert closed == [True]
 
 
@@ -535,13 +535,13 @@ def test_a_wrapped_run_preserves_outputs_and_timing_while_decoding_commands(comm
     class Child(Processor):
         def run(self, runtime: Runtime, capabilities: Capabilities):
             yield
-            yield Step(commands, 123, outputs=outputs)
+            yield Step(commands, At(123), outputs=outputs)
             return PolicyEnd.GIVE_UP
 
     with prepare(_DoublingCodec().run(Mock(spec=Runtime), Capabilities(), Child())) as wrapped:
         step = wrapped.send({})
         assert isinstance(step, Step)
-        assert step == Step({name: value * 2 for name, value in commands.items()}, 123, outputs=outputs)
+        assert step == Step({name: value * 2 for name, value in commands.items()}, At(123), outputs=outputs)
         assert step.outputs is outputs
         with pytest.raises(StopIteration) as end:
             wrapped.send({})
@@ -549,7 +549,7 @@ def test_a_wrapped_run_preserves_outputs_and_timing_while_decoding_commands(comm
 
 
 def test_steps_have_independent_default_outputs():
-    first, second = Step({}, 0), Step({}, 0)
+    first, second = Step({}, At(0)), Step({}, At(0))
     assert first.outputs == second.outputs == {}
     assert first.outputs is not second.outputs
 
@@ -564,8 +564,8 @@ def test_a_codec_can_produce_commands_from_an_empty_step(monkeypatch):
         return {'value': 42}
 
     monkeypatch.setattr(codec, 'decode', decode)
-    wrapped = codec.wrap(lambda obs: Step({}, 123, outputs=outputs))
-    assert wrapped({}) == Step({'value': 42}, 123, outputs=outputs)
+    wrapped = codec.wrap(lambda obs: Step({}, At(123), outputs=outputs))
+    assert wrapped({}) == Step({'value': 42}, At(123), outputs=outputs)
     assert decoded == [{}]
 
 
@@ -592,7 +592,7 @@ def test_a_command_with_no_action_field_raises_a_policy_command_error_with_the_k
 def test_a_mapping_where_a_pose_codec_expects_a_command_raises_a_policy_command_error_with_the_type_error_as_cause():
     codec = ChangeEEFrame(EEFrame(site=GRIPPER_SITE, offset=Transform3D(translation=np.array([0.0, 0.0, 0.1]))))
     mapping = {'type': 'joint_pos', 'positions': [0.0] * 7}
-    wrapped = codec.wrap(lambda _obs: Step({obs_keys.ROBOT_COMMAND: mapping}, 0))
+    wrapped = codec.wrap(lambda _obs: Step({obs_keys.ROBOT_COMMAND: mapping}, At(0)))
 
     with pytest.raises(PolicyCommandError, match='ChangeEEFrame') as raised:
         wrapped({})

@@ -22,6 +22,10 @@ import pytest
 from eval_vocabulary.episode import (
     ROBODOJO_CHECKS_SIGNAL,
     ROBODOJO_COMMANDED_GRIP_SIGNAL,
+    ROBODOJO_LAYOUT,
+    ROBODOJO_LAYOUT_ATTEMPTS,
+    ROBODOJO_LAYOUT_SET,
+    ROBODOJO_MAX_LAYOUT_ATTEMPTS,
     ROBODOJO_OBJECT_POSE_SIGNAL,
     ROBODOJO_PROCESS_SCORE_SIGNAL,
     ROBODOJO_UNSTABLE_LAYOUT_FAULT,
@@ -42,7 +46,7 @@ from positronic.simulator.env_server.server import EnvProtocol
 from positronic.simulator.env_server.tests.conftest import serve_env
 from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo import launcher
-from positronic.simulator.robodojo.adapter import CAMERAS, EVAL_LAYOUT_ATTEMPTS, RobodojoAdapter
+from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
 from positronic.simulator.robodojo.tests import parity, parity_record
 from positronic.simulator.robodojo.tests.parity import (
     DemoPolicy,
@@ -66,6 +70,10 @@ def _record(name: str, instruction: str, *, step_limit: int, eval_nums: int) -> 
     }
 
 
+# The text of a task record whose layout gives the text of each trial.
+_GENERAL_TEXT = 'Stack the blocks.'
+
+
 class _Listing:
     """The env server's task listing: two tasks of different step limits and episode counts for every spec."""
 
@@ -76,7 +84,7 @@ class _Listing:
         self.asked.append(selection)
         return [
             _record('stack_bowls', 'Stack the three bowls together.', step_limit=800, eval_nums=3),
-            _record('stack_blocks_by_language', '', step_limit=400, eval_nums=2),
+            _record('stack_blocks_by_language', _GENERAL_TEXT, step_limit=400, eval_nums=2),
         ]
 
 
@@ -90,7 +98,7 @@ def listing(monkeypatch: pytest.MonkeyPatch) -> _Listing:
 
 def _layouts(trials: list) -> list[tuple[str, int, int]]:
     scenes = [trial.prepare_args[eval_keys.SCENE] for trial in trials]
-    return [(s[eval_keys.TASK], s[robodojo_keys.LAYOUT_SET], s[robodojo_keys.LAYOUT]) for s in scenes]
+    return [(s[eval_keys.TASK], s[ROBODOJO_LAYOUT_SET], s[ROBODOJO_LAYOUT]) for s in scenes]
 
 
 def test_the_benchmark_runs_the_episodes_of_robodojos_own_eval_on_layout_set_0(listing: _Listing):
@@ -147,15 +155,34 @@ def test_a_trial_count_runs_that_many_layouts_of_each_task_from_the_first(listin
 
 
 @pytest.mark.parametrize(('layout_set', 'layouts'), [(0, [*range(29), 30]), (1, [*range(30)])])
-def test_the_next_layout_takes_the_place_of_one_that_is_unstable_every_time(
+def test_an_eval_leaves_out_the_unstable_layouts_of_its_task_in_its_layout_set(
     monkeypatch: pytest.MonkeyPatch, listing: _Listing, layout_set: int, layouts: list[int]
 ):
-    record = _record('general_pickup', '', step_limit=200, eval_nums=30)
+    record = _record('general_pickup', 'Pick up the object.', step_limit=200, eval_nums=30)
     monkeypatch.setattr(listing, 'tasks', lambda selection: [record])
 
     trials = list(robodojo_cfg.benchmark.override(layout_set=layout_set).instantiate().tasks())
 
     assert [layout for _, _, layout in _layouts(trials)] == layouts
+
+
+def test_a_list_of_layout_sets_runs_every_task_on_each_set_one_set_after_another(listing: _Listing):
+    trials = list(robodojo_cfg.benchmark.override(layout_set=[2, 0], seed=500, trial_count=1).instantiate().tasks())
+
+    assert listing.asked == [{}]
+    assert _layouts(trials) == [
+        ('stack_bowls', 2, 0),
+        ('stack_blocks_by_language', 2, 0),
+        ('stack_bowls', 0, 0),
+        ('stack_blocks_by_language', 0, 0),
+    ]
+    assert _seed_offsets(trials) == [500] * 4
+    assert [trial.meta[eval_keys.TRIAL_INDEX] for trial in trials] == [0, 1, 2, 3]
+
+
+def test_an_eval_with_no_layout_set_is_refused():
+    with pytest.raises(ValueError, match='no layout set'):
+        robodojo_cfg.benchmark.override(layout_set=[]).instantiate()
 
 
 def test_the_trials_of_one_task_share_a_token_and_draw_their_own_layouts_and_seeds(listing: _Listing):
@@ -166,18 +193,19 @@ def test_the_trials_of_one_task_share_a_token_and_draw_their_own_layouts_and_see
     first, second, other, _ = [adapter.reset_token(scene) for scene in scenes]
     assert first == {robodojo_keys.TOKEN_TASK: 'stack_bowls', robodojo_keys.TOKEN_LAYOUT_SET: 2}
     assert first == second != other
-    drawn = {robodojo_keys.LAYOUT, eval_keys.SEED}
+    drawn = {ROBODOJO_LAYOUT, eval_keys.SEED}
     assert adapter.reset_token({k: v for k, v in scenes[0].items() if k not in drawn}) == first
+    attempts = {robodojo_keys.DRAW_ATTEMPT: 1, robodojo_keys.DRAW_MAX_ATTEMPTS: ROBODOJO_MAX_LAYOUT_ATTEMPTS}
     draws = [adapter.reset_draw(scene) for scene in scenes[:2]]
     assert draws == [
-        {robodojo_keys.DRAW_LAYOUT: 0, robodojo_keys.DRAW_SEED: 500, robodojo_keys.DRAW_ATTEMPT: 1},
-        {robodojo_keys.DRAW_LAYOUT: 1, robodojo_keys.DRAW_SEED: 501, robodojo_keys.DRAW_ATTEMPT: 1},
+        {robodojo_keys.DRAW_LAYOUT: 0, robodojo_keys.DRAW_SEED: 500, **attempts},
+        {robodojo_keys.DRAW_LAYOUT: 1, robodojo_keys.DRAW_SEED: 501, **attempts},
     ]
 
 
 def _seed_offsets(trials: list) -> list[int]:
     """The seed of each trial less the number of its layout."""
-    return [trial.meta[eval_keys.SEED] - trial.meta[robodojo_keys.LAYOUT] for trial in trials]
+    return [trial.meta[eval_keys.SEED] - trial.meta[ROBODOJO_LAYOUT] for trial in trials]
 
 
 @pytest.mark.parametrize('seed', [0, 500])
@@ -198,8 +226,8 @@ def test_each_trial_records_its_task_its_layout_its_step_limit_and_the_episodes_
     (first, *_) = robodojo_cfg.benchmark.instantiate().tasks()
 
     assert first.meta[eval_keys.TASK] == 'stack_bowls'
-    assert first.meta[robodojo_keys.LAYOUT_SET] == 0
-    assert first.meta[robodojo_keys.LAYOUT] == 0
+    assert first.meta[ROBODOJO_LAYOUT_SET] == 0
+    assert first.meta[ROBODOJO_LAYOUT] == 0
     assert first.meta[robodojo_keys.STEP_LIMIT] == 800
     assert first.meta[robodojo_keys.EVAL_NUMS] == 3
 
@@ -223,10 +251,10 @@ def test_a_timeout_and_a_trial_count_must_be_finite_and_positive(arg: str, value
         robodojo_cfg.benchmark.override(**{arg: value}).instantiate()
 
 
-def test_a_trial_lists_the_first_text_of_its_task(listing: _Listing):
+def test_a_trial_lists_the_text_of_its_task_record(listing: _Listing):
     trials = list(robodojo_cfg.benchmark.instantiate().tasks())
 
-    assert [trial.instruction for trial in trials] == ['Stack the three bowls together.'] * 3 + [''] * 2
+    assert [trial.instruction for trial in trials] == ['Stack the three bowls together.'] * 3 + [_GENERAL_TEXT] * 2
 
 
 _LAYOUT_TEXT = 'Stack the red block on the blue block.'
@@ -251,7 +279,7 @@ class _ServedEnv(EnvProtocol):
         self.failed_resets = 0
 
     def tasks(self, spec: dict[str, Any]) -> list[dict[str, Any]]:
-        return [_record('stack_blocks_by_language', '', step_limit=self._STEP_LIMIT, eval_nums=1)]
+        return [_record('stack_blocks_by_language', _GENERAL_TEXT, step_limit=self._STEP_LIMIT, eval_nums=1)]
 
     @staticmethod
     def _raw_obs() -> dict[str, Any]:
@@ -310,7 +338,7 @@ def served(monkeypatch: pytest.MonkeyPatch) -> Iterator[_ServedEnv]:
 def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_its_verdict(served: _ServedEnv):
     ev = robodojo_cfg.stack_bowls.instantiate()
     (trial,) = ev.tasks()
-    assert trial.instruction == ''
+    assert trial.instruction == _GENERAL_TEXT
     assert ev.instruction is not None and ev.done is not None
     with pimm.World(virtual_time=True) as world:
         instruction = world.pair(ev.instruction)
@@ -322,7 +350,7 @@ def test_the_reset_gives_the_text_of_its_layout_and_the_env_ends_the_trial_with_
         assert instruction.value == _LAYOUT_TEXT
         drive_scheduler(scheduler, steps=10)
 
-        assert done.value == {eval_keys.SUCCESS: False, EVAL_LAYOUT_ATTEMPTS: 1}
+        assert done.value == {eval_keys.SUCCESS: False, ROBODOJO_LAYOUT_ATTEMPTS: 1}
 
 
 @pytest.fixture
@@ -496,6 +524,17 @@ def test_a_layout_that_needed_a_second_attempt_is_unstable_for_the_parity_check(
     assert (episode.layout, episode.unstable) == (0, True)
 
 
+@pytest.mark.timeout(60.0)
+def test_the_policy_gets_the_text_of_its_layout_and_never_the_general_text_of_the_task(
+    served: _ServedEnv, tmp_path: Path
+):
+    with pos3.mirror():
+        main(policy=DemoPolicy(), evals=[robodojo_cfg.stack_bowls.instantiate()], output_dir=str(tmp_path))
+
+    (episode,) = LocalDataset(tmp_path)
+    assert {text for text, _ in episode.signals[eval_keys.INSTRUCTION]} == {_LAYOUT_TEXT}
+
+
 _UNSTABLE = robodojo_keys.FAULT_UNSTABLE_LAYOUT
 
 
@@ -514,7 +553,7 @@ def test_an_eval_runs_a_layout_again_while_its_episode_ends_unstable_up_to_3_att
 
     statics = [episode.static for episode in LocalDataset(tmp_path)]
     assert [
-        (s[robodojo_keys.LAYOUT], s[eval_keys.SEED], s[eval_keys.TRIAL_INDEX], s[EVAL_LAYOUT_ATTEMPTS]) for s in statics
+        (s[ROBODOJO_LAYOUT], s[eval_keys.SEED], s[eval_keys.TRIAL_INDEX], s[ROBODOJO_LAYOUT_ATTEMPTS]) for s in statics
     ] == [(layout, 500 + layout, layout, attempts) for layout in (0, 1) for attempts, _ in episodes]
     assert [s.get(eval_keys.FAULT) for s in statics] == [fault for _, fault in episodes] * 2
 
@@ -526,7 +565,7 @@ def test_the_resets_of_an_unstable_episode_leave_fewer_attempts_for_its_layout(s
         main(policy=DemoPolicy(), evals=[robodojo_cfg.stack_bowls.instantiate()], output_dir=str(tmp_path))
 
     statics = [episode.static for episode in LocalDataset(tmp_path)]
-    assert [s[EVAL_LAYOUT_ATTEMPTS] for s in statics] == [2, 3]
+    assert [s[ROBODOJO_LAYOUT_ATTEMPTS] for s in statics] == [2, 3]
     assert [s[eval_keys.FAULT] for s in statics] == [_UNSTABLE] * 2
 
 

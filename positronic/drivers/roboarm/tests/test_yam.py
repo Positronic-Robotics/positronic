@@ -68,11 +68,12 @@ from positronic.drivers.roboarm.yam.kinematics import (
     FINGERTIP_BODIES,
     YamKinematics,
 )
+from positronic.drivers.roboarm.yam.speed_feed import SpeedFeed, checked_speed_share
 from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM, StreamTuning
 from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.eval import Embodiment, Task, mount_pose
 from positronic.eval import keys as eval_keys
-from positronic.policy.base import Capabilities, Policy, PolicyGenerator, Step
+from positronic.policy.base import At, Capabilities, Policy, PolicyGenerator, Step
 from positronic.policy.harness import Harness, Rollout
 from positronic.policy.keys import OBS
 from positronic.simulator.amazon_abc import mapping as abc_mapping
@@ -258,11 +259,13 @@ class Site(Enum):
     STATE_EMIT = ('state', '_emit')
     GRIP_EMIT = ('grip', '_emit')
     SETPOINT_EMIT = ('setpoint', '_emit')
+    SENT_SPEED_SHARE_EMIT = ('sent_speed_share', '_emit')
     COMMANDS_READ = ('commands', 'read')
     TARGET_GRIP_READ = ('target_grip', 'read')
     IDLE_PARK_READ = ('idle_park_on', 'read')
     POWER_OFF_READ = ('power_off', 'read')
     SERVO_ON_READ = ('servo_on', 'read')
+    SERVO_SPEED_SHARE_READ = ('servo_speed_share', 'read')
     GRIPPER_FORCE_CAP_READ = ('gripper_force_cap_n', 'read')
 
 
@@ -330,6 +333,7 @@ class Rig:
         self.idle_park_on = ManualCommandReceiver()
         self.power_off = ManualCommandReceiver()
         self.servo_on = ManualCommandReceiver()
+        self.servo_speed_share = ManualCommandReceiver()
         self.gripper_force_cap = ManualCommandReceiver()
         self.states = RecordingEmitter()
         ports: dict[str, Any] = {
@@ -339,17 +343,20 @@ class Rig:
             'idle_park_on': self.idle_park_on,
             'power_off': self.power_off,
             'servo_on': self.servo_on,
+            'servo_speed_share': self.servo_speed_share,
             'gripper_force_cap_n': self.gripper_force_cap,
             'state': self.states,
         }
         self.grips = RecordingEmitter()
         self.arm_metas = RecordingEmitter()
         self.setpoints = RecordingEmitter()
+        self.speed_shares = RecordingEmitter()
         ports |= {
             'grip': self.grips,
             'robot_meta': RecordingEmitter(),
             'arm_meta': self.arm_metas,
             'setpoint': self.setpoints,
+            'sent_speed_share': self.speed_shares,
         }
         if watch is not None:
             ports = {port: Watched(target, port, watch) for port, target in ports.items()}
@@ -374,12 +381,14 @@ class Rig:
         self.driver.idle_park_on._bind(ports['idle_park_on'])
         self.driver.power_off._bind(ports['power_off'])
         self.driver.servo_on._bind(ports['servo_on'])
+        self.driver.servo_speed_share._bind(ports['servo_speed_share'])
         self.driver.gripper_force_cap_n._bind(ports['gripper_force_cap_n'])
         self.driver.state._bind(ports['state'], clock=self.clock)
         self.driver.grip._bind(ports['grip'], clock=self.clock)
         self.driver.robot_meta._bind(ports['robot_meta'], clock=self.clock)
         self.driver.arm_meta._bind(ports['arm_meta'], clock=self.clock)
         self.driver.setpoint._bind(ports['setpoint'], clock=self.clock)
+        self.driver.sent_speed_share._bind(ports['sent_speed_share'], clock=self.clock)
         self.stop = StopFlag()
         self.loop = self.driver.run(self.stop, self.clock)
 
@@ -1756,6 +1765,128 @@ def test_a_servo_step_after_a_late_tick_moves_each_joint_one_tick_at_most_within
         assert np.all(change <= motion.accel * STEP_S**2 * (1 + 1e-6)), 'the step passed the acceleration cap'
     finally:
         rig.loop.close()
+
+
+class MotorLoopYam(FakeYam):
+    """A ``FakeYam`` whose arm joints run the P-D law of i2rt's motors each millisecond of ``clock``, on the target
+    joints and the speeds that its ``_update_joint_state`` gets. It keeps those speeds."""
+
+    KP = np.array([80.0, 80.0, 80.0, 10.0, 10.0, 10.0])
+    KD = np.array([5.0, 5.0, 5.0, 1.5, 1.5, 1.5])
+    INERTIA = np.array([0.2, 0.2, 0.2, 0.02, 0.02, 0.02])  # kg m^2, assumed
+    CYCLE_S = 0.001
+
+    def __init__(self, clock: MockClock):
+        super().__init__()
+        self._clock = clock
+        self._ran_until = clock.now()
+        self._target = self._pos.copy()
+        self.speeds: list[np.ndarray] = []
+
+    def command_joint_pos(self, joint_pos: np.ndarray) -> None:
+        self.targets.append(joint_pos.copy())
+        self._target = joint_pos.copy()
+
+    def _update_joint_state(self, motor_torques: np.ndarray, joint_commands: Any) -> None:
+        self.speeds.append(joint_commands.vel.copy())
+        q, v, dt = self._pos[:6], self._vel[:6], self.CYCLE_S
+        # Implicit in the damping, so a light joint stays stable
+        push = self.KP * (joint_commands.pos[:6] - q) + self.KD * joint_commands.vel[:6]
+        v = (v + push * dt / self.INERTIA) / (1 + self.KD * dt / self.INERTIA)
+        self._pos[:6], self._vel[:6] = q + v * dt, v
+        self._pos[6] = joint_commands.pos[6]
+
+    def get_observations(self) -> dict[str, np.ndarray]:
+        while self._ran_until < self._clock.now() - self.CYCLE_S / 2:
+            self._ran_until += self.CYCLE_S
+            self._update_joint_state(np.zeros(7), types.SimpleNamespace(pos=self._target.copy(), vel=np.zeros(7)))
+        return super().get_observations()
+
+
+def _stream_on_motors(share: float) -> tuple[Rig, MotorLoopYam, np.ndarray]:
+    """Stream a servo move of 32 cm with ``share`` to motors that run i2rt's P-D law, and return the rig, the motors and
+    the gap in rad between the joints sent and the joints of the arm in each tick."""
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(30.0))
+    motors = MotorLoopYam(rig.clock)
+    rig.vendor = motors
+    rig.driver._connect = lambda channel, sim, compensation: motors
+    rig.servo_on.push(True)
+    rig.servo_speed_share.push(share)
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
+    motors.speeds.clear()
+    gaps = []
+    for _ in range(150):
+        _stream_on_ticks(rig, there, np.array([0.01]))
+        gaps.append(np.abs(motors._target[:6] - motors._pos[:6]))
+    return rig, motors, np.array(gaps)
+
+
+def test_the_speed_of_the_servo_takes_most_of_the_trail_off_the_arm():
+    trails = {}
+    for share in (0.0, 1.0):
+        rig, motors, gaps = _stream_on_motors(share)
+        rig.loop.close()
+        trails[share] = float(np.max(np.sum(gaps, axis=1)))
+        assert np.max(gaps[-1]) < 0.01, 'the arm did not come to rest at its target'
+        assert _last(rig.speed_shares) == share
+    assert trails[1.0] < 0.5 * trails[0.0]
+
+
+def test_the_motors_get_the_share_of_the_servo_speed_and_no_speed_from_another_command():
+    rig, motors, _ = _stream_on_motors(0.5)
+    try:
+        speeds = np.array(motors.speeds)
+        assert np.max(np.abs(speeds[:, :6])) > 0.25 * MAX_JOINT_SPEED
+        assert np.max(np.abs(speeds[:, :6])) <= 0.5 * MAX_JOINT_SPEED * (1 + 1e-6)
+        assert np.all(speeds[:, 6] == 0.0), 'the gripper motor got a speed'
+        motors.speeds.clear()
+        rig.commands.push(command.JointPosition(RAISED))
+        rig.tick(0.5)
+        assert motors.speeds and not np.any(motors.speeds)
+        assert _last(rig.speed_shares) == 0.0
+    finally:
+        rig.loop.close()
+
+
+def test_the_servo_sends_no_speed_by_default():
+    rig, motors, _ = _stream_on_motors(0.0)
+    rig.loop.close()
+    assert not np.any(motors.speeds)
+
+
+def test_the_motors_go_back_to_the_speed_zero_when_the_driver_stalls():
+    clock, sent = MockClock(), []
+    chain = types.SimpleNamespace(_update_joint_state=lambda torques, commands: sent.append(commands.vel.copy()))
+    feed = SpeedFeed(chain, hold_s=0.04, now=clock.now)
+
+    def cycle() -> np.ndarray:
+        chain._update_joint_state(np.zeros(7), types.SimpleNamespace(vel=np.zeros(7)))
+        return sent[-1]
+
+    speeds = np.arange(1.0, 7.0)
+    feed.feed(speeds)
+    np.testing.assert_array_equal(cycle(), np.append(speeds, 0.0))
+    clock.advance(0.039)
+    np.testing.assert_array_equal(cycle(), np.append(speeds, 0.0))
+    clock.advance(0.002)
+    assert not np.any(cycle())
+
+
+def test_a_chain_with_no_motor_loop_records_no_speed_share(rig: Rig):
+    rig.servo_on.push(True)
+    rig.servo_speed_share.push(1.0)
+    rig.ready()
+    _stream_on_ticks(rig, YamKinematics().fk(RAISED), np.full(20, 0.01))
+    assert _last(rig.setpoints).from_servo
+    assert _last(rig.speed_shares) == 0.0
+
+
+@pytest.mark.parametrize('share', [-0.1, 1.1, float('nan')])
+def test_a_speed_share_outside_zero_to_one_is_refused(share: float):
+    with pytest.raises(ValueError, match='from 0 to 1'):
+        checked_speed_share(share)
 
 
 def _servo_settle_s(tick_s: float) -> float:
@@ -5138,6 +5269,7 @@ def _hold_inputs(world, rig: Rig) -> dict[str, Callable[[], Any]]:
         'commands': lambda: rig.commands.push(command.JointPosition(RAISED)),
         'sync_move': lambda: mover(command.JointPosition(RAISED)),
         'servo_on': lambda: (rig.servo_on.push(True), rig.commands.push(command.JointPosition(RAISED))),
+        'servo_speed_share': lambda: rig.servo_speed_share.push(1.0),
         'target_grip': lambda: rig.grip.push(0.7),
         'sync_grip': lambda: gripper(0.3),
         'idle_park_on': lambda: (rig.idle_park_on.push(False), rig.idle_park_on.push(True)),
@@ -5572,7 +5704,7 @@ class _Idle(Policy):
         obs = yield
         while True:
             self.observed = True
-            obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
+            obs = yield Step({}, At(obs[OBS.TIME_NS] + 100_000_000))
 
 
 def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
@@ -5631,10 +5763,12 @@ def test_an_episode_records_the_setpoint_of_each_arm_at_the_rate_of_its_state(ch
         grip = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.GRIP_SUFFIX]
         from_servo = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.FROM_SERVO_SUFFIX]
         measured = episode[keys.arm_channel(keys.ROBOT_STATE, side) + keys.JOINTS_SUFFIX]
-        assert len(joints) == len(grip) == len(from_servo) == len(measured) > 1
+        speed_share = episode[keys.arm_signal(keys.SENT_SPEED_SHARE, side)]
+        assert len(joints) == len(grip) == len(from_servo) == len(speed_share) == len(measured) > 1
         np.testing.assert_allclose(joints[-1][0], RAISED)  # an idle episode holds the start pose
         assert grip[-1][0] == OPEN
         assert not from_servo[-1][0]  # an idle episode streams no world pose
+        assert speed_share[-1][0] == 0.0
 
 
 @NEEDS_SHARED_KINEMATICS
@@ -5950,6 +6084,26 @@ def test_the_friction_fade_runs_on_the_hardware_chain_of_i2rt(monkeypatch):
         chain.update()  # i2rt reads the speed of the cycle before
         chain.update()
         np.testing.assert_allclose(motors.torques[-1], share * STATION_FRICTION_TORQUE, atol=1e-12)
+
+
+@pytest.mark.extra('yam')
+def test_the_speed_feed_runs_on_the_hardware_chain_of_i2rt(monkeypatch: pytest.MonkeyPatch):
+    """The feed wraps a private member of i2rt's chain, so an i2rt that moves it fails here."""
+    motors, got = FakeMotorChain(), []
+    chain = _open_on_motors(monkeypatch, motors, I2RT_COMPENSATION)
+    chain.close()  # stops the control thread of i2rt, so the test runs each cycle below
+    monkeypatch.setattr(motors, 'set_commands', lambda torques, **sent: got.append(sent) or motors.read_states())
+    clock = MockClock()
+    feed = SpeedFeed(chain, hold_s=0.04, now=clock.now)
+    assert feed.attached
+    chain.command_joint_pos(np.full(7, 0.5))
+    speeds = np.arange(1.0, 7.0)
+    feed.feed(speeds)
+    chain.update()
+    np.testing.assert_array_equal(got[-1]['vel'], np.append(speeds, 0.0))
+    feed.stop()
+    chain.update()
+    np.testing.assert_array_equal(got[-1]['vel'], np.zeros(7))
 
 
 def _i2rt_chain_of_one_motor(answer):

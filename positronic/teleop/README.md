@@ -120,7 +120,7 @@ Keep the right controller in view for one arm and both controllers in view for t
 With two arms, **A** takes, pauses or resumes both together. **X** does nothing. Each hand controls its own arm and trigger.
 The rig waits for each headset reply before sending a command. A press uses the grip from that step.
 A dropped reply ends the attempt. The headset service bounds the wait by its controller silence limit.
-For a simulated takeover, set `Task.inference_charge` to `InferenceCharge.NONE`. The simulation clock stops during a headset call.
+To pause simulation during each headset call, set `Task.inference_charge` to `InferenceCharge.ZERO`.
 A real rig uses wall time.
 
 1. Press **B** for Ready. The model starts. The headset shows **Model selected**.
@@ -756,7 +756,7 @@ and vary how you come to the object.
   the wait, the error of the ready limit says so.
 - In phone pose tracking, watch the window on the laptop. Touch controls show the selected camera on the phone.
 - MolmoSpaces runs slowly and with jerks on a Mac, and the person feels it.
-- Touch waits for each reply. In simulation it requires `--inference_charge=none` to pause the clock during each call.
+- Touch waits for each reply. The default simulation charge includes the wait. Use `--inference_charge=none` to pause the clock during each call.
   Use `--max_real_time_factor=1` to keep the simulation at or below real time. Pose tracking uses the default charge.
 - The service waits for Ready while it prepares the session, before the episode starts. So the wait is outside the
   recording and the time limit. The wait blocks the control loop of the World. The service ends the wait after 120 s.

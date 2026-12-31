@@ -40,7 +40,17 @@ from positronic import geom, keys, telemetry
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Capabilities, Policy, PolicyEnd, PolicyGenerator, Runtime, Signature, Step
+from positronic.policy.base import (
+    At,
+    Capabilities,
+    OnAnswer,
+    Policy,
+    PolicyEnd,
+    PolicyGenerator,
+    Runtime,
+    Signature,
+    Step,
+)
 from positronic.policy.codecs import SetControlMode, UnpackSamples
 from positronic.policy.keys import OBS
 from positronic.utils import check_finite_nonnegative, check_finite_positive, flatten_dict
@@ -642,9 +652,8 @@ class LLMPolicy(Policy):
                 if isinstance(messages, PolicyEnd):
                     return messages
                 answer = runtime.submit(request, messages, self.tools)
-                obs = yield Step({}, obs[OBS.TIME_NS])
                 while not answer.done():
-                    obs = yield Step({}, obs[OBS.TIME_NS])
+                    obs = yield Step({}, OnAnswer(answer))
                 decision = conversation.respond(answer.result())
                 if decision is None:
                     continue
@@ -670,7 +679,7 @@ class LLMPolicy(Policy):
                             due_ns = started_ns + round((index + 1) / self.motion.fps * 1e9)
                             break
                         due_ns = started_ns + round((index + 1) / self.motion.fps * 1e9)
-                    obs = yield Step(commands, due_ns)
+                    obs = yield Step(commands, At(due_ns))
 
 
 @cfn.config(

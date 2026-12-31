@@ -207,16 +207,39 @@ def select(obs: Obs, signature: Signature | None) -> Obs:
     return OverlayMapping(obs, remove=withheld) if withheld else obs
 
 
+@dataclass(frozen=True)
+class Wake:
+    """A request for the next resumption, not a restriction on when a parent can send."""
+
+    at_ns: int | None = None
+    answers: frozenset[Answer[Any]] = frozenset()
+
+    def __or__(self, other: Wake) -> Wake:
+        """Request whichever happens first."""
+        at_ns = min((t for t in (self.at_ns, other.at_ns) if t is not None), default=None)
+        return Wake(at_ns, self.answers | other.answers)
+
+    def ready(self, now_ns: int) -> bool:
+        """Whether the request is satisfied in the current resumption's snapshot."""
+        return (self.at_ns is not None and now_ns >= self.at_ns) or any(answer.done() for answer in self.answers)
+
+
+def At(time_ns: int) -> Wake:
+    """Request a resumption at an absolute time on the episode clock."""
+    return Wake(at_ns=time_ns)
+
+
+def OnAnswer(answer: Answer[Any]) -> Wake:
+    """Request a resumption when this answer is available."""
+    return Wake(answers=frozenset({answer}))
+
+
 @dataclass
 class Step:
-    """Commands for the outer processor, auxiliary outputs, and the next requested call time.
+    """Commands for the parent, a request to resume, and auxiliary outputs."""
 
-    Any submitted call becoming ready may resume the policy sooner, including at the same clock time.
-    """
-
-    # TODO: Allow selecting which answers can wake the policy early, alongside its time deadline.
     commands: Commands
-    resume_at_ns: int
+    wake: Wake
     outputs: Mapping[str, Any] = field(factory=dict)
 
 
@@ -307,10 +330,6 @@ class Runtime(ABC):
         self, workers: WorkerExecutor, limit: int, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
     ) -> Answer[T]:
         """Track a call on an execution owner's workers, sharing episode timing and completion delivery."""
-
-    @abstractmethod
-    def has_ready_answers(self) -> bool:
-        """Whether any non-cancelled call is ready and its result has not been read."""
 
 
 class Processor(ABC, Generic[InputT, OutputT, ReturnT]):

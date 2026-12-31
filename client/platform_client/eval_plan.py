@@ -745,6 +745,7 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
         'dagger_operator',
         'resumes',
         'station',
+        'layout_set',
     )
 
     # The rules, the approvals and the board this plan runs under.
@@ -768,6 +769,8 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
     transaction_key: TransactionKey | None = Field(default=None, min_length=1)
     # The trials of the named eval this run takes. None runs every trial.
     sample: Sample | None = None
+    # The layout set of the named eval's scenes, for a RoboDojo eval alone. None runs the eval's own set.
+    layout_set: int | None = Field(default=None, ge=0, strict=True)
     # The headset wearer may take over and hand control back to the model in each episode.
     dagger: StrictBool | None = None
     dagger_operator: Slugged[TeleopOperator] | None = None
@@ -829,6 +832,12 @@ class EvalPlan(Cascade, Generic[EndpointForm]):
             raise ValueError(
                 'the plan states its tasks and a sample: a sample draws from the trials of the eval a plan names'
             )
+        return self
+
+    @model_validator(mode='after')
+    def _a_layout_set_belongs_to_a_named_eval(self) -> Self:
+        if self.layout_set is not None and not self.names_an_eval:
+            raise ValueError('the plan states its tasks and a layout set: only a plan that names an eval takes one')
         return self
 
     @model_validator(mode='after')

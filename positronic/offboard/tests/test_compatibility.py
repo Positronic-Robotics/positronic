@@ -23,7 +23,7 @@ from positronic.offboard.server import PolicyServer
 from positronic.offboard.spec import PolicyDeployment
 from positronic.offboard.tests.conftest import StartServer
 from positronic.policy import PolicyEnd, spec
-from positronic.policy.base import Answer, Capabilities, Step, prepare
+from positronic.policy.base import Answer, At, Capabilities, Step, prepare
 from positronic.policy.codecs import Codec, PolicyCommandError, ResizeMode, TransformImages
 from positronic.policy.compatibility import PauseOnUnavailable
 from positronic.policy.executor import Executor
@@ -37,17 +37,17 @@ from positronic.utils.versions import Deprecation, Version
 @pytest.mark.parametrize('channel', [keys.ROBOT_STATUS, 'robot_state.left.status', 'robot_state.right.status'])
 def test_unavailability_withholds_commands_and_resumes_on_recovery(controlled_runtime, status, channel):
     runtime, now, _ = controlled_runtime
-    inner = ScriptedPolicy(send=Mock(side_effect=lambda obs: Step(obs, 100_000_000)))
+    inner = ScriptedPolicy(send=Mock(side_effect=lambda obs: Step(obs, At(100_000_000))))
     policy = spec.from_spec(PauseOnUnavailable().to_spec())
     assert isinstance(policy, PauseOnUnavailable)
     with prepare(policy.run(runtime, Capabilities(), inner)) as run:
-        obs = {keys.ROBOT_STATUS: RobotStatus.AVAILABLE, channel: status, **runtime.start_tick()}
-        assert run.send(obs) == Step({}, now[0] + 1_000_000)
+        obs = {keys.ROBOT_STATUS: RobotStatus.AVAILABLE, channel: status, **runtime.start_resumption()}
+        assert run.send(obs) == Step({}, At(now[0] + 1_000_000))
         inner.send.assert_not_called()
         obs[channel] = RobotStatus.AVAILABLE
-        assert run.send(obs) == Step(obs, 100_000_000)
-        value = {'value': 1, **runtime.start_tick()}
-        assert run.send(value) == Step(value, 100_000_000)
+        assert run.send(obs) == Step(obs, At(100_000_000))
+        value = {'value': 1, **runtime.start_resumption()}
+        assert run.send(value) == Step(value, At(100_000_000))
 
 
 def test_legacy_pause_returns_the_inner_run_result(controlled_runtime):
@@ -75,7 +75,7 @@ def test_image_sizes_from_old_server_stacks_remain_descriptive_metadata(sizes):
 def controlled_runtime(monkeypatch):
     now = [1_000_000_000]
     calls = []
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
 
     def submit(function, obs):
         future = Future()

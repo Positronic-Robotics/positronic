@@ -14,6 +14,7 @@ import pimm
 from pimm.tests.testing import MockClock
 from positronic import geom
 from positronic.drivers.roboarm.arm_to_arm import (
+    Aim,
     ArmPose,
     ArmToArmGuard,
     GapChecks,
@@ -59,7 +60,9 @@ class _Port(pimm.SignalEmitter[ArmPose], pimm.SignalReceiver[ArmPose]):
 
 
 class _Arm:
-    """An arm that moves on a straight joint line toward ``target``, and reads ``sag`` off the joints sent."""
+    """An arm that moves on a straight joint line toward ``target``, and reads ``sag`` off the joints sent. An arm that
+    ``streams`` gives the guard its target too. ``sway`` turns its joints at each time, as a follower that finds no way
+    to its target can do."""
 
     def __init__(self, side: int, clock: MockClock, out: _Port, other: _Port, joints: np.ndarray, **gaps: float):
         parts, shared = yam_parts(MOUNTS[side], [CAMERA]), SharedSpace(goes_back=side == 1, **gaps)
@@ -72,13 +75,24 @@ class _Arm:
         self.sag = np.zeros(6)
         self.checked: Callable[[np.ndarray], np.ndarray] = lambda joints: joints
         self.within = ANY_STEP
+        self.streams = False
+        self.sway: Callable[[], np.ndarray] = lambda: np.zeros(6)
+
+    def _miss(self, joints: np.ndarray) -> float:
+        return float(np.linalg.norm(joints - self.target))
 
     def tick(self) -> None:
         away = self.guard.way_out(self.sent)
-        move = (self.target if away is None else away) - self.sent
+        move = self.target + self.sway() - self.sent if away is None else away - self.sent
         joints = self.checked(self.sent + move * min(1.0, self.step_rad / max(np.max(np.abs(move)), 1e-12)))
         self.sent = self.guard.step(
-            self.sent, self.sent + self.sag, joints, self.within, self.checked, shutting_down=self.shutting_down
+            self.sent,
+            self.sent + self.sag,
+            joints,
+            self.within,
+            self.checked,
+            shutting_down=self.shutting_down,
+            aim=Aim(self.target.copy(), self._miss) if self.streams and away is None else None,
         )
         self.came.append(self.sent)
 
@@ -656,10 +670,149 @@ def test_a_command_counts_once_however_long_the_other_arm_holds_it():
     right.guard.start_command()
     right.target = INTO_MIDDLE[1]
     arms.run(4.0)
-    assert right.guard.held_commands == 1
+    assert right.guard.holds == 1
     right.guard.start_command()
     arms.run(0.5)
-    assert right.guard.held_commands == 2
+    assert right.guard.holds == 2
+
+
+def _swaying() -> _Pair:
+    """A link of the right arm stands at a link of the left arm. The right arm pushes on toward a target just past the
+    left arm, and sways there."""
+    left, start, goal = map(np.array, APPROACHES[PartKind.LINK, PartKind.LINK])
+    arms = _Pair(left, start)
+    right = arms.arms[1]
+    right.target = goal
+    arms.run(3.5)
+    right.target = right.sent + np.array([-0.05, 0.0, 0.0, 0.0, 0.0, 0.0])
+    right.streams = True
+    right.sway = lambda: np.array([0.0, 0.0, 0.0, 0.0, 0.2 * np.sin(2 * np.pi * arms.clock.now()), 0.0])
+    return arms
+
+
+def _turned_rad(arm: _Arm, seconds: float) -> float:
+    """How far the joint that turned most turned in the last ``seconds``."""
+    return float(np.max(np.ptp(np.array(arm.came[-round(seconds / TICK_S) :]), axis=0)))
+
+
+def test_an_arm_that_comes_no_nearer_to_a_still_target_rests():
+    arms = _swaying()
+    right = arms.arms[1]
+    arms.run(3.0)
+    held = right.guard.holds
+    arms.run(3.0)
+    assert _turned_rad(right, 3.0) < 1e-3
+    assert right.guard.holding
+    assert arms.nearest().room_m >= -ROUNDING_M
+    missed = [right._miss(joints) for joints in right.came]
+    assert missed[-1] < min(missed) + 0.05
+    assert right.guard.holds == held
+
+
+def test_an_arm_with_no_target_to_come_nearer_to_goes_on():
+    arms = _swaying()
+    arms.arms[1].streams = False
+    arms.run(6.0)
+    assert _turned_rad(arms.arms[1], 3.0) > 0.1
+
+
+def test_a_rest_counts_beside_the_command_that_the_other_arm_holds():
+    counts = []
+    for streams in (False, True):
+        arms = _swaying()
+        right = arms.arms[1]
+        right.streams = streams
+        right.guard.start_command()
+        arms.run(4.0)
+        counts.append(right.guard.holds)
+    assert counts[1] == counts[0] + 1
+
+
+def test_a_command_that_repeats_the_target_does_not_end_the_rest():
+    arms = _swaying()
+    right = arms.arms[1]
+    arms.run(3.0)
+
+    def repeat() -> None:
+        right.guard.start_command()
+        right.target = right.target.copy()
+
+    arms.run(2.0, each=repeat)
+    assert _turned_rad(right, 2.0) < 1e-3
+
+
+@pytest.mark.parametrize('moved_rad', [0.001, 0.2])
+def test_a_new_target_ends_the_rest_at_once(moved_rad: float):
+    arms = _swaying()
+    right = arms.arms[1]
+    arms.run(3.0)
+    rested = right.sent
+    right.target = right.target + np.array([0.0, 0.0, 0.0, moved_rad, 0.0, 0.0])
+    arms.run(0.1)
+    assert np.max(np.abs(right.sent - rested)) > 1e-3
+
+
+def test_an_arm_at_rest_goes_on_once_the_other_arm_moves_away():
+    arms = _swaying()
+    left, right = arms.arms
+    arms.run(3.0)
+    right.sway = lambda: np.zeros(6)
+    left.target = left.sent + np.array([0.5, 0.0, 0.0, 0.0, 0.0, 0.0])
+    arms.run(4.0)
+    np.testing.assert_allclose(right.sent, right.target)
+
+
+def test_an_arm_does_not_rest_while_the_other_arm_moves_near_it():
+    """Both arms move: the wrist of the left arm turns while the right arm slides along its links, and then stands."""
+    arms = _swaying()
+    left, right = arms.arms
+    left.step_rad, left.target = 2e-3, left.sent + np.array([0.0, 0.0, 0.0, 0.0, 0.0, 0.8])
+    least = []
+    arms.run(3.0, each=lambda: least.append(arms.nearest().room_m))
+    assert _turned_rad(right, 1.0) > 0.1
+    arms.run(6.0, each=lambda: least.append(arms.nearest().room_m))
+    np.testing.assert_allclose(left.sent, left.target)
+    assert _turned_rad(right, 2.0) < 1e-2
+    assert min(least) >= -ROUNDING_M
+
+
+def test_an_arm_at_rest_nearer_than_its_gap_still_goes_apart():
+    arms = _swaying()
+    left, right = arms.arms
+    arms.run(3.0)
+    right.sway = lambda: np.zeros(6)
+    right.sag = np.array([-0.1, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert arms.nearest(sag=True).room_m < -0.003
+    other = left.checks.at(left.sent)
+    room = right.checks.least_room(right.sent + right.sag, (other,))
+    apart = 0
+    for step in np.random.default_rng(0).uniform(-STEP_RAD, STEP_RAD, (600, 6)):
+        started = right.sent
+        joints = right.guard.step(
+            started,
+            started + right.sag,
+            started + step,
+            ANY_STEP,
+            right.checked,
+            shutting_down=False,
+            aim=Aim(right.target.copy(), right._miss),
+        )
+        free = right.checks.clear_step((started + right.sag, started), step, (other, other))
+        after = right.checks.least_room(started + free + right.sag, (other,))
+        if after - room > 0.2 * np.max(np.abs(free)):
+            assert np.max(np.abs(joints - started)) > 0.0
+            apart += 1
+    assert apart > 10
+
+
+def test_two_arms_that_rest_against_each_other_still_get_apart():
+    arms = _Pair()
+    for side, (arm, target) in enumerate(zip(arms.arms, INTO_MIDDLE, strict=True)):
+        arm.target, arm.streams = target, True
+        arm.sway = lambda side=side: (
+            0.3 * np.sin(2 * np.pi * arms.clock.now() + side) * np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        )
+    _run_until_the_right_arm_turns_back(arms)
 
 
 def test_the_gripper_table_has_the_capsules_that_the_parts_of_a_yam_arm_replace():

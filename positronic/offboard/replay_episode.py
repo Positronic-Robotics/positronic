@@ -43,7 +43,7 @@ from positronic.policy import Policy, Sample
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Answer, Capabilities, PolicyRun, QueueFull, Step, select
 from positronic.policy.executor import Executor, WaitStatus
-from positronic.policy.harness import next_wake_ns, policy_end, refuse_unstated_pose_commands, stated_pose_signals
+from positronic.policy.harness import next_wake, policy_end, refuse_unstated_pose_commands, stated_pose_signals
 
 TIMELINES = (HARNESS_WORLD, RECEIVED_WORLD, RECORDED_TIME)
 """The timelines to play an episode on, in order of preference. An older recording carries only the later ones."""
@@ -165,7 +165,7 @@ class _Recording:
             if not _is_recording_only(self.ep, image):
                 obs[keys.camera_meta_of(image)] = meta
         try:
-            obs.update(runtime.start_tick())
+            obs.update(runtime.start_resumption())
             step = run.send(select(obs, run.signature))
         except StopIteration as end:
             self.say(time_ns, f'the policy ended the run: {policy_end(end)}')
@@ -184,7 +184,7 @@ class _LimitedExecutor(Executor):
     """An ``Executor`` that refuses each call past the first ``calls`` with ``QueueFull``, as a full runtime does."""
 
     def __init__(self, clock: Callable[[], int], calls: int | None) -> None:
-        super().__init__(clock, simulated=True, charge=InferenceCharge.NONE)
+        super().__init__(clock, simulated=True, charge=InferenceCharge.ZERO)
         self._calls_left = calls
         self.refused = False
 
@@ -216,13 +216,6 @@ def _started(runtime: Executor, policy: Policy, capabilities: Capabilities) -> I
             run.close()
 
 
-def _wait_for_answers(runtime: Executor) -> int:
-    """Wait until the clock may advance, and return how many calls answered."""
-    while (result := runtime.wait(WAIT_SEC)).status is WaitStatus.TIMED_OUT:
-        pass
-    return len(result.completed)
-
-
 def _play_steps(
     recording: _Recording, runtime: _LimitedExecutor, run: PolicyRun, rig: _Rig, now: list[int], stop_ns: int
 ) -> int:
@@ -239,11 +232,19 @@ def _play_steps(
             break
         if step is None or runtime.refused:
             break
-        if completed := _wait_for_answers(runtime):
-            answered += completed
-            recording.say(now[0], f'call {answered} answered in {(time.monotonic_ns() - called_ns) / 1e6:.0f} ms')
-            continue
-        now[0] = next_wake_ns(now[0], step.resume_at_ns)
+        while True:
+            result = runtime.wait(WAIT_SEC)
+            if result.completed:
+                answered += len(result.completed)
+                recording.say(now[0], f'call {answered} answered in {(time.monotonic_ns() - called_ns) / 1e6:.0f} ms')
+            if result.wakes(step.wake):
+                break
+            if result.status is WaitStatus.CAN_ADVANCE:
+                due_ns = next_wake(now[0], step.wake).at_ns
+                if due_ns is None:
+                    return answered
+                now[0] = due_ns
+                break
     return answered
 
 

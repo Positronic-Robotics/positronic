@@ -79,7 +79,7 @@ from positronic.policy.codecs import (
     TransformImages,
 )
 from positronic.policy.episode_log import EpisodeLog
-from positronic.policy.executor import ExecutionRuntime, Executor, WaitStatus, _UnchargedAnswer
+from positronic.policy.executor import ExecutionRuntime, Executor, WaitStatus, _WorkerAnswer
 from positronic.policy.keys import ACTION_FPS, OBS, CallLog
 from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
 from positronic.policy.processors import (
@@ -425,7 +425,7 @@ class TestAHostNameThatDoesNotResolve:
 
         monkeypatch.setattr(websocket, 'connect', no_answer_yet)
         policy = RemotePolicy('websocket', _address('policy.example', 8000), unresolved_host_deadline=60.0)
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
         with pytest.raises(wire.ConnectRefused) as refused:
             start_policy(runtime, policy)
 
@@ -576,7 +576,7 @@ class TestACancelledSessionOpening:
             return len(asked) > 1
 
         started = time.monotonic()
-        with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+        with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
             with pytest.raises(SessionOpeningCancelled), cancel_opening_if(cancelled):
                 start_policy(runtime, policy)
 
@@ -1151,7 +1151,7 @@ def test_remote_chunk_cadence_and_fresh_episode_state(
     obs = {'image': np.zeros((16, 16, 3), dtype=np.uint8)}
     for episode in range(2):
         now = [0]
-        runtime = Executor(lambda now=now: now[0], simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda now=now: now[0], simulated=True, charge=InferenceCharge.ZERO)
         run = start_policy(runtime, policy, offered=obs)
         assert statics[policy_keys.TYPE] == 'remote'
         try:
@@ -1174,7 +1174,7 @@ def test_remote_chunk_cadence_and_fresh_episode_state(
             assert isinstance(step, Step)
             if lead_sec:
                 assert first.commands == step.commands == {}
-                assert step.resume_at_ns == 200_000_000
+                assert step.wake.at_ns == 200_000_000
                 now[0] = 200_000_000
                 step = run.send(obs)
                 assert isinstance(step, Step) and step.commands == {'value': 0}
@@ -1228,7 +1228,7 @@ def test_periodic_jpeg_history_and_prediction_share_one_call(served, transport):
     policy = RemotePolicy(transport, address)
     for episode in range(2):
         now = [0]
-        runtime = Executor(lambda now=now: now[0], simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda now=now: now[0], simulated=True, charge=InferenceCharge.ZERO)
         run = start_policy(runtime, policy, offered=('image',))
         try:
             for index in range(3):
@@ -1240,7 +1240,7 @@ def test_periodic_jpeg_history_and_prediction_share_one_call(served, transport):
                 assert isinstance(first, Step) and isinstance(step, Step)
                 commands = [item.commands['value'] for item in (first, step) if item.commands]
                 assert commands == ([0] if index == 0 else [5] if index == 1 else [9, 20])
-                assert step.resume_at_ns == now[0] + 20_000_000
+                assert step.wake.at_ns == now[0] + 20_000_000
             observations = model.observations[episode * 3 :]
             assert [obs[policy_keys.SAMPLE_INDEX] for obs in observations] == [0, 1, 2]
             assert [obs[policy_keys.OBS_TIME_NS] for obs in observations] == [0, 100_000_000, 200_000_000]
@@ -1273,7 +1273,7 @@ def test_a_declared_prompt_is_in_episode_meta_and_the_task_reaches_the_model_unc
     address, model, _ = served(model=DeclaredPromptModel())
     policy = RemotePolicy('websocket', address)
 
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     run = start_policy(runtime, policy, offered=(keys.TASK,))
     try:
         run.send({keys.TASK: 'the task this episode sends'})
@@ -1298,7 +1298,7 @@ class UsageModel(FixedModel):
 def _run_two_calls(policy: RemotePolicy) -> dict[str, Any]:
     """Run one episode of ``policy`` through two calls to the server, and return its static values."""
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
     log = EpisodeLog()
     with telemetry.records_to(log):
         run = start_policy(runtime, policy)
@@ -1347,7 +1347,7 @@ def _run_logged_calls(policy: RemotePolicy, obs: Obs, times_ns: tuple[int, ...] 
     each logged series."""
     log = EpisodeLog(lambda: Time(world=0))
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
     with telemetry.records_to(log):
         run = start_policy(runtime, policy, offered=obs)
         try:
@@ -1401,12 +1401,12 @@ def test_a_synchronous_call_logs_live_episode_times_without_advancing_the_decisi
     log = EpisodeLog(lambda: Time(world=now))
     with (
         telemetry.records_to(log),
-        closing(Executor(lambda: now, simulated=True, charge=InferenceCharge.NONE)) as executor,
+        closing(Executor(lambda: now, simulated=True, charge=InferenceCharge.ZERO)) as executor,
     ):
         capabilities = Capabilities(frozenset(OBS.TIME_KEYS))
         with closing(ExecutionRuntime(executor)) as runtime, prepare(policy.run(runtime, capabilities)) as run:
-            step = run.send(executor.start_tick())
-            assert step is not None and step.resume_at_ns == 110_000_000
+            step = run.send(executor.start_resumption())
+            assert step is not None and step.wake.at_ns == 110_000_000
     series = _logged_series(log)
     assert _call(series, CallLog.SENT_NS) == [10_000_000]
     assert _call(series, CallLog.ANSWERED_NS) == [40_000_000]
@@ -1415,7 +1415,7 @@ def test_a_synchronous_call_logs_live_episode_times_without_advancing_the_decisi
 def test_a_remote_call_that_fails_records_its_error_and_no_answer(served):
     address, _, _ = served()
     log = EpisodeLog(lambda: Time(world=0))
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     with telemetry.records_to(log):
         run = start_policy(runtime, RemotePolicy('websocket', address), offered=('fail',))
         try:
@@ -1837,7 +1837,7 @@ def test_act_codec_can_run_on_either_side_of_the_connection(served):
         {'local': Sequential(codec & clock, TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10))},
     ):
         address, model, _ = served(model=EchoStateModel(), **placement)
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
         run = start_policy(runtime, RemotePolicy(transport, address), offered=obs)
         try:
             first = run.send(obs)
@@ -1876,7 +1876,7 @@ def test_pipeline_takes_frame_conversions_of_different_signals_on_each_side():
 
 @pytest.fixture
 def runtime():
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     try:
         yield runtime
     finally:
@@ -2042,8 +2042,9 @@ def test_session_controls_its_own_capacity_and_workers(runtime, capacity):
             result = runtime.wait(timeout_sec=2)
             assert result.status is WaitStatus.ANSWERS_READY
             completed += len(result.completed)
+        runtime.start_resumption()
         occupied.result()
-        while runtime.has_ready_answers():
+        for _ in range(capacity):
             run.send({policy_keys.OBS_TIME_NS: capacity * 100_000_000})
     finally:
         release.set()
@@ -2806,9 +2807,10 @@ def test_a_server_charge_costs_the_server_span_without_its_wait_for_the_slot(ser
     now = [0]
     runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.SERVER)
     try:
-        answer = cast(_UnchargedAnswer, runtime.submit(round_trip, session, {}, False))
+        answer = cast(_WorkerAnswer, runtime.submit(round_trip, session, {}, False))
         assert answer.call.result(timeout=5).reply.result == {'action': 'test'}
         now[0] = round(charged_ms * 1e6)
+        runtime.start_resumption()
         assert answer.done()
         assert answer.elapsed_sec == pytest.approx(charged_ms / 1e3)
     finally:
@@ -3158,7 +3160,7 @@ def test_an_end_command_in_the_codec_ends_the_client_run_when_its_element_plays(
         }
     address, _, _ = served(model=_EndingModel(), transport=transport, **placement)
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
     run = start_policy(runtime, RemotePolicy(transport, address))
     try:
         run.send({})

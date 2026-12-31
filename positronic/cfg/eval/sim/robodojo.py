@@ -6,6 +6,13 @@ from contextlib import nullcontext
 from dataclasses import replace
 
 import configuronic as cfn
+from eval_vocabulary.episode import (
+    ROBODOJO_LAYOUT,
+    ROBODOJO_LAYOUT_ATTEMPT,
+    ROBODOJO_LAYOUT_SET,
+    ROBODOJO_MAX_LAYOUT_ATTEMPTS,
+)
+from positronic_evals.robodojo import first_layouts
 
 from positronic.cfg.eval import env_server_address, number_trials, require_finite_positive, spec
 from positronic.drivers.roboarm.models import bundled_arx_x5_model
@@ -16,15 +23,6 @@ from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
 from positronic.simulator.robodojo.launcher import serve_robodojo
 
-# The layouts that RoboDojo finds unstable every time, by the task and the layout set.
-_UNSTABLE_LAYOUTS = {('general_pickup', 0): {29}}
-
-
-def _first_layouts(task: str, layout_set: int, count: int) -> list[int]:
-    """The first ``count`` layouts of ``task`` in ``layout_set``, without the ones that are unstable every time."""
-    unstable = _UNSTABLE_LAYOUTS.get((task, layout_set), set())
-    return list(itertools.islice((layout for layout in itertools.count() if layout not in unstable), count))
-
 
 def _with_reruns(trials: list[Task], adapter: RobodojoAdapter) -> Iterator[Task]:
     """Each of ``trials``, and again while its episode ends unstable and its layout has attempts left.
@@ -34,8 +32,8 @@ def _with_reruns(trials: list[Task], adapter: RobodojoAdapter) -> Iterator[Task]
     """
     for trial in trials:
         attempt = 1
-        while attempt <= robodojo_keys.MAX_LAYOUT_ATTEMPTS:
-            scene = {**trial.prepare_args[eval_keys.SCENE], robodojo_keys.LAYOUT_ATTEMPT: attempt}
+        while attempt <= ROBODOJO_MAX_LAYOUT_ATTEMPTS:
+            scene = {**trial.prepare_args[eval_keys.SCENE], ROBODOJO_LAYOUT_ATTEMPT: attempt}
             # The episode of an earlier trial says nothing about this one.
             adapter.unstable_attempts = None
             yield replace(trial, prepare_args={**trial.prepare_args, eval_keys.SCENE: scene})
@@ -50,7 +48,7 @@ def _with_reruns(trials: list[Task], adapter: RobodojoAdapter) -> Iterator[Task]
 def _robodojo_eval(
     task: str | list[str] | None,
     dimension: str | None,
-    layout_set: int,
+    layout_set: int | list[int],
     seed: int | None,
     trial_count: int | None,
     timeout: float | None,
@@ -64,10 +62,13 @@ def _robodojo_eval(
     ``memory``, ``precision``, ``long-horizon`` or ``open``. A ``_random`` task is in the dimension of its base task.
     An unbound selection selects every task. The env resolves the selection when the run starts.
 
-    Each trial is one layout of ``layout_set`` (0, 1 or 2), which RoboDojo makes in advance. The seed of its episode is
-    ``seed`` plus the number of the layout, and each trial records it. The seed changes only the random choices of
-    RoboDojo in the episode, and ``seed`` 0 gives the seeds of RoboDojo's own eval. With no ``seed``, each run draws one
-    for all its trials. ``trial_count`` runs that many layouts of each task, from the first. Without it, each task runs
+    ``layout_set`` is a layout set of RoboDojo (0, 1 or 2) or a list of them. A list runs every task on each set, one
+    set after another.
+
+    Each trial is one layout of its set, which RoboDojo makes in advance. The seed of its episode is ``seed`` plus the
+    number of the layout, and each trial records it. The seed changes only the random choices of RoboDojo in the
+    episode, and ``seed`` 0 gives the seeds of RoboDojo's own eval. With no ``seed``, each run draws one for all its
+    trials. ``trial_count`` runs that many layouts of each task, from the first. Without it, each task runs
     as many episodes as RoboDojo's own eval (``eval_nums``).
 
     RoboDojo finds some layouts unstable. A layout that is unstable every time is left out, and the next one takes its
@@ -101,6 +102,9 @@ def _robodojo_eval(
     """
     require_finite_positive('trial_count', trial_count)
     require_finite_positive('timeout', timeout)
+    layout_sets = [layout_set] if isinstance(layout_set, int) else layout_set
+    if not layout_sets:
+        raise ValueError('an eval with no layout set runs no trial')
     if timeout is not None:
         logging.warning('--eval.timeout %ss replaces the deadline after the step limit of each task', timeout)
     serve = serve_robodojo() if env_server is None else nullcontext(env_server_address(env_server))
@@ -120,7 +124,7 @@ def _robodojo_eval(
         run_seed = seed if seed is not None else random.randrange(2**31)
         trials = []
         selection = spec(**{robodojo_keys.SELECT_TASK: task, robodojo_keys.SELECT_DIMENSION: dimension})
-        for listed in proxy.tasks(selection):
+        for trial_set, listed in itertools.product(layout_sets, proxy.tasks(selection)):
             params = listed.params
             length = params[robodojo_keys.STEP_LIMIT] * params[robodojo_keys.CONTROL_DT]
             deadline = timeout if timeout is not None else length + timeout_margin_sec
@@ -131,12 +135,12 @@ def _robodojo_eval(
                     trial,
                     {
                         **params,
-                        robodojo_keys.LAYOUT_SET: layout_set,
-                        robodojo_keys.LAYOUT: layout,
+                        ROBODOJO_LAYOUT_SET: trial_set,
+                        ROBODOJO_LAYOUT: layout,
                         eval_keys.SEED: run_seed + layout,
                     },
                 )
-                for layout in _first_layouts(params[eval_keys.TASK], layout_set, count)
+                for layout in first_layouts(params[eval_keys.TASK], trial_set, count)
             ]
         return _with_reruns(number_trials(trials), adapter)
 

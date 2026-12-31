@@ -332,8 +332,9 @@ def _token(task: str = 'stack_bowls', layout_set: int = 0) -> dict[str, Any]:
     return {keys.TOKEN_TASK: task, keys.TOKEN_LAYOUT_SET: layout_set}
 
 
-def _draws(layout: int = 0, seed: int = 0, attempt: int = 1) -> dict[int, Any]:
-    return {0: {keys.DRAW_LAYOUT: layout, keys.DRAW_SEED: seed, keys.DRAW_ATTEMPT: attempt}}
+def _draws(layout: int = 0, seed: int = 0, attempt: int = 1, max_attempts: int = 3) -> dict[int, Any]:
+    attempts = {keys.DRAW_ATTEMPT: attempt, keys.DRAW_MAX_ATTEMPTS: max_attempts}
+    return {0: {keys.DRAW_LAYOUT: layout, keys.DRAW_SEED: seed, **attempts}}
 
 
 def _joint_action(q: np.ndarray, grip: float) -> dict[str, Any]:
@@ -590,6 +591,17 @@ def test_a_reset_counts_on_from_the_attempt_of_its_draw(make_env: _MakeEnv, unst
 
     assert result[protocol.FRAME_DONE] is ends
     assert result[keys.LAYOUT_ATTEMPTS] == 3
+
+
+@pytest.mark.parametrize(('max_attempts', 'ends'), [(1, True), (2, False)])
+def test_a_reset_uses_no_more_attempts_than_its_draw_allows(make_env: _MakeEnv, max_attempts: int, ends: bool):
+    env, _ = make_env(unstable={3: 1})
+
+    env.reset(_token(), _draws(3, max_attempts=max_attempts))
+    result = _slot(env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)}))
+
+    assert result[protocol.FRAME_DONE] is ends
+    assert result[keys.LAYOUT_ATTEMPTS] == max_attempts
 
 
 def test_an_episode_that_turns_unstable_reports_the_attempt_of_its_draw(make_env: _MakeEnv):
@@ -1035,6 +1047,17 @@ def test_a_batch_that_the_server_cannot_step_is_refused(make_env: _MakeEnv, slot
     with pytest.raises(ValueError, match='this server steps 1 to 2'):
         env.reset(_token(), _batch_draws(0), slots=slots)
     assert built == []
+
+
+def test_a_batch_of_make_toast_that_crashes_isaac_sim_is_refused(make_env: _MakeEnv):
+    env, built = make_env(max_envs=10)
+    token = _token('make_toast')
+
+    with pytest.raises(ValueError, match='at most 5 episodes of make_toast'):
+        env.reset(token, _batch_draws(0), slots=6)
+    assert built == []
+    env.reset(token, _batch_draws(0), slots=5)
+    assert built[0].num_envs == 5
 
 
 def test_an_arm_keeps_its_last_grip_on_a_grip_that_is_not_finite_and_the_batch_goes_on(make_env: _MakeEnv):

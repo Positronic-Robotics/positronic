@@ -157,7 +157,7 @@ def arm_with_wrist_camera() -> Embodiment:
 
 
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize('charge', [InferenceCharge.NONE, InferenceCharge.WALL])
+@pytest.mark.parametrize('charge', [InferenceCharge.ZERO, InferenceCharge.WALL])
 @pytest.mark.parametrize('distance', [0.01, 0.2])
 def test_move_then_end_records_the_policy_end_across_episodes(monkeypatch, tmp_path, charge, distance):
     states = script_move_then_end(monkeypatch, distance)
@@ -238,7 +238,7 @@ def served(policy: LLMPolicy, sessions_dir: Path) -> Iterator[RemotePolicy]:
 
 
 @pytest.mark.timeout(60)
-@pytest.mark.parametrize('charge', [InferenceCharge.NONE, InferenceCharge.WALL])
+@pytest.mark.parametrize('charge', [InferenceCharge.ZERO, InferenceCharge.WALL])
 def test_a_served_policy_moves_and_ends_each_episode_of_a_remote_run(monkeypatch, tmp_path, charge):
     states = script_move_then_end(monkeypatch, 0.01)
     task = Task(instruction='Smoke test.', timeout_sec=10, inference_charge=charge)
@@ -275,5 +275,5 @@ def test_a_served_policy_moves_and_ends_each_episode_of_a_remote_run(monkeypatch
         # The client plays the move at the local cadence. A charged run also counts the real round trips to the server.
         first, last = episode.bounds(RECEIVED_WORLD)
         assert move_sec <= (last - first) / 1e9
-        if charge is InferenceCharge.NONE:
+        if charge is InferenceCharge.ZERO:
             assert (last - first) / 1e9 <= move_sec + 0.1

@@ -37,9 +37,11 @@ from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import (
     Answer,
+    At,
     Capabilities,
     Commands,
     Obs,
+    OnAnswer,
     Policy,
     PolicyEnd,
     PolicyGenerator,
@@ -47,6 +49,7 @@ from positronic.policy.base import (
     Runtime,
     Signature,
     Step,
+    Wake,
     prepare,
     select,
 )
@@ -82,7 +85,7 @@ class EndOnField(Policy):
                     commands = dict(step.commands)
                     end = PolicyEnd(commands.pop(END))
                     if commands or step.outputs:
-                        yield Step(commands, obs[OBS.TIME_NS], outputs=step.outputs)
+                        yield Step(commands, At(obs[OBS.TIME_NS]), outputs=step.outputs)
                     return end
                 obs = yield step
 
@@ -153,7 +156,10 @@ class HoldLatestCommands(Policy):
                         else:
                             pending = runtime.submit(call, request)
                     next_poll_ns = now_ns + self._period_ns
-                obs = yield Step(latest, next_poll_ns)
+                wake = At(next_poll_ns)
+                if pending is not None:
+                    wake |= OnAnswer(pending)
+                obs = yield Step(latest, wake)
         finally:
             if pending is not None:
                 pending.cancel()
@@ -496,7 +502,7 @@ class TrajectoryPlayer(Policy):
             unpack = UnpackSamples()
             plan: deque[TrajectoryPlayer._Waypoint] = deque()
             current_wp: TrajectoryPlayer._Waypoint | None = None
-            inner_resume_at_ns = 0
+            inner_wake = At(0)
             recovering = False
             stats = self._Stats() if self._record_stats else None
             optional = {policy_keys.REPLAN_NOW}
@@ -511,18 +517,13 @@ class TrajectoryPlayer(Policy):
                 if not recovering and self._need_recover(unpack.encode(obs)):
                     plan.clear()
                     current_wp = None
-                    inner_resume_at_ns = now_ns
                     planned, recovering = 0, True
                     if stats is not None:
                         stats.cut_plan(now_ns)
                     obs = OverlayMapping(obs, add={policy_keys.REPLAN_NOW: True})
 
                 outputs: Mapping[str, Any] = {}
-                if (
-                    now_ns >= inner_resume_at_ns
-                    or obs.get(policy_keys.REPLAN_NOW, False)
-                    or runtime.has_ready_answers()
-                ):
+                if inner_wake.ready(now_ns) or obs.get(policy_keys.REPLAN_NOW, False):
                     try:
                         offered = self._with_plan(obs, plan, current_wp, now_ns)
                         step = inner.send(select(offered, inner.signature))
@@ -530,7 +531,7 @@ class TrajectoryPlayer(Policy):
                         return end.value
                     if step is None:
                         raise TypeError('TrajectoryPlayer requires its inner run to yield a Step')
-                    inner_resume_at_ns, outputs = step.resume_at_ns, step.outputs
+                    inner_wake, outputs = step.wake, step.outputs
                     if step.commands:
                         update = Trajectory(**step.commands)
                         planned = self._update_plan(plan, update, now_ns)
@@ -546,8 +547,8 @@ class TrajectoryPlayer(Policy):
                 recovering = recovering and not commands
                 if stats is not None:
                     stats.count_round(planned, now_ns, queued=len(plan), sent=bool(commands))
-                resume_at_ns = min(inner_resume_at_ns, plan[0].due_ns) if plan else inner_resume_at_ns
-                obs = yield Step(commands, resume_at_ns, outputs=outputs)
+                wake = inner_wake | At(plan[0].due_ns) if plan else inner_wake
+                obs = yield Step(commands, wake, outputs=outputs)
 
     def to_spec(self) -> dict[str, Any]:
         return {
@@ -592,6 +593,7 @@ class Periodic(Policy):
             period_ns = (1 / self._fps) * 1e9
             next_index = 0
             sample: Obs = {}
+            wake = At(next_sample_ns)
             while True:
                 now_ns = obs[OBS.TIME_NS]
                 sampling = now_ns >= next_sample_ns
@@ -601,8 +603,7 @@ class Periodic(Policy):
                     sample = {**deepcopy(dict(sampled)), policy_keys.SAMPLE_INDEX: index, self._obs_time_key: now_ns}
                     next_index = index + 1
                     next_sample_ns = origin_ns + round(next_index * period_ns)
-                step = Step({}, next_sample_ns)
-                if sampling or runtime.has_ready_answers() or obs.get(policy_keys.REPLAN_NOW, False):
+                if wake.ready(now_ns) or obs.get(policy_keys.REPLAN_NOW, False):
                     current = {key: obs[key] for key in OBS.TIME_KEYS}
                     if policy_keys.REPLAN_NOW in obs:
                         current[policy_keys.REPLAN_NOW] = obs[policy_keys.REPLAN_NOW]
@@ -613,10 +614,10 @@ class Periodic(Policy):
                         return end.value
                     if result is None:
                         raise TypeError('Periodic requires its inner run to yield a Step')
-                    resume_at_ns = (
-                        min(next_sample_ns, result.resume_at_ns) if runtime.has_ready_answers() else next_sample_ns
-                    )
-                    step = Step(result.commands, resume_at_ns, outputs=result.outputs)
+                    wake = Wake(next_sample_ns, result.wake.answers)
+                    step = Step(result.commands, wake, outputs=result.outputs)
+                else:
+                    step = Step({}, wake)
                 obs = yield step
 
     def to_spec(self) -> dict[str, Any]:
@@ -912,6 +913,12 @@ class InferenceSchedule(Policy):
             self.next_call_id += 1
             self._timings = []
 
+        def wake(self, next_call_ns: int | None) -> Wake:
+            wake = Wake(at_ns=next_call_ns)
+            if self._pending:
+                wake |= OnAnswer(self._pending[0].answer)
+            return wake
+
         def pop_ready(self) -> _PendingCall | None:
             if not self._pending or not self._pending[0].answer.done():
                 return None
@@ -969,10 +976,7 @@ class InferenceSchedule(Policy):
                 if update is not None and now_ns >= update.end_ns:
                     update = Trajectory([], update.start_ns, update.fps, update.start_ns)
                 commands = {} if update is None else asdict(update, recurse=False)
-                resume_at_ns = timing.next_call_ns
-                if calls or resume_at_ns is None:
-                    resume_at_ns = now_ns
-                obs = yield Step(commands, resume_at_ns)
+                obs = yield Step(commands, calls.wake(timing.next_call_ns))
         finally:
             calls.close()
 

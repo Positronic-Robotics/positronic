@@ -18,7 +18,7 @@ import pimm
 from positronic import geom
 
 from .dls import Room
-from .mjcf_kinematics import CHECK_STEPS, FOLLOW_ITERATIONS, FOLLOW_ROT_WEIGHT, FOLLOW_STEPS
+from .mjcf_kinematics import CHECK_STEPS, FOLLOW_ITERATIONS, FOLLOW_STEPS
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +71,10 @@ class PoseSolver(Protocol):
 
     def miss(self, target: geom.Transform3D, q: np.ndarray) -> tuple[float, float]:
         """How far the tool at joints ``q`` is from ``target``: meters, radians."""
+        ...
+
+    def miss_m(self, target: geom.Transform3D, q: np.ndarray) -> float:
+        """``miss`` as one number, in meters, with a weight for the turn."""
         ...
 
     def reach_steps(
@@ -287,8 +291,7 @@ class PoseFollow:
         """Whether the arm swings beside a limit of its own parts, after its joints ``turned`` to ``sent``. The follow
         knows the nearest points of two parts only, and these can jump from one surface to another: the guard then cuts
         each step to a side, and the arm goes back and forth."""
-        pos, rot = self._kin.miss(target, sent)
-        miss = pos + FOLLOW_ROT_WEIGHT * rot
+        miss = self._kin.miss_m(target, sent)
         if miss < self._nearest - NEARER_M:
             self._nearest, self._turned = miss, 0.0
         elif self._own_room is not None and (room := self._own_room(sent)) is not None:
@@ -471,6 +474,5 @@ class PoseFollow:
 
     def _cost(self, target: geom.Transform3D, q: np.ndarray, sent: np.ndarray) -> float:
         """The cost of the posture ``q`` for the arm-base ``target`` from the joints ``sent``."""
-        pos, rot = self._kin.miss(target, q)
         travel = float(np.max(np.abs(q - sent)))
-        return pos + FOLLOW_ROT_WEIGHT * rot + self._tuning.travel_cost_m_per_rad * travel
+        return self._kin.miss_m(target, q) + self._tuning.travel_cost_m_per_rad * travel

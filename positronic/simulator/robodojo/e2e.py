@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 import numpy as np
+from eval_vocabulary.episode import ROBODOJO_MAX_LAYOUT_ATTEMPTS, ROBODOJO_PROCESS_SCORE_MAX
 
 import pimm
 from positronic import geom, keys
@@ -67,7 +68,7 @@ def _check_privileged(obs: dict[str, Any]) -> None:
     checks = obs[robodojo_keys.CHECKS]
     assert counters <= checks.keys(), f'the reset gives the check counters {sorted(checks)}'
     score = float(obs[robodojo_keys.PROCESS_SCORE])
-    assert 0.0 <= score <= 100.0, f'the process score is {score}, outside [0, 100]'
+    assert 0.0 <= score <= ROBODOJO_PROCESS_SCORE_MAX, f'the process score is {score}, outside [0, 100]'
     print(f'  privileged: {len(poses)} object poses, checks {dict(checks)}, process score {score}')
 
 
@@ -196,7 +197,12 @@ def _check_pose_commands(conn: EnvConnection, token: dict[str, Any], draw: dict[
 def run(task: str, layout_set: int, layout: int) -> None:
     token = {robodojo_keys.TOKEN_TASK: task, robodojo_keys.TOKEN_LAYOUT_SET: layout_set}
     # RoboDojo's own seed of an episode is the number of its layout.
-    draw = {robodojo_keys.DRAW_LAYOUT: layout, robodojo_keys.DRAW_SEED: layout, robodojo_keys.DRAW_ATTEMPT: 1}
+    draw = {
+        robodojo_keys.DRAW_LAYOUT: layout,
+        robodojo_keys.DRAW_SEED: layout,
+        robodojo_keys.DRAW_ATTEMPT: 1,
+        robodojo_keys.DRAW_MAX_ATTEMPTS: ROBODOJO_MAX_LAYOUT_ATTEMPTS,
+    }
     with serve_robodojo() as (host, port):
         conn = EnvConnection(host, port)
         try:

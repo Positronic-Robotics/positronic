@@ -8,7 +8,7 @@ Run it on a GPU host after ``launcher.ensure_robodojo`` builds RoboDojo's enviro
 
     cd ~/.cache/positronic/robodojo/src
     PYTHONPATH=<positronic>/positronic/simulator/env_server:. OMNI_KIT_ACCEPT_EULA=YES \\
-        .venv/bin/python <positronic>/positronic/simulator/robodojo/x5_validate.py --headless
+        .venv-isaac60/bin/python <positronic>/positronic/simulator/robodojo/x5_validate.py --headless
 """
 
 import xml.etree.ElementTree as ET
@@ -25,7 +25,7 @@ from scipy.spatial.transform import Rotation
 from urdf_chain import UrdfChain
 
 _TOKEN = {keys.TOKEN_TASK: 'stack_bowls', keys.TOKEN_LAYOUT_SET: 0}
-_DRAWS = {0: {keys.DRAW_LAYOUT: 0, keys.DRAW_SEED: 0, keys.DRAW_ATTEMPT: 1}}
+_DRAWS = {0: {keys.DRAW_LAYOUT: 0, keys.DRAW_SEED: 0, keys.DRAW_ATTEMPT: 1, keys.DRAW_MAX_ATTEMPTS: 3}}
 
 
 def _reset(env: RobodojoEnv) -> dict[str, Any]:

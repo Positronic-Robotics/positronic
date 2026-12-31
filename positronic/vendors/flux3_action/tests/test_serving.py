@@ -334,7 +334,7 @@ def test_rtc_schedule_keeps_playing_during_next_prediction(rtc):
     served = model(native, rtc)
     session = served.prepare_session({**served.parameters, 'compress_images': False})
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
     pending = threading.Event()
     release = threading.Event()
 

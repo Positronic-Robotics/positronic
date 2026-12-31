@@ -9,7 +9,7 @@ from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
 from positronic.eval import InferenceCharge
-from positronic.policy import Capabilities, Step, UnmetNeeds, prepare
+from positronic.policy import At, Capabilities, Step, UnmetNeeds, prepare
 from positronic.policy.base import Processor, Runtime
 from positronic.policy.codecs import LEROBOT_FEATURES, Codec
 from positronic.policy.codecs.tests.stated_cameras import check_presets
@@ -131,12 +131,12 @@ def test_libero_local_inputs_preserve_the_encoder_with_or_without_a_task(raw_obs
     class Child(Processor):
         def run(self, runtime: Runtime, capabilities: Capabilities):
             obs = yield
-            yield Step({}, 0, outputs=obs)
+            yield Step({}, At(0), outputs=obs)
 
     codec = codecs.libero_obs.instantiate() | codecs.LiberoModelInput()
     if not task:
         del raw_observation[keys.TASK]
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(codec.run(runtime, Capabilities(frozenset(raw_observation)), Child())) as run:
             assert run.signature is not None
             selected = run.signature.resolve(raw_observation)

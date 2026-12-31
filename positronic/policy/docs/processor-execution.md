@@ -290,8 +290,8 @@ that interval **before** emitting commands or accepting an episode end. A trial 
 The simulator need not advance inside a nested Python call.
 
 1. Take a snapshot and measure one outer call.
-2. Advance the simulated world to the end of that interval, respecting environment events and trial limits.
-3. If the trial is still active, apply the result. A bare wait emits nothing.
+2. Advance the simulated world to the end of that interval.
+3. Emit the commands, then check the episode verdict before the next decision. A bare wait emits nothing.
 4. If the requested condition is already satisfied, take the next snapshot. Otherwise advance toward it.
    A deadline is known in advance. For an unfinished call the executor must bound how far simulation can
    advance until the completion time is known. A completion alone does not interrupt the outer call.
@@ -309,7 +309,7 @@ resumption, not a new sensor sample. An answer due at 10 ms during the same 30 m
 If requested, it can prompt a new decision when control returns. Neither overlap nor time spent advancing the
 simulator should be billed twice.
 
-`NONE` permits same-time answers. Keep `SERVER` separate from the WALL rule. [Its motivation](https://github.com/Positronic-Robotics/positronic/pull/1411)
+`ZERO` permits same-time answers. Keep `SERVER` separate from the WALL rule. [Its motivation](https://github.com/Positronic-Robotics/positronic/pull/1411)
 is to exclude competition from other evaluation sessions. That does not settle how to charge two dependent
 calls from the **same** session, or client work around a server call.
 
@@ -454,8 +454,8 @@ Keep changes to the public API separate from changes to measured latency.
    server identity when cleanup fails. Keep published deployment settings at the client/server boundary.
 4. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
    charge the whole outer call. Test overlap, missed deadlines and environment termination with controlled clocks.
-5. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Replace global
-   `has_ready_answers()` checks with each child's declared interests. Test waits through delegated runs.
+5. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Test waits
+   through delegated runs.
 6. **Execution.** [Bind submission to `Async`](#how-async-finds-the-executor). Adapt ordinary functions to
    processors so the scheduler can prepare its child and see its signature across the worker boundary.
    Test ordering, admission, cancellation and draining. Keep remote requests in flight during a prediction:

@@ -291,12 +291,44 @@ def test_an_arm_that_starts_near_the_base_axis_reaches_targets_away_from_it():
         assert np.linalg.norm(servo.fk(outputs[-1].q).translation - target.translation) < 1e-3
 
 
-def test_past_a_reach_wider_than_the_arm_the_arm_keeps_the_grip_and_gives_up_the_point():
+def test_past_a_reach_wider_than_the_arm_the_arm_rests_near_the_nearest_point_that_it_passed():
     servo = _servo(reach=dataclasses.replace(REACH, radius_m=0.65))  # the arm stretches to 0.55 m
     target = geom.Transform3D(np.array([1.2, 0.0, 0.2]), servo.fk(START).rotation)
     outputs = _stream(servo, target, 3.0)
-    end = servo.fk(outputs[-1].q)
-    assert (end.rotation.inv * target.rotation).angle < np.radians(5.0)
+    gaps = [np.linalg.norm(servo.fk(o.q).translation - target.translation) for o in outputs]
+    assert np.max(np.abs(outputs[-1].dq)) < 1e-3
+    assert gaps[-1] < min(gaps) + 0.01
+
+
+@pytest.mark.parametrize('stream_goes_on', [True, False])
+@pytest.mark.parametrize('past_m', [0.002, 0.02, 0.1])
+def test_a_target_that_passes_the_reach_with_a_joint_at_its_limit_does_not_send_the_tool_away_from_it(
+    past_m: float, stream_goes_on: bool
+):
+    servo = _servo(joint_range=(3, -3.0, START[3]))
+    start = servo.fk(START)
+    tilted = start.rotation * geom.Rotation.from_rotvec(np.array([0.0, -0.6, 0.0]))  # joint 4 cannot tilt so far
+    wrist = start.translation - tilted.as_rotation_matrix @ REACH.wrist_offset - REACH.center
+    ray = wrist / np.linalg.norm(wrist)
+
+    def target(radius_m: float) -> geom.Transform3D:
+        wrist_at = REACH.center + radius_m * ray
+        return geom.Transform3D(wrist_at + tilted.as_rotation_matrix @ REACH.wrist_offset, tilted)
+
+    servo.start(START, 0.0)
+    now, gaps, limits = 0.0, [], []
+    radii = np.append(np.linspace(np.linalg.norm(wrist), REACH.radius_m - 0.001, 200), [REACH.radius_m - 0.001] * 100)
+    for i, radius_m in enumerate(np.append(radii, [REACH.radius_m + past_m] * 200)):
+        now += TICK_S
+        if stream_goes_on or i <= len(radii):  # a stream that stops sends one target past the reach
+            servo.aim(target(radius_m), now)
+        out = servo.step(now)
+        servo.record_sent(out.q, out, now)
+        gaps.append(np.linalg.norm(servo.fk(out.q).translation - target(REACH.radius_m).translation))
+        limits.append(out.limits)
+    assert limits[len(radii) - 1] & Limit.JOINT_LIMIT and not limits[len(radii) - 1] & Limit.OUT_OF_REACH
+    assert limits[len(radii)] & Limit.OUT_OF_REACH
+    assert max(gaps[len(radii) :]) < gaps[len(radii) - 1] + 0.005
 
 
 def test_the_target_of_an_ik_step_leads_the_ik_state_by_the_cap_at_most():

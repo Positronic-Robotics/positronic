@@ -9,7 +9,7 @@ from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition
 from positronic.eval import InferenceCharge
 from positronic.keys import ROBOT_COMMAND, TARGET_GRIP
 from positronic.policy import control
-from positronic.policy.base import Capabilities, Policy, PolicyEnd, Step
+from positronic.policy.base import At, Capabilities, Policy, PolicyEnd, Step
 from positronic.policy.blend import mix
 from positronic.policy.dagger import Blend
 from positronic.policy.executor import Executor
@@ -101,7 +101,7 @@ class Script(Policy):
 
 @pytest.fixture
 def runtime():
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         yield runtime
 
 
@@ -111,12 +111,12 @@ def record(source, uses, weight, **shadow):
 
 
 def test_blend_mixes_while_the_manager_sends_commands_and_gives_the_base_alone_otherwise(runtime):
-    base = Script(Step({TARGET_GRIP: 0.0}, 10), Step({TARGET_GRIP: 0.2}, 10), Step({TARGET_GRIP: 0.4}, 10))
-    manager = Script(Step({}, 10), Step({TARGET_GRIP: 1.0}, 10), Step({}, 10))
+    base = Script(Step({TARGET_GRIP: 0.0}, At(10)), Step({TARGET_GRIP: 0.2}, At(10)), Step({TARGET_GRIP: 0.4}, At(10)))
+    manager = Script(Step({}, At(10)), Step({TARGET_GRIP: 1.0}, At(10)), Step({}, At(10)))
     with closing(start_policy(runtime, Blend(base, manager, weight=0.25))) as run:
-        assert run.send({}) == Step({TARGET_GRIP: 0.0}, 10, record('base', ['base'], 0.0))
+        assert run.send({}) == Step({TARGET_GRIP: 0.0}, At(10), record('base', ['base'], 0.0))
         mixed = run.send({})
-        assert run.send({}) == Step({TARGET_GRIP: 0.4}, 10, record('base', ['base'], 0.0))
+        assert run.send({}) == Step({TARGET_GRIP: 0.4}, At(10), record('base', ['base'], 0.0))
     assert mixed.commands[TARGET_GRIP] == pytest.approx(0.4)
     assert mixed.outputs == record(
         'mix', ['base', 'manager'], 0.25, **{f'base.{TARGET_GRIP}': 0.2, f'manager.{TARGET_GRIP}': 1.0}
@@ -124,8 +124,8 @@ def test_blend_mixes_while_the_manager_sends_commands_and_gives_the_base_alone_o
 
 
 def test_blend_takes_the_weight_of_each_mixed_step_from_the_base_s_step(runtime):
-    base = Script(*(Step({TARGET_GRIP: 0.0}, 10, {'doubt': d}) for d in (0.5, 0.25, 1.0)))
-    manager = Script(Step({}, 10), Step({TARGET_GRIP: 1.0}, 10), Step({TARGET_GRIP: 1.0}, 10))
+    base = Script(*(Step({TARGET_GRIP: 0.0}, At(10), {'doubt': d}) for d in (0.5, 0.25, 1.0)))
+    manager = Script(Step({}, At(10)), Step({TARGET_GRIP: 1.0}, At(10)), Step({TARGET_GRIP: 1.0}, At(10)))
     with closing(start_policy(runtime, Blend(base, manager, weight=lambda step: step.outputs['doubt']))) as run:
         steps = [run.send({}) for _ in range(3)]
     assert [step.outputs[control.CONTROL_WEIGHT] for step in steps] == [0.0, 0.25, 1.0]
@@ -134,29 +134,29 @@ def test_blend_takes_the_weight_of_each_mixed_step_from_the_base_s_step(runtime)
 
 
 def test_blend_refuses_a_weight_from_the_base_s_step_outside_zero_to_one(runtime):
-    manager = Script(Step({TARGET_GRIP: 1.0}, 10))
+    manager = Script(Step({TARGET_GRIP: 1.0}, At(10)))
     with closing(
-        start_policy(runtime, Blend(Script(Step({TARGET_GRIP: 0.0}, 10)), manager, weight=lambda _: 1.5))
+        start_policy(runtime, Blend(Script(Step({TARGET_GRIP: 0.0}, At(10))), manager, weight=lambda _: 1.5))
     ) as run:
         with pytest.raises(ValueError, match='not in'):
             run.send({})
 
 
 def test_after_the_base_ends_the_manager_drives_alone_until_it_sends_no_commands(runtime):
-    base = Script(Step({TARGET_GRIP: 0.0}, 10), PolicyEnd.COMPLETE)
-    manager = Script(Step({TARGET_GRIP: 1.0}, 10), Step({TARGET_GRIP: 0.8}, 10), Step({}, 10))
+    base = Script(Step({TARGET_GRIP: 0.0}, At(10)), PolicyEnd.COMPLETE)
+    manager = Script(Step({TARGET_GRIP: 1.0}, At(10)), Step({TARGET_GRIP: 0.8}, At(10)), Step({}, At(10)))
     with closing(start_policy(runtime, Blend(base, manager))) as run:
         run.send({})
-        assert run.send({}) == Step({TARGET_GRIP: 0.8}, 10, {SOURCE: 'manager'})
-        assert run.send({}) == Step({}, 0, {SOURCE: 'base'})
+        assert run.send({}) == Step({TARGET_GRIP: 0.8}, At(10), {SOURCE: 'manager'})
+        assert run.send({}) == Step({}, At(0), {SOURCE: 'base'})
         with pytest.raises(StopIteration) as stop:
             run.send({})
     assert stop.value.value is PolicyEnd.COMPLETE
 
 
 def test_blend_refuses_a_delta_on_the_first_step_while_the_manager_sends_no_commands(runtime):
-    base = Script(Step({ROBOT_COMMAND: JointDelta(np.array([0.1]))}, 10))
-    with closing(start_policy(runtime, Blend(base, Script(Step({}, 10))))) as run:
+    base = Script(Step({ROBOT_COMMAND: JointDelta(np.array([0.1]))}, At(10)))
+    with closing(start_policy(runtime, Blend(base, Script(Step({}, At(10)))))) as run:
         with pytest.raises(ValueError, match='delta'):
             run.send({})
 

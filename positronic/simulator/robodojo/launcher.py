@@ -68,12 +68,15 @@ def _install(src: Path) -> Path:
     # side.
     isaaclab_dir = Path('third_party') / 'IsaacLab'
     curobo_dir = Path('third_party') / 'curobo'
-    # RoboDojo installs on Python 3.11.
-    robodojo_python = '3.11'
+    # Isaac Sim 6.0 has wheels for Python 3.12 only.
+    robodojo_python = '3.12'
     torch = ('torch', 'torchvision', 'torchaudio')
     torch_index = 'https://download.pytorch.org/whl/cu128'
     isaacsim = 'isaacsim[all,extscache]'
     nvidia_index = 'https://pypi.nvidia.com'
+    # Each of the two indexes also holds old versions of packages that are pinned to a version from PyPI. By default uv
+    # takes a package from the first index that has it, and finds no such version there.
+    any_index = ('--index-strategy', 'unsafe-best-match')
     # RoboDojo's own requirements, the packages its install script adds, and what ``server`` and ``protocol`` import.
     requirements = Path('scripts') / 'requirements.txt'
     base_deps = ('opencv-python-headless', 'pillow', 'matplotlib', 'scipy', 'scikit-learn', 'msgpack', 'websockets')
@@ -90,13 +93,14 @@ def _install(src: Path) -> Path:
         ['git', '-C', str(src), 'submodule', 'update', '--init', '--force', str(isaaclab_dir), str(curobo_dir)],
         check=True,
     )
-    venv = src / '.venv'
+    # The name holds the Isaac Sim version: ``ensure_venv`` keeps a venv that exists, on whichever Python it has.
+    venv = src / '.venv-isaac60'
     python = ensure_venv(venv, robodojo_python)
     # uv reads the settings of the project in its working directory, so every install runs in the checkout.
     pins = ['-c', str(_ROBODOJO_CONSTRAINTS), '--override', str(_ROBODOJO_OVERRIDES)]
     install = partial(uv_pip_install, venv, cwd=src)
-    install([*pins, *torch, '--index-url', torch_index])
-    install([*pins, isaacsim, '--extra-index-url', nvidia_index])
+    install([*pins, *torch, '--extra-index-url', torch_index, *any_index])
+    install([*pins, isaacsim, '--extra-index-url', nvidia_index, *any_index])
     install([*pins, '-r', str(requirements), *base_deps, *build_deps])
     # Isaac Lab's own installer installs each package of its ``source`` directory, editable.
     isaaclab = sorted(setup.parent for setup in (src / isaaclab_dir / 'source').glob('*/setup.py'))

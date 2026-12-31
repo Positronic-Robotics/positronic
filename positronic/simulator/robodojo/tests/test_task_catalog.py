@@ -114,10 +114,20 @@ def test_a_random_task_is_in_the_dimension_of_its_base_task(root: Path):
     assert record[keys.RECORD_DIMENSION] == 'generalization'
 
 
-def test_a_task_that_builds_its_text_from_the_layout_lists_no_text(root: Path):
+def test_a_task_that_builds_its_text_from_the_layout_lists_a_general_text(root: Path):
     (record,) = task_catalog.tasks(root, {keys.SELECT_TASK: 'stack_blocks_by_language'})
 
-    assert record[protocol.TASK_INSTRUCTION] == ''
+    assert (
+        record[protocol.TASK_INSTRUCTION] == 'Stack the blocks in the order of their colors, then reset the robot arm.'
+    )
+
+
+def test_a_task_with_no_text_before_a_reset_and_no_general_text_is_refused(root: Path):
+    tasks = root / 'task' / 'RoboDojo' / 'tasks'
+    (tasks / 'sort_by_language.py').write_text((tasks / 'stack_blocks_by_language.py').read_text())
+
+    with pytest.raises(ValueError, match='sort_by_language.py states no text'):
+        task_catalog.tasks(root, {})
 
 
 def test_a_selection_names_tasks_in_its_own_order(root: Path):
@@ -152,8 +162,12 @@ def test_a_task_whose_step_limit_is_no_integer_is_refused(root: Path):
         class make_coffee:
             def __init__(self, limit):
                 self.step_lim = limit
+
+            def gen_instruction(self, env_idx):
+                templates = ["Make coffee."]
+                return templates
         """)
     )
 
-    with pytest.raises(ValueError, match='step_lim'):
+    with pytest.raises(ValueError, match='sets step_lim to'):
         task_catalog.tasks(root, {})

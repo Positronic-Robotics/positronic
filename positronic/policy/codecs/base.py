@@ -72,7 +72,7 @@ class Codec(Processor[Obs, Any]):
     def _decode_result(self, result: Any) -> Any:
         try:
             if isinstance(result, Step):
-                return Step(self.decode(dict(result.commands)), result.resume_at_ns, outputs=result.outputs)
+                return Step(self.decode(dict(result.commands)), result.wake, outputs=result.outputs)
             return self.decode(result)
         except PolicyCommandError:
             raise

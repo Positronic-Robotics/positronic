@@ -3,7 +3,7 @@
 import runpy
 from pathlib import Path
 
-from positronic.policy.base import Step
+from positronic.policy.base import At, Step
 from positronic.policy.control import CONTROL_HELP, CONTROL_HELP_ANSWER, CONTROL_SOURCE, NO_SOURCE
 from positronic.policy.dagger import BASE, MANAGER
 from positronic.policy.help import Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult
@@ -18,16 +18,16 @@ def test_the_rig_holds_while_each_request_waits_also_at_a_late_press_and_the_rec
     answered = HelpResult(request=APPROVE, outcome=HelpOutcome.ANSWERED, answer=HelpAnswer.YES, n=1)
     handed_back = HelpResult(request=TAKEOVER, outcome=HelpOutcome.HANDED_BACK, n=2)
     assert steps == [
-        Step({'joint': 0.0}, 10, {CONTROL_SOURCE: BASE}),
-        Step({}, 10, {CONTROL_SOURCE: NO_SOURCE, CONTROL_HELP: APPROVE.model_dump_json()}),
-        Step({}, 10, {CONTROL_SOURCE: BASE, CONTROL_HELP_ANSWER: answered.model_dump_json()}),
-        Step({'joint': 0.5}, 10, {CONTROL_SOURCE: BASE}),
-        Step({}, 10, {CONTROL_SOURCE: NO_SOURCE, CONTROL_HELP: TAKEOVER.model_dump_json()}),
-        Step({}, 10, {CONTROL_SOURCE: NO_SOURCE}),
-        Step({'joint': 1.1}, 10, {CONTROL_SOURCE: MANAGER}),
-        Step({'joint': 1.2}, 10, {CONTROL_SOURCE: MANAGER}),
-        Step({}, 10, {CONTROL_SOURCE: BASE, CONTROL_HELP_ANSWER: handed_back.model_dump_json()}),
-        Step({'joint': 0.9}, 10, {CONTROL_SOURCE: BASE}),
+        Step({'joint': 0.0}, At(10), {CONTROL_SOURCE: BASE}),
+        Step({}, At(10), {CONTROL_SOURCE: NO_SOURCE, CONTROL_HELP: APPROVE.model_dump_json()}),
+        Step({}, At(10), {CONTROL_SOURCE: BASE, CONTROL_HELP_ANSWER: answered.model_dump_json()}),
+        Step({'joint': 0.5}, At(10), {CONTROL_SOURCE: BASE}),
+        Step({}, At(10), {CONTROL_SOURCE: NO_SOURCE, CONTROL_HELP: TAKEOVER.model_dump_json()}),
+        Step({}, At(10), {CONTROL_SOURCE: NO_SOURCE}),
+        Step({'joint': 1.1}, At(10), {CONTROL_SOURCE: MANAGER}),
+        Step({'joint': 1.2}, At(10), {CONTROL_SOURCE: MANAGER}),
+        Step({}, At(10), {CONTROL_SOURCE: BASE, CONTROL_HELP_ANSWER: handed_back.model_dump_json()}),
+        Step({'joint': 0.9}, At(10), {CONTROL_SOURCE: BASE}),
     ]
     assert capsys.readouterr().out.splitlines() == [
         "step 1: base {'joint': 0.0}",
