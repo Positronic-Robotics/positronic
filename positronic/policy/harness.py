@@ -1062,14 +1062,14 @@ class Harness(pimm.ControlSystem):
         *,
         wake_on_answer: bool,
         deadline_ns: int | None = None,
+        already_yielded: bool = False,
     ) -> pimm.Run[pimm.Message[dict] | None]:
         """Only the next tick can wake on an answer or verdict. With no observation, retry on the first wake."""
         now_ns = self._now_ns()
         sample_at_ns = now_ns + self._recording_period_ns
         target_ns = until_ns if until_ns is not None else now_ns + round(POLL_PERIOD_SEC * 1e9)
-        if not self._embodiment.simulated and target_ns <= now_ns:
-            # Even a perpetually overdue policy must give the device loops a turn.
-            yield pimm.Sleep(1e-9)
+        if not already_yielded and target_ns <= now_ns:
+            yield pimm.Sleep(0)
         if deadline_ns is not None:
             target_ns = min(target_ns, deadline_ns)
         while not should_stop.value and self._ending_fault is None:
@@ -1149,14 +1149,19 @@ class Harness(pimm.ControlSystem):
             if ended is None:
                 self._drain_log(log, LOG_DRAIN_BUDGET_NS)
                 done = yield from self._wait_until(
-                    should_stop, runtime, due_ns, wake_on_answer=True, deadline_ns=deadline_ns
+                    should_stop,
+                    runtime,
+                    due_ns,
+                    wake_on_answer=True,
+                    deadline_ns=deadline_ns,
+                    already_yielded=ready_ns is not None,
                 )
                 now_ns = self._now_ns()
             else:
                 now_ns = self._now_ns()
                 if ready_ns is None:
                     # Give the environment its turn to publish a verdict in the same iteration.
-                    yield self._yield(1e-9)
+                    yield self._yield(0)
                 done = pimm.read_updated(self.done)
             if call := next(self.perform_task.incoming(), None):
                 call.set_exception(RuntimeError('An episode is already running'))

@@ -1211,9 +1211,10 @@ def test_an_unread_completion_does_not_wake_again_on_later_ticks():
         assert calls == [0, 0, 10_000_000]
 
 
-def test_overdue_real_decisions_give_other_loops_a_turn(episode_harness: SimpleNamespace):
+@pytest.mark.parametrize('simulated', [False, True])
+def test_overdue_decisions_give_other_loops_a_turn(episode_harness: SimpleNamespace, simulated: bool):
     h = episode_harness
-    h.embodiment.simulated = False
+    h.embodiment.simulated = simulated
     seen = []
 
     class Slow(Policy):
@@ -1229,8 +1230,7 @@ def test_overdue_real_decisions_give_other_loops_a_turn(episode_harness: SimpleN
     h.caller(Rollout(Task('move', 0.03), Slow(), None))
     wake = next(h.loop)
     assert seen == [1]
-    assert isinstance(wake, pimm.Sleep) and wake.seconds > 0
-    h.world.clock.advance_to_ns(h.world.clock.now_ns() + round(wake.seconds * 1e9))
+    assert wake == pimm.Sleep(0)
     h.observation.emit(2)
     next(h.loop)
     assert seen == [1, 2]
