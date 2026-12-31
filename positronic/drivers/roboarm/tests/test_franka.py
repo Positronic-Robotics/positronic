@@ -33,7 +33,8 @@ from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.utils import MoveAbandoned, Moves, MoveStatus, RecoveryOutcome, RecoveryStep
 from positronic.eval import Embodiment, Task
 from positronic.eval import keys as eval_keys
-from positronic.policy import Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy import Policy, PolicyEnd, PolicyGenerator, Runtime, Step
+from positronic.policy.base import Capabilities, Signature
 from positronic.policy.harness import Harness, Rollout
 from positronic.policy.keys import OBS
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
@@ -897,11 +898,9 @@ def test_droid_records_each_joint_request_at_its_command_time_outside_policy_inp
         def __init__(self, *moves: command.CommandType):
             self.moves = moves
 
-        def meta(self) -> dict[str, Any]:
-            return models.ee_frames_entry({keys.TARGET_EE_POSE: models.EEFrame(site=GRIPPER_SITE)})
-
-        def run(self, runtime: Runtime) -> PolicyRun:
-            observation = yield
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            frames = {keys.TARGET_EE_POSE: models.EEFrame(site=GRIPPER_SITE)}
+            observation = yield Signature(optional=capabilities.observations, ee_frames=frames)
             for request in self.moves:
                 assert REQUESTED_JOINTS not in observation
                 observation = yield Step({keys.ROBOT_COMMAND: request}, observation[OBS.TIME_NS] + 20_000_000)

@@ -149,7 +149,7 @@ wait for live video before trying again. If the arm follows your hand, you can s
 You need a live prompt to resume. You can always hold the stick to give up.
 
 The headset shows who controls the arm. The rig can hold a command at a switch.
-During a pause, the manager keeps sending the fixed target and marks the steps with `policy.manager.hold`.
+During a pause, the manager keeps sending the fixed target and records `policy.log.manager.hold` as true.
 The DAgger reader skips those steps when it extracts corrections. Use the same build for the service,
 the console and the scripted headset. Reload the page after an update. Services without pause support
 return control to the model on **A**. Rig clients through 0.4.20 drop the hold mark.
@@ -175,7 +175,7 @@ On PlayStation VR2 they are Cross, Circle and the right stick.
 1. Press Confirm for Ready. The model starts.
 2. Hold the clutch to take over. The model stops and each arm holds its target. Each leader travels by its motors
    to the joints of its arm, at most 0.5 rad/s and 1 rad/s² at each joint. Keep hands off the leaders until
-   they arrive. The record marks these steps with `policy.manager.hold`. Each leader then goes free and its
+   they arrive. The record marks this wait with `policy.log.manager.hold`. Each leader then goes free and its
    arm follows it.
 3. Release the clutch to hold the arms again. Hold the clutch again to drive.
 4. Tap Confirm to return the arms to the model on release. The same tap and hold times apply as above.
@@ -202,6 +202,20 @@ The window must have the focus. Losing focus cancels a tap or hold. The page sen
 When no keys come in the silence limit, for example from a closed page, the clutch key goes off and the arms stop. A
 new press of Space turns the clutch on again. Wait for the window to offer the countdown before restarting.
 A press to release the clutch cannot start a new countdown after handback.
+
+### The headset and leader arms in one service
+
+Run `positronic teleop` with the headset, `--leaders` and `--input_per_session=True`. Each session then picks its input
+with the session parameter `teleop_input`: `HEADSET` or `LEADERS`. A session that names none uses the headset. The
+leaders take the controls from `--pedal`, or with no pedal, from the keys of the window. In a trial, only the samples
+of its input count. So a pedal press does nothing in a headset trial, and a headset press does nothing in a leader
+trial. The contact buzz acts only in a headset trial.
+
+The service opens the leaders for the first leader session, also for a warm-up session. A headset session never waits
+for them. The service drives each leader to rest by its motors, then sets it idle and closes it, when a headset session
+starts, when no leader session comes for 5 minutes, and when the service stops. A leader that is not at rest keeps the
+leaders open, so that it does not fall, until the next of these. Keep the hands off the leaders while they travel to
+rest. A service with leaders and no headset opens them when it starts, and drives them to rest when it stops.
 
 ### Record operator terms
 
@@ -235,11 +249,11 @@ cause, for example `Control off: connection lost (A: on)`. Control stays off whe
 A or X. The service logs each change of the phase and of control, with its cause. The window and the phone page show
 "Control on" while control of at least one arm is on.
 
-The phone is one controller, so a phone drives only a one-arm session. In a takeover, use pose tracking.
-The screen shows **Take over**, **Pause** or **Resume**. Use **Tap for model** to hand back,
+A phone drives one arm with pose tracking or [touch controls](#touch-controls-on-a-phone).
+In a pose-tracking takeover the screen shows **Take over**, **Pause** or **Resume**. Use **Tap for model** to hand back,
 or hold it for the time shown to complete the task. A cancelled handback gesture stops the attempt.
 For a leader takeover, the phone acts as the pedal. Hold the clutch to drive and keep hands off during alignment.
-Touch mode cannot take over. In a one-arm session, the left controller drives no arm.
+In a one-arm session, the left controller drives no arm.
 
 In an ordinary trial, the phone shows the phase above its buttons. It colours Control green while control is on and grey while it is
 off. The B button is labelled with what it does: Ready, or Complete while the trial runs. It pulses orange while the
@@ -276,26 +290,30 @@ only the user at the screen has the sound output.
 
 ### Touch controls on a phone
 
-Use touch for ordinary single-arm teleoperation with a clutch and a camera.
-Touch cannot drive DAgger, leader arms or a session in UMI mode. The browser needs WebRTC and video frame callbacks.
-Open the phone URL with its pairing key. Tap **Use touch controls**, then **Ready** when the trial starts.
+Touch needs one arm, a clutch, a camera and a browser with WebRTC and video frame callbacks.
+Open the phone URL with its pairing key. Tap **Use touch controls**, then **Ready** to start the trial.
+A model may start moving the robot at Ready. The phone shows whether **you** have control.
 
-1. Wait for a new camera image and the gripper reading. Tap **Start control**.
-2. Drag on the pad to move across the work surface. Release to stop. Hold **Up** or **Down** to change height.
-3. Use **Open grip**, **Close grip** or the slider. You can move and adjust the grip together.
-4. Tap a camera name to change the view. Wait for new frames, then tap **Start control** again.
+1. Wait for live video and the gripper reading. Tap **Take control**.
+2. Drag on the pad to move across the work surface. Release the pad to stop steering. Hold **Up** or **Down**
+   to change height. Use **Open grip**, **Close grip** or the slider. You can steer and change the grip together.
+3. **Pause** holds the measured arm pose and last grip command. You still have control. **Resume** starts from
+   the current pose. Press the motion controls again to move.
+4. **Release control** stops sending commands, even while paused. In standalone teleop the robot keeps its last
+   target. In DAgger the model can move immediately. Tap **Take control** to drive again.
+5. Hold **Complete** or **Give up** to end the trial. During approval requests see [Help requests](#help-requests).
 
 For tilt steering, tap **Enable phone tilt** if shown. Allow motion access. Your browser can require trusted HTTPS.
 At a comfortable angle, press and hold **Hold to tilt phone**. Tilt from that angle to move. Release to stop.
 If the phone has no recent angle, release the button, move the phone slightly and hold again.
 Both steering methods keep the gripper orientation fixed.
 
-Touch control pauses when the page loses focus, the connection stalls or the video stops updating for 0.75 s.
-Delayed touch samples also release the arm and grip, even if samples continue to arrive.
-If only the video stops, wait for control to turn off. Hold **Give up** for 1 s to end the trial.
-Wait for live video and tap **Start control** to resume. Reload the page to switch back to pose tracking.
-The robot waits for each touch reply up to the service silence limit. If that connection drops, start a new trial.
-The phone integrates motion while Control is on. It cannot wait in the background as a DAgger manager.
+A camera switch or a video stall of 0.75 s pauses your movements. Wait for fresh video before resuming.
+When you do not have control, losing video does not stop a model. Hold **Give up** to end the trial.
+Switching windows, losing tracking or dropping the connection ends the trial. A new trial needs Ready again.
+
+For DAgger with `SwitchHold`, keep `takeover=True` so the service receives the last grip command.
+The touch buttons work the same either way. Update the client and service together and reload the phone page.
 
 ### Control mode
 
@@ -350,7 +368,7 @@ the change of the force or the lag. Set the values on the rig.
 
 A run can make the teleop service a helper of a selector, for example the manager of `Dagger`. The base of the
 selector can then ask for help (see [the help doc](../policy/docs/help.md)). `HelpFields` in `protocol.py` is a codec of
-the client stack. It carries two fields:
+the client stack. It records the hold state and carries two help fields:
 
 | Field | Direction | Value |
 |---|---|---|
@@ -496,7 +514,7 @@ Conversion for training picks its own keys from the recording.
    For pose tracking, tap **ENTER VR** instead, allow the camera and motion sensors and hold the phone upright.
 4. For each trial:
    1. Tap **Ready**. For touch, wait for a new camera image and the gripper reading.
-   2. Tap **Start control** to use the [touch controls](#touch-controls-on-a-phone). Tap **Stop control** to pause.
+   2. Tap **Take control** to use the [touch controls](#touch-controls-on-a-phone). Tap **Pause** to hold.
       In pose tracking, tap **Control** and move the phone. Use the grip slider. Tap **Control** again to pause.
    3. Hold **Complete** for 1 s if you did the task. Otherwise hold **Give up** for 1 s.
    4. Wait for the simulation to reset before you tap **Ready** again.
@@ -718,8 +736,9 @@ tunnel. The machine of the run must reach the laptop on port 5007, for example o
 For training, use the episodes with `eval.policy_end = complete`.
 
 Each arm's command signals start when teleop first drives that arm. In ordinary teleop an arm with its
-clutch off receives no target. A paused takeover sends a fixed target with `policy.manager.hold` on every
-held step. Exclude those steps from corrections.
+clutch off receives no target. A pause keeps sending a fixed target. The client records `policy.log.hold`
+(`policy.log.manager.hold` in DAgger) as a lossless boolean on each reply. A true value excludes the step
+and all steps reusing that reply from corrections, until the next false value.
 
 ## View the recordings
 

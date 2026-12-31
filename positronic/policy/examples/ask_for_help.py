@@ -14,7 +14,7 @@ first step of the second request, as a frame reply that was on its way. It ends 
 from contextlib import closing
 
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.base import Capabilities, Policy, PolicyEnd, Step, prepare
 from positronic.policy.control import (
     CONTROL_HELP,
     CONTROL_HELP_ANSWER,
@@ -41,7 +41,7 @@ def results(obs) -> int:
 class Base(Policy):
     """Move, ask ``APPROVE``, move, ask ``TAKEOVER``, move. Repeat each request until its result arrives."""
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         obs = yield Step({'joint': 0.0}, 10)
         for n, (request, joint) in enumerate(((APPROVE, 0.5), (TAKEOVER, 0.9)), start=1):
@@ -55,7 +55,7 @@ class Person(Policy):
     """Press yes on an ``approve`` request. On a ``takeover`` request, press yes for the first request late, then drive
     two steps and hand back."""
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs, driven, late = (yield), 0, False
         while True:
             field = FRAME.encode(dict(obs)).get(CONTROL_WAITING_HELP)
@@ -73,12 +73,11 @@ class Person(Policy):
                 obs = yield Step({}, 10)
 
 
-def main() -> list[Step | None]:
+def main() -> list[Step]:
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
-        with closing(runtime.start(Dagger(Base(), Person()))) as run:
-            steps = [run.send(runtime.start_tick(None)) for _ in range(10)]
+        with prepare(Dagger(Base(), Person()).run(runtime, Capabilities())) as run:
+            steps = [run.send(runtime.start_resumption()) for _ in range(10)]
     for i, step in enumerate(steps, start=1):
-        assert step is not None
         record = ''
         if CONTROL_HELP in step.outputs:
             record = f' | asks {Help.model_validate_json(step.outputs[CONTROL_HELP]).kind}'

@@ -59,7 +59,8 @@ from positronic.dataset.vector import SimpleSignalWriter
 from positronic.dataset.video import LibavEncoder
 from positronic.eval import Embodiment, Eval, InferenceCharge, Task, rig_config_meta
 from positronic.eval import keys as eval_keys
-from positronic.policy import Policy, PolicyRun, Runtime, Step
+from positronic.policy import Policy, PolicyGenerator, Runtime, Step
+from positronic.policy.base import Capabilities
 from positronic.policy.harness import Rollout
 from positronic.policy.keys import OBS
 from positronic.simulator.env_server.telemetry import ENV_TELEMETRY_DIR
@@ -83,7 +84,7 @@ def test_timed_sweep_rejects_real_embodiment(tmp_path):
 class _IdlePolicy(Policy):
     """A policy that asks for regular calls without emitting commands."""
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         obs = yield
         while True:
             obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)

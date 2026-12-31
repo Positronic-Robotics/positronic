@@ -1,5 +1,6 @@
 import json
 from typing import cast
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -15,7 +16,9 @@ from positronic.dataset.vector import RECORDED_TIME
 from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm.command import CartesianPosition
 from positronic.geom import Rotation
+from positronic.policy import Sample, Step
 from positronic.policy import keys as policy_keys
+from positronic.policy.base import Capabilities, Processor, Runtime, prepare
 from positronic.policy.codecs import ACTION, LEROBOT_FEATURES, AbsolutePositionAction, Codec
 from positronic.policy.codecs.observation import (
     ChangesOnly,
@@ -23,10 +26,44 @@ from positronic.policy.codecs.observation import (
     RenameObservationFields,
     SelectObservationFields,
     StateObservationCodec,
+    UnpackSamples,
     bimanual_joints_state,
 )
 from positronic.policy.compatibility import ObservationCodecV1
 from positronic.policy.spec import from_spec
+from positronic.utils.lazy import LazyDict
+
+
+def test_select_map_and_unpack_preserve_sample_times_until_unpacking():
+    original = Sample('42', 15, None)
+    selected = SelectObservationFields({'reading': 'sensor'}).encode({'sensor': original})
+    reading = selected['reading'].map(int)
+    assert reading == Sample(42, 15, None)
+    assert original.value == '42'
+    assert UnpackSamples().encode({'reading': reading, 'task': 'move'}) == {'reading': 42, 'task': 'move'}
+
+
+def test_unpack_samples_around_a_run_reads_only_requested_fields_and_preserves_steps():
+    step = Step({'move': 1}, 42, outputs={'state': 'ready'})
+    image = Mock(return_value=Sample(np.array([1]), 15, 23))
+
+    class Child(Processor):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            obs = yield
+            assert 'image' in obs
+            assert set(obs) == {'image', 'position'}
+            assert obs['position'] == 7
+            yield step
+            return 'finished'
+
+    with prepare(
+        UnpackSamples().run(Mock(spec=Runtime), Capabilities(frozenset({'position', 'image'})), Child())
+    ) as run:
+        assert run.send(LazyDict({'position': Sample(7, None, 19)}, {'image': image})) == step
+        with pytest.raises(StopIteration) as end:
+            run.send({})
+        assert end.value.value == 'finished'
+    image.assert_not_called()
 
 
 def test_changes_only_uses_python_equality_by_default():
@@ -161,7 +198,7 @@ def test_observation_v1_keeps_images_state_prompt_and_training(version, task):
     assert training['task'] == (task or '')
     np.testing.assert_array_equal(training['state'].values()[0], encoded['state'], strict=True)
     np.testing.assert_array_equal(training['image'].values()[0], encoded['image'], strict=True)
-    assert codec.meta == {}
+    assert codec.meta() == {}
     assert codec.training_encoder.meta == {
         LEROBOT_FEATURES: {
             'state': {'shape': (3,), 'dtype': 'float32', 'names': ['q', 'grip']},
@@ -379,7 +416,7 @@ def test_observation_packing_preserves_training_and_native_results():
 
     assert codec.training_encoder(episode) is episode
     assert codec.decode(result) is result
-    assert codec.meta == {}
+    assert codec.meta() == {}
 
 
 def test_observation_renaming_uses_literal_keys_and_preserves_values():

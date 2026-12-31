@@ -18,11 +18,10 @@ from urllib.parse import urlencode
 from positronic_model_server.serialization import DEFAULT_JPEG_QUALITY, check_int_range
 from positronic_model_server.spec import NAME, VERSION
 
-from positronic import geom, keys
-from positronic.policy.base import Obs
+from positronic import geom, keys, telemetry
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import Codec
 from positronic.policy.control import CONTROL_WAITING_HELP
-from positronic.policy.dagger import HOLD
 from positronic.policy.keys import ANSWER
 from positronic.utils import check_finite_positive, check_positive_int
 
@@ -41,21 +40,30 @@ JOINTS = 'joints'
 EE_WRENCH = 'ee_wrench'
 # The `RobotStatus` value of each arm, named by `keys.arm_channel`.
 STATUS = 'status'
+# True in a frame reply when the operator holds a fixed target rather than demonstrating a correction.
+HOLD = 'hold'
 # SessionParams.to_json records this field under the server's effective parameters.
 TAKEOVER = 'takeover'
 
 
 class HelpFields(Codec):
-    """Put the help request that waits in the frame request, and the answer press and the hold mark of a frame element
-    in the commands. A run with no selector sends no request, and a frame element with no press gives no answer."""
+    """Send the waiting help request, return answer presses and record the hold state of each reply."""
 
     WIRE_NAME = 'teleop_help_fields'
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return Capabilities(parent.observations.intersection({CONTROL_WAITING_HELP}))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        required = child.required if child is not None else ()
+        return Signature(required, optional=(CONTROL_WAITING_HELP,))
 
     def encode(self, data: Obs) -> dict:
         return {CONTROL_WAITING_HELP: data[CONTROL_WAITING_HELP]} if CONTROL_WAITING_HELP in data else {}
 
     def _decode_single(self, data: dict) -> dict:
-        return {field: data[field] for field in (ANSWER, HOLD) if field in data}
+        telemetry.append(HOLD, data.get(HOLD, False), lossless=True)
+        return {ANSWER: data[ANSWER]} if ANSWER in data else {}
 
     def to_spec(self) -> dict[str, Any]:
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}

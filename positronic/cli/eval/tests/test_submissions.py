@@ -1091,7 +1091,7 @@ def test_download_of_a_plan_that_runs_gets_its_recordings_so_far_and_says_that_m
     assert [page.url.params['partial'] for page in _artifact_requests(platform)] == ['true', 'true']
     assert capsys.readouterr().out.splitlines() == [
         f'{tmp_path}: 2 downloaded, 0 already there',
-        'These files are not complete: the run had not finished. Run the command again to get the rest.',
+        'These files are not complete: more can come. Run the command again to get the rest.',
     ]
 
 

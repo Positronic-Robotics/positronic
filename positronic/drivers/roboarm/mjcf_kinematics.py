@@ -10,7 +10,7 @@ import numpy as np
 
 from positronic import geom
 
-from .dls import damped_step
+from .dls import Room, damped_step
 from .ik import run_to_end, site_pose_steps
 from .models import GRIPPER_SITE
 
@@ -94,13 +94,16 @@ class MjcfKinematics:
         lower: np.ndarray,
         upper: np.ndarray,
         iterations: int = FOLLOW_ITERATIONS,
+        room: Callable[[np.ndarray], Room | None] | None = None,
     ) -> np.ndarray:
         """The joints ``iterations`` damped least squares steps from ``seed`` toward ``target``, inside
         ``[lower, upper]``.
 
         A joint at a limit that a step pushes further is locked for that step, and the other joints take its share.
         An unreachable target gives the nearest pose these steps find. The steps never leave the posture of ``seed``
-        for another IK answer. A joint of ``seed`` past a limit does not go further and is not pushed back.
+        for another IK answer. A joint of ``seed`` past a limit does not go further and is not pushed back. ``room``
+        gives how far the parts of the arm at some joints may still come toward each other: they stop at their limit as
+        a joint does.
         """
         low, high = np.minimum(lower, seed), np.maximum(upper, seed)
         weight = np.array([1.0, 1.0, 1.0, FOLLOW_ROT_WEIGHT, FOLLOW_ROT_WEIGHT, FOLLOW_ROT_WEIGHT])
@@ -113,9 +116,12 @@ class MjcfKinematics:
             def pushed_past_a_limit(step: np.ndarray, q: np.ndarray = q) -> np.ndarray:
                 return ((q <= low) & (step < 0)) | ((q >= high) & (step > 0))
 
-            step = damped_step(
-                jacobian, error, FOLLOW_DAMPING, FOLLOW_SINGULAR, FOLLOW_MAX_STEP_RAD, pushed_past_a_limit
-            )
+            near = None if room is None else room(q)
+            damping = FOLLOW_DAMPING, FOLLOW_SINGULAR, FOLLOW_MAX_STEP_RAD
+            if near is None or not near.distances.size:
+                step = damped_step(jacobian, error, *damping, locked=pushed_past_a_limit)
+            else:
+                step = damped_step(jacobian, error, *damping, room=near.with_joint_range(q - low, high - q))
             q = np.clip(q + step, low, high)
         return q
 
@@ -125,9 +131,10 @@ class MjcfKinematics:
         turned = float(np.max(np.abs(np.asarray(after) - np.asarray(before))))
         if turned == 0.0:
             return np.inf
-        return (self._pose_error(target, before) - self._pose_error(target, after)) / turned
+        return (self.miss_m(target, before) - self.miss_m(target, after)) / turned
 
-    def _pose_error(self, target: geom.Transform3D, q: np.ndarray) -> float:
+    def miss_m(self, target: geom.Transform3D, q: np.ndarray) -> float:
+        """``miss`` as one number, in meters: a turn of 1 rad weighs as FOLLOW_ROT_WEIGHT m."""
         pos, rot = self.miss(target, q)
         return pos + FOLLOW_ROT_WEIGHT * rot
 
@@ -150,11 +157,12 @@ class MjcfKinematics:
         lower: np.ndarray,
         upper: np.ndarray,
         follows: int = REACH_FOLLOWS,
+        room: Callable[[np.ndarray], Room | None] | None = None,
     ) -> Generator[int, None, np.ndarray]:
         """``reach`` as steps: it yields FOLLOW_STEPS after each follow."""
         q = np.array(seed, dtype=np.float64)
         for _ in range(follows):
-            moved = self.follow(target, q, lower, upper)
+            moved = self.follow(target, q, lower, upper, room=room)
             yield FOLLOW_STEPS
             if float(np.max(np.abs(moved - q))) < REACH_STEP_RAD:
                 return moved

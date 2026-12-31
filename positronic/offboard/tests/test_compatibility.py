@@ -23,12 +23,13 @@ from positronic.offboard.server import PolicyServer
 from positronic.offboard.spec import PolicyDeployment
 from positronic.offboard.tests.conftest import StartServer
 from positronic.policy import PolicyEnd, spec
-from positronic.policy.base import Answer, Step
+from positronic.policy.base import Answer, Capabilities, Step, prepare
 from positronic.policy.codecs import Codec, PolicyCommandError, ResizeMode, TransformImages
 from positronic.policy.compatibility import PauseOnUnavailable
 from positronic.policy.executor import Executor
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
+from positronic.policy.tests.fakes import ScriptedPolicy
 from positronic.utils.versions import Deprecation, Version
 
 
@@ -36,32 +37,26 @@ from positronic.utils.versions import Deprecation, Version
 @pytest.mark.parametrize('channel', [keys.ROBOT_STATUS, 'robot_state.left.status', 'robot_state.right.status'])
 def test_unavailability_withholds_commands_and_resumes_on_recovery(controlled_runtime, status, channel):
     runtime, now, _ = controlled_runtime
-    inner = Mock(send=Mock(side_effect=lambda obs: Step(obs, 100_000_000)))
-    run = runtime.start(spec.from_spec(PauseOnUnavailable().to_spec()), inner)
-    try:
-        obs = {keys.ROBOT_STATUS: RobotStatus.AVAILABLE, channel: status, **runtime.start_tick(None)}
+    inner = ScriptedPolicy(send=Mock(side_effect=lambda obs: Step(obs, 100_000_000)))
+    policy = spec.from_spec(PauseOnUnavailable().to_spec())
+    assert isinstance(policy, PauseOnUnavailable)
+    with prepare(policy.run(runtime, Capabilities(), inner)) as run:
+        obs = {keys.ROBOT_STATUS: RobotStatus.AVAILABLE, channel: status, **runtime.start_resumption()}
         assert run.send(obs) == Step({}, now[0] + 1_000_000)
         inner.send.assert_not_called()
         obs[channel] = RobotStatus.AVAILABLE
         assert run.send(obs) == Step(obs, 100_000_000)
-        value = {'value': 1, **runtime.start_tick(None)}
+        value = {'value': 1, **runtime.start_resumption()}
         assert run.send(value) == Step(value, 100_000_000)
-    finally:
-        run.close()
 
 
 def test_legacy_pause_returns_the_inner_run_result(controlled_runtime):
     runtime, _, _ = controlled_runtime
 
-    def inner():
-        yield
-        return PolicyEnd.COMPLETE
-
-    inner_run = inner()
-    next(inner_run)
-    run = runtime.start(PauseOnUnavailable(), inner_run)
-    with pytest.raises(StopIteration) as end:
-        run.send({})
+    child = ScriptedPolicy(Mock(side_effect=StopIteration(PolicyEnd.COMPLETE)))
+    with prepare(PauseOnUnavailable().run(runtime, Capabilities(), child)) as run:
+        with pytest.raises(StopIteration) as end:
+            run.send({})
     assert end.value.value is PolicyEnd.COMPLETE
 
 
@@ -72,7 +67,7 @@ def test_image_sizes_from_old_server_stacks_remain_descriptive_metadata(sizes):
     assert isinstance(codec, Codec)
     frame = np.zeros((480, 640, 3), dtype=np.uint8)
     observation = {'camera': frame}
-    assert codec.meta == values
+    assert codec.meta() == values
     assert codec.encode(observation) is observation
 
 

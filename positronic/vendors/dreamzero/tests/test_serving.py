@@ -173,6 +173,7 @@ def test_client_recipe_builds_and_native_arrays_decode_to_commands(mode):
     session = model.prepare_session({**model.parameters, 'mode': mode.value})
     spec.from_spec(session.client_stack)
     decoded = decoded_commands(session)
+    assert decoded_commands(session) is None  # The repeated timestamp produces no new prediction.
     assert len(decoded) == 24
     np.testing.assert_array_equal(decoded[0][keys.ROBOT_COMMAND].positions, np.zeros(7))
     assert decoded[0][keys.TARGET_GRIP] == 1.0
@@ -258,13 +259,13 @@ def test_periodic_recipe_plays_commands_while_history_calls_return_none(mode):
     def round_trip(obs):
         return session.infer(serialization.deserialise(serialization.serialise(obs)))
 
-    run = start_policy(runtime, spec.from_spec(session.client_stack), round_trip)
     obs = {
         keys.JOINTS: np.zeros(7),
         keys.GRIP: 0.0,
         keys.TASK: 'Put banana in bowl.',
         **{source: np.zeros((2, 3, 3), np.uint8) for source in recipe.droid_cameras().values()},
     }
+    run = start_policy(runtime, spec.from_spec(session.client_stack), round_trip, offered=obs)
     try:
         run.send(obs)
         assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY

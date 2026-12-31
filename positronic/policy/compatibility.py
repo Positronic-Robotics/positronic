@@ -10,12 +10,24 @@ import numpy as np
 from positronic_model_server.spec import ARGS, NAME, VERSION, component, sequence
 
 from positronic import keys as obs_keys
+from positronic import telemetry
 from positronic.dataset.transforms.episode import Derive, EpisodeTransform, Get
 from positronic.dataset.transforms.image import Resample, ResizeMode
 from positronic.drivers.roboarm import RobotStatus
 from positronic.policy import keys as policy_keys
 from positronic.policy import training
-from positronic.policy.base import Obs, Policy, PolicyRun, Runtime, Step
+from positronic.policy.base import (
+    Capabilities,
+    Obs,
+    Policy,
+    PolicyGenerator,
+    Processor,
+    Runtime,
+    Signature,
+    Step,
+    prepare,
+    select,
+)
 from positronic.policy.codecs import (
     ACTION,
     TASK_FIELD,
@@ -26,6 +38,7 @@ from positronic.policy.codecs import (
     SplitActionChunk,
     StateObservationCodec,
     TransformImages,
+    UnpackSamples,
 )
 from positronic.policy.codecs.base import CommandsPathCodec
 from positronic.policy.codecs.image import image_observation
@@ -43,6 +56,34 @@ from positronic.utils.lazy import OverlayMapping
 
 BIMANUAL_JOINTS_ACTION = 'bimanual_joints_action'
 BIMANUAL_CARTESIAN_ACTION = 'bimanual_cartesian_action'
+
+
+def without_legacy_defaults(meta: dict[str, Any]) -> dict[str, Any]:
+    """Discard only empty requirements from published server and stack metadata, never an active requirement."""
+    needs = meta.get(policy_keys.NEEDS)
+    if not isinstance(needs, dict):
+        return meta
+    needs = needs.copy()
+    if needs.get('helpers') == []:
+        del needs['helpers']
+    if needs.get('pause_while_not_driving') is False:
+        del needs['pause_while_not_driving']
+    return {**meta, policy_keys.NEEDS: needs}
+
+
+def published_inputs(asked: tuple[str, ...]) -> Callable[[str], bool]:
+    """Extra outputs travel on request. Naming a camera also restricts primary images to those named."""
+    all_cameras = not any(map(obs_keys.is_camera, asked))
+
+    def accepts(name: str) -> bool:
+        return name in asked or (not obs_keys.travels_on_ask(name) and (all_cameras or not obs_keys.is_camera(name)))
+
+    return accepts
+
+
+def value_only_stack(stack: Processor) -> Processor:
+    """Published v2 and v3 client stacks consume signal values, not timestamped samples."""
+    return Sequential(UnpackSamples(), stack)
 
 
 class _PackedArmActionsV1(CommandsPathCodec):
@@ -103,17 +144,22 @@ class PauseOnUnavailable(Policy):
             RobotStatus(value) is RobotStatus.AVAILABLE for name, value in obs.items() if obs_keys.is_robot_status(name)
         )
 
-    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
-        obs = yield
-        while True:
-            if self._arms_available(obs):
-                try:
-                    step = inner.send(obs)
-                except StopIteration as end:
-                    return end.value
-                obs = yield step
-            else:
-                obs = yield Step({}, obs[OBS.TIME_NS] + self.MILLISECOND_NS)
+    @telemetry.instrument(profile=telemetry.Level.STEP)
+    def run(self, runtime: Runtime, capabilities: Capabilities, child: Policy) -> PolicyGenerator:
+        with prepare(child.run(runtime, capabilities)) as inner:
+            own = Signature(
+                required=(OBS.TIME_NS,), optional=filter(obs_keys.is_robot_status, capabilities.observations)
+            )
+            obs = yield Signature.merge(capabilities, own, inner.signature)
+            while True:
+                if self._arms_available(obs):
+                    try:
+                        step = inner.send(select(obs, inner.signature))
+                    except StopIteration as end:
+                        return end.value
+                    obs = yield step
+                else:
+                    obs = yield Step({}, obs[OBS.TIME_NS] + self.MILLISECOND_NS)
 
     def to_spec(self) -> dict[str, Any]:
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
@@ -134,15 +180,20 @@ class WithTraining(Codec):
         self._inference = inference
         self._training = training
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return self._inference.capabilities(parent)
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return self._inference.signature(parent, child)
+
     def encode(self, data):
         return self._inference.encode(data)
 
     def decode(self, data):
         return self._inference.decode(data)
 
-    @property
     def meta(self):
-        return self._inference.meta
+        return self._inference.meta()
 
     @property
     def _encode_depends_on_previous(self):
@@ -207,6 +258,12 @@ class ObservationCodecV1(Codec):
         self._images = image_observation(images)
         self._state_names = tuple(state)
         self._task_field = task_field
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return (self._state & self._images).capabilities(parent)
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return (self._state & self._images).signature(parent, child)
 
     def encode(self, data: Obs) -> dict[str, Any]:
         # V1 inference gives state precedence over images, and images over the prompt.
@@ -277,7 +334,8 @@ class RTCScheduleV1(Policy):
             RTCSchedule(fps, call_after_sec, ConstantDuration()),
         )
 
-    def run(self, runtime: Runtime, infer: Callable[[Obs], Any]) -> PolicyRun:
+    @telemetry.instrument(profile=telemetry.Level.STEP)
+    def run(self, runtime: Runtime, capabilities: Capabilities, infer: Callable[[Obs], Any]) -> PolicyGenerator:
         duration = self._latency_estimate.run()
         measured: float | None = None
         estimated = 0.0
@@ -295,7 +353,7 @@ class RTCScheduleV1(Policy):
                 )
             )
 
-        return (yield from self._schedule.run(runtime, infer_v1))
+        return (yield from self._schedule.run(runtime, capabilities, infer_v1))
 
     def meta(self) -> dict[str, Any]:
         return self._schedule.meta()

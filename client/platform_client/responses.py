@@ -118,8 +118,8 @@ class ArtifactListResponse(BaseModel):
     It is absent on the last page. A first-unseen key here would skip one object per boundary,
     because `after` is exclusive.
 
-    `complete` is false while the run still goes on, also on the last page. A list is whole only where each of
-    its pages is complete. A platform that does not send it lists only runs that ended.
+    `complete` is false while more objects can come, also on the last page. A list is whole only where each of
+    its pages is complete. A platform that does not send it lists only finished runs.
     """
 
     artifacts: list[ArtifactEntry] = Field(default_factory=list)

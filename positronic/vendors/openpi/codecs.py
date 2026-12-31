@@ -22,7 +22,7 @@ import numpy as np
 from positronic import geom, keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms import image
-from positronic.policy.base import Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import CartesianDeltaAction, Codec
 from positronic.policy.codecs.observation import TASK_FIELD, RenameObservationFields
 from positronic.policy.needs import observations_entry
@@ -121,6 +121,17 @@ class LiberoObservationCodec(Codec):
         self._wrist_camera = wrist_camera
         self._image_size = image_size
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        names = {openpi.STATE, openpi.WRIST_IMAGE, openpi.IMAGE}
+        if keys.TASK in parent.observations:
+            names.add(openpi.PROMPT)
+        return Capabilities(frozenset(names))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(
+            required=(self._wrist_camera, self._exterior_camera, keys.EE_POSE, keys.GRIP), optional=(keys.TASK,)
+        )
+
     def encode(self, inputs: Obs) -> dict[str, Any]:
         obs = {
             openpi.STATE: self._libero_state(inputs),
@@ -131,7 +142,6 @@ class LiberoObservationCodec(Codec):
             obs[openpi.PROMPT] = inputs[keys.TASK]
         return obs
 
-    @property
     def meta(self) -> dict[str, Any]:
         return observations_entry((self._wrist_camera, self._exterior_camera))
 

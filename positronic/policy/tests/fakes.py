@@ -1,39 +1,45 @@
 """Fakes for the `policy` interfaces, for tests that drive a runtime on a virtual clock."""
 
-from collections.abc import Generator
-from typing import Any, cast
+from collections.abc import Iterable
+from typing import Any
 
 import pimm
-from positronic.policy.base import Answer, NotAnswered, Obs, Policy, PolicyEnd, PolicyRun, Processor, Step
-from positronic.policy.codecs import Codec
+from positronic.policy.base import (
+    Answer,
+    Capabilities,
+    NotAnswered,
+    Policy,
+    PolicyGenerator,
+    PolicyRun,
+    Processor,
+    Runtime,
+    prepare,
+    select,
+)
 from positronic.policy.executor import Executor
+from positronic.policy.keys import OBS
 from positronic.utils.lazy import OverlayMapping
 
 
 def start_policy(
-    runtime: Executor, policy: Policy | Codec, /, *args: Any, **kwargs: Any
-) -> Generator[Step, Obs, PolicyEnd]:
+    runtime: Executor, policy: Policy, /, *args: Any, offered: Iterable[str] = (), **kwargs: Any
+) -> PolicyRun:
     """Drive an outer policy with sensor inputs, stamping each decision as the harness does."""
 
-    def drive() -> PolicyRun:
+    def drive() -> PolicyGenerator:
         assert isinstance(policy, Processor)
-        run = runtime.start(policy, *args, **kwargs)
-        try:
-            obs = yield
+        with prepare(policy.run(runtime, Capabilities(frozenset((*OBS.TIME_KEYS, *offered))), *args, **kwargs)) as run:
+            obs = yield run.signature
             while True:
-                obs = OverlayMapping(obs, add=runtime.start_tick(runtime.observed_ns))
+                obs = OverlayMapping(obs, add=runtime.start_resumption())
                 try:
-                    step = run.send(obs)
+                    step = run.send(select(obs, run.signature))
                 except StopIteration as end:
                     return end.value
                 assert step is not None
                 obs = yield step
-        finally:
-            run.close()
 
-    driver = drive()
-    next(driver)
-    return cast(Generator[Step, Obs, PolicyEnd], driver)
+    return PolicyRun(drive())
 
 
 class DueAnswer(Answer):
@@ -58,3 +64,19 @@ class DueAnswer(Answer):
 
     def result(self):
         return self._value
+
+
+class ScriptedPolicy(Policy):
+    """Answer each observation with the scripted step, ending when the script ends."""
+
+    def __init__(self, send: Any):
+        self.send = send
+
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+        obs = yield
+        while True:
+            try:
+                step = self.send(obs)
+            except StopIteration as end:
+                return end.value
+            obs = yield step

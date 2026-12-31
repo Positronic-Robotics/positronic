@@ -223,6 +223,34 @@ This metadata tells the client:
   each run records it in the episode metadata.
 - `positronic_version` — the server's positronic version, for diagnosing declaration mismatches
 
+#### Observation requirements
+
+When a session opens, `RemotePolicy` combines `needs.observations` from the server and its declared
+client stack. Every listed observation is required. The server may also read other state fields.
+For example, a server that lists only `image.wrist` may still read joints, grip and task. The client
+includes these additional fields as optional inputs in its [run signature](../policy/DESIGN.md#observation-signatures).
+
+Two rules determine which images reach the client stack:
+
+1. If the combined list names any primary cameras, select only those cameras. Otherwise select all
+   primary cameras.
+2. Select each extra output, such as a depth image or right stereo view, only if the list names its
+   exact key. The same rule applies to camera metadata such as `camera_meta.exterior`.
+
+| Camera keys in `needs.observations` | Images available to the client stack |
+|---|---|
+| None | All primary images |
+| `image.exterior` | `image.exterior` |
+| `image.exterior.depth` | All primary images and `image.exterior.depth` |
+| `image.exterior.right` | All primary images and `image.exterior.right` |
+| `image.exterior` and `image.exterior.right` | `image.exterior` and `image.exterior.right` |
+
+Use `observations_entry` in a codec's `meta()` to declare the camera keys it reads. See
+[Signals of a camera](../CAMERA_OUTPUTS.md) for the keys used by `image_observation` and `encode_depth`.
+
+Invalid declarations raise `PolicyCommandError`. The client accepts `"helpers": []` and
+`"pause_while_not_driving": false` in legacy metadata and rejects active requirements it cannot enforce.
+
 #### Compatibility and deprecation
 
 Protocol and component versions are independent positive integers. A server must announce protocol
@@ -287,7 +315,11 @@ After handshake, the client streams observations and receives actions:
 
 **Client → Server (Observation):**
 
-Keys are flat strings — the dots are literal, not nesting. Arrays travel as numpy, not base64. Each image frame travels as JPEG unless the deployment sets `compress_images` false (see above). An output of a camera, such as the depth image `image.exterior.depth`, travels only on ask: see [needs](../policy/docs/needs.md#the-check-in-a-run). Where the needs name a camera, each camera travels on ask too. `deserialise()` decodes each frame to the uint8 array below. `docs/connect-your-model.md` carries the full key table and the JPEG envelope.
+Keys are flat strings — the dots are literal, not nesting. Arrays travel as numpy, not base64.
+The [observation requirements](#observation-requirements) determine which images the client selects.
+Each frame travels as JPEG unless the deployment sets `compress_images` false. `deserialise()` decodes
+each frame to the uint8 array below. [Connect your model](../../docs/connect-your-model.md) carries
+the full key table and the JPEG envelope.
 
 ```json
 {
@@ -360,7 +392,7 @@ any running inference finishes. Reconnecting creates a new session ID.
 
 #### Call records
 
-`RemotePolicy` and `RoboarenaPolicy` record each call with `runtime.record`, as series under `call.`. The episode
+`RemotePolicy` and `RoboarenaPolicy` record each call with `telemetry.append`, as series under `call.`. The episode
 keeps them as `policy.log.call.*` ([policy design](../policy/DESIGN.md#recording-and-logging)):
 
 | Series | Holds |
@@ -654,6 +686,7 @@ Vendors provide their own launch configurations and share the inference protocol
 - **DreamZero**: `positronic.vendors.dreamzero.serving.server` - Serves the public DROID checkpoint directly through the standalone model server
 - **MolmoAct2**: `positronic.vendors.molmoact2.server` - Serves the pretrained MolmoAct2 DROID model
 - **LLM**: `positronic.vendors.llm.server` - Serves an API-backed LLM policy, one conversation per session
+- **Ora**: `positronic.vendors.ora.server` - Serves Ora of Amazon FAR from its own model server, one Ora episode per session
 
 ## See Also
 

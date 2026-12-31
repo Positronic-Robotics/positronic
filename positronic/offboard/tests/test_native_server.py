@@ -2,8 +2,9 @@
 
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from functools import partial
 
 import numpy as np
@@ -18,6 +19,7 @@ from positronic.drivers.roboarm import command
 from positronic.eval import InferenceCharge
 from positronic.offboard import protocol as legacy_protocol
 from positronic.offboard.client import InferenceClient
+from positronic.policy import UnmetNeeds
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ACTION, Codec, EncodeImages, PolicyCommandError
 from positronic.policy.compatibility import RTCScheduleV1
@@ -54,6 +56,11 @@ class EchoModel(Model):
         return EchoSession(
             spec.component('chunked_schedule', version=2, fps=params['fps']), metadata=self._session_metadata
         )
+
+
+Serving = Callable[
+    [Callable[[], Model]], AbstractContextManager[tuple[wire.ClientWire[wire.HostPortAddress], wire.HostPortAddress]]
+]
 
 
 @pytest.fixture(
@@ -96,7 +103,7 @@ def test_v3_client_preserves_native_markers_in_metadata_and_results(serving):
             session.close()
 
 
-def test_runtime_start_passes_arguments_to_remote_model_preparation(serving):
+def test_priming_passes_arguments_to_remote_model_preparation(serving: Serving):
     received = []
 
     class TargetModel(Model):
@@ -108,7 +115,7 @@ def test_runtime_start_passes_arguments_to_remote_model_preparation(serving):
     with serving(partial(TargetModel, parameters={'fps': 20})) as (client, address):
         runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
         try:
-            runtime.start(RemotePolicy(client.NAME, address), target, params='goal', runtime='sim').close()
+            start_policy(runtime, RemotePolicy(client.NAME, address), target, params='goal', runtime='sim').close()
         finally:
             runtime.close()
     ((config, actual, params, source),) = received
@@ -144,7 +151,7 @@ def test_each_session_restores_complete_observations_from_field_changes(serving)
         policy = RemotePolicy(client.NAME, address)
         for episode in [steps, [steps[-1]]]:
             runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-            run = start_policy(runtime, policy)
+            run = start_policy(runtime, policy, offered=(policy_keys.OBS_TIME_NS, 'frame', 'prompt', 'clip'))
             try:
                 for frame, (prompt, video) in enumerate(episode):
                     run.send({
@@ -355,7 +362,7 @@ def test_remote_calls_match_responses_when_encoding_reorders_observations(servin
     now = [0]
     with serving(ObservingModel) as (client, address):
         runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
-        run = start_policy(runtime, RemotePolicy(client.NAME, address))
+        run = start_policy(runtime, RemotePolicy(client.NAME, address), offered=('index', policy_keys.REPLAN_NOW))
         try:
             run.send({'index': 0, policy_keys.REPLAN_NOW: False})
             assert runtime.wait(timeout_sec=3).status is WaitStatus.ANSWERS_READY
@@ -370,7 +377,7 @@ def test_remote_calls_match_responses_when_encoding_reorders_observations(servin
             release.set()
             assert runtime.wait(timeout_sec=3).status is WaitStatus.ANSWERS_READY
             for value in (1, 2):
-                step = run.send({'index': 2})
+                step = run.send({'index': 2, policy_keys.REPLAN_NOW: False})
                 assert step is not None and step.commands == {'value': value}
             assert encoded == [0, 2, 1]
             assert observed == [
@@ -389,7 +396,14 @@ def test_remote_calls_match_responses_when_encoding_reorders_observations(servin
             run.close()
 
 
-def test_stack_failure_drains_sent_inference_before_closing_session(serving):
+@pytest.mark.parametrize(
+    ('observation', 'error', 'message'),
+    [({}, UnmetNeeds, 'image'), ({'image': np.zeros((8, 8))}, PolicyCommandError, 'HWC')],
+    ids=['missing', 'malformed'],
+)
+def test_stack_failure_drains_sent_inference_before_closing_session(
+    serving: Serving, observation: dict[str, np.ndarray], error: type[Exception], message: str
+):
     started, release = threading.Event(), threading.Event()
     order = []
     stack = spec.sequence(
@@ -412,14 +426,14 @@ def test_stack_failure_drains_sent_inference_before_closing_session(serving):
 
     with serving(BlockingModel) as (client, address):
         runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-        run = start_policy(runtime, RemotePolicy(client.NAME, address))
+        run = start_policy(runtime, RemotePolicy(client.NAME, address), offered=('image',))
         releaser = threading.Timer(0.05, release.set)
         try:
             run.send({'image': np.zeros((8, 8, 3), dtype=np.uint8)})
             assert started.wait(5)
             releaser.start()
-            with pytest.raises(PolicyCommandError, match='image'):
-                run.send({})
+            with pytest.raises(error, match=message):
+                run.send(observation)
             assert order == ['inference finished', 'session closed']
         finally:
             release.set()
@@ -460,15 +474,17 @@ def test_images_use_client_selection_and_explicit_output_paths(serving, image_ar
             session.close()
 
 
-def test_remote_policy_derives_client_metadata_without_changing_the_server_report(serving):
+def test_remote_policy_derives_client_metadata_without_changing_the_server_report(
+    serving: Callable, statics: dict[str, object]
+):
     with serving(EchoModel) as (client, address):
         policy = RemotePolicy(client.NAME, address)
         runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
         try:
-            runtime.start(policy).close()
+            start_policy(runtime, policy).close()
         finally:
             runtime.close()
-        metadata = flatten_dict(runtime.metadata_snapshot())
+        metadata = flatten_dict(statics)
         assert metadata[ACTION_FPS] == 20
         assert f'{policy_keys.SERVER}.{ACTION_FPS}' not in metadata
         assert metadata[f'{policy_keys.SERVER}.{keys.EFFECTIVE_PARAMS}.fps'] == 20

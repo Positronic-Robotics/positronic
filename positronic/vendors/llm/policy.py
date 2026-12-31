@@ -10,7 +10,7 @@ import io
 import itertools
 import json
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from typing import Annotated, Any, Literal, get_args
@@ -36,12 +36,12 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.usage import RequestUsage
 
-from positronic import geom, keys
+from positronic import geom, keys, telemetry
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
-from positronic.policy.codecs import SetControlMode
+from positronic.policy.base import Capabilities, Policy, PolicyEnd, PolicyGenerator, Runtime, Signature, Step
+from positronic.policy.codecs import SetControlMode, UnpackSamples
 from positronic.policy.keys import OBS
 from positronic.utils import check_finite_nonnegative, check_finite_positive, flatten_dict
 
@@ -195,16 +195,12 @@ class _Observation:
 
 
 class Conversation:
-    """One episode's conversation with the model: prompts, tool replies, call budget, transcript and token usage.
+    """One episode's prompts, tool replies, call budget, transcript and token usage."""
 
-    ``set_metadata`` receives the episode values.
-    """
-
-    def __init__(self, policy: 'LLMPolicy', set_metadata: Callable[[str, Any], None]):
+    def __init__(self, policy: 'LLMPolicy'):
         self._policy = policy
-        self._set_metadata = set_metadata
         self._transcript: list[dict[str, Any]] = []
-        self._set_metadata(policy_keys.TRANSCRIPT, self._transcript)
+        telemetry.set_static(policy_keys.TRANSCRIPT, self._transcript)
         self._messages: list[ModelMessage] = []
         self._frames: list[list[int]] = []  # per observation, the indices of its frame messages
         self._anchor: int | None = None  # the newest frame message that holds stubs
@@ -218,8 +214,9 @@ class Conversation:
         self._targets: dict[str | None, Waypoint] = {}
 
     def _record(self, event: dict[str, Any]) -> None:
-        self._transcript.append(event)
-        self._set_metadata(policy_keys.TRANSCRIPT, self._transcript)
+        # A recorder may retain each published list. Share its events, but never extend the list in place.
+        self._transcript = [*self._transcript, event]
+        telemetry.set_static(policy_keys.TRANSCRIPT, self._transcript)
 
     def _initial(self) -> ModelRequest:
         arms = self._policy.arms
@@ -262,8 +259,8 @@ class Conversation:
             'This check covers the hands only, not the rest of the arms. '
             if named
             else '',
-            f'Motion limits: {json.dumps(asdict(self._policy.motion))}. '
-            f'API call budget, including corrections and pictures: {self._policy.max_calls}.',
+            f'{self._policy.rig_notes} ' if self._policy.rig_notes else '',
+            f'Motion limits: {json.dumps(asdict(self._policy.motion))}.',
         ])
         self._record({
             'event': 'instructions',
@@ -355,7 +352,7 @@ class Conversation:
             'text': [part.content for part in response.parts if isinstance(part, TextPart)],
         })
         self._usage.incr(response.usage)
-        self._set_metadata(policy_keys.USAGE, asdict(self._usage))
+        telemetry.set_static(policy_keys.USAGE, asdict(self._usage))
         self._messages.append(response)
         calls = [part for part in response.parts if isinstance(part, ToolCallPart)]
         try:
@@ -394,7 +391,7 @@ class Conversation:
         ``obs`` starts a new decision; a decision in progress keeps the observation it started with.
         """
         if self.budget_spent:
-            self._set_metadata(policy_keys.STOP_REASON, 'call_budget')
+            telemetry.set_static(policy_keys.STOP_REASON, 'call_budget')
             self._record({'event': 'budget_exhausted', 'calls': self._calls})
             self._record({
                 'event': 'accepted',
@@ -486,8 +483,8 @@ class Conversation:
                 'time_ns': time_ns,
                 policy_keys.STOP_REASON: call.tool_name,
             })
-            self._set_metadata(policy_keys.STOP_REASON, call.tool_name)
-            self._set_metadata(policy_keys.HINDSIGHT, data.hindsight)
+            telemetry.set_static(policy_keys.STOP_REASON, call.tool_name)
+            telemetry.set_static(policy_keys.HINDSIGHT, data.hindsight)
             return PolicyEnd.COMPLETE
         hands = {arm: _Hand.read(obs, arm) for arm in self._policy.arms}
         held = {arm: self._targets.get(arm, Waypoint.at(hand.pose, hand.grip)) for arm, hand in hands.items()}
@@ -527,8 +524,9 @@ class LLMPolicy(Policy):
     """An API-backed Cartesian policy for one arm or for named arms, with independent episode conversations.
 
     ``arms`` is ``keys.ONE_ARM`` or the names of the arms. ``min_hand_distance`` and ``max_tracking_error`` are in
-    metres. ``camera_mounts`` states the cameras attached to a hand in the prompt. Every arm command runs under
-    ``control_mode``; ``None`` leaves the arm its native law.
+    metres. ``camera_mounts`` states the cameras attached to a hand in the prompt. ``rig_notes`` is text about the
+    robot that the prompt repeats as it is. Every arm command runs under ``control_mode``; ``None`` leaves the arm its
+    native law.
     """
 
     def __init__(
@@ -543,6 +541,7 @@ class LLMPolicy(Policy):
         control_mode: command.ControlModeType | None = None,
         camera_keys: tuple[str, ...] = (keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE),
         camera_mounts: tuple[CameraMount, ...] = (),
+        rig_notes: str = '',
         image_size: int = 640,
         image_horizon: int = 3,
         max_calls: int = 100,
@@ -579,6 +578,7 @@ class LLMPolicy(Policy):
         self.endpoint, self.motion, self.images = endpoint, motion, images
         self.camera_keys, self.image_size, self.image_horizon = camera_keys, image_size, image_horizon
         self.camera_mounts = camera_mounts
+        self.rig_notes = rig_notes
         self.max_calls, self.max_invalid, self.cache_ttl = max_calls, max_invalid, cache_ttl
         self.arms, self.min_hand_distance, self.max_tracking_error = arms, min_hand_distance, max_tracking_error
         self.control_mode = control_mode
@@ -595,13 +595,19 @@ class LLMPolicy(Policy):
             if tool is not Tool.REVEAL_FRAMES or images is Images.ON_DEMAND
         ]
 
-    def meta(self) -> dict[str, Any]:
+    def _frames(self) -> dict[str, EEFrame]:
         # The model reads the measured pose and moves the hand in the frame the rig reports it in.
         signals = [keys.arm_signal(keys.EE_POSE, arm) for arm in self.arms] + [
             keys.arm_signal(keys.TARGET_EE_POSE, arm) for arm in self.arms
         ]
-        frames = ee_frames_entry(dict.fromkeys(signals, EEFrame(site=GRIPPER_SITE)))
-        return frames | flatten_dict({
+        return dict.fromkeys(signals, EEFrame(site=GRIPPER_SITE))
+
+    def meta(self) -> dict[str, Any]:
+        """Settings and pose frames published by the LLM server."""
+        return ee_frames_entry(self._frames()) | self._settings()
+
+    def _settings(self) -> dict[str, Any]:
+        return flatten_dict({
             policy_keys.TYPE: policy_keys.LLM_TYPE,
             policy_keys.MODEL: self.endpoint.model_id,
             'settings': dict(self.endpoint.settings),
@@ -618,28 +624,31 @@ class LLMPolicy(Policy):
             'images': self.images.value,
             'camera_keys': list(self.camera_keys),
             'camera_mounts': [mount.model_dump(mode='json') for mount in self.camera_mounts],
+            'rig_notes': self.rig_notes,
             'image_size': self.image_size,
             'image_horizon': self.image_horizon,
         })
 
-    def run(self, runtime: Runtime) -> PolicyRun:
-        with self.endpoint.open() as client:
-            if client.api_key_fingerprint is not None:
-                runtime.set_metadata(policy_keys.API_KEY_FINGERPRINT, client.api_key_fingerprint)
-            conversation = Conversation(self, runtime.set_metadata)
-            obs = yield
+    @telemetry.instrument(profile=telemetry.Level.STEP)
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+        for name, value in self._settings().items():
+            telemetry.set_static(name, value)
+        with self.endpoint.open() as request:
+            conversation = Conversation(self)
+            unpack = UnpackSamples()
+            obs = yield Signature(optional=capabilities.observations, ee_frames=self._frames())
             while True:
-                messages = conversation.request(obs, obs[OBS.TIME_NS])
+                messages = conversation.request(unpack.encode(obs), obs[OBS.TIME_NS])
                 if isinstance(messages, PolicyEnd):
                     return messages
-                answer = runtime.submit(client.request, messages, self.tools)
+                answer = runtime.submit(request, messages, self.tools)
                 obs = yield Step({}, obs[OBS.TIME_NS])
                 while not answer.done():
                     obs = yield Step({}, obs[OBS.TIME_NS])
                 decision = conversation.respond(answer.result())
                 if decision is None:
                     continue
-                parts = conversation.accept(*decision, obs, obs[OBS.TIME_NS])
+                parts = conversation.accept(*decision, unpack.encode(obs), obs[OBS.TIME_NS])
                 if isinstance(parts, PolicyEnd):
                     return parts
                 chunk = [command for part in parts for command in part]
@@ -675,6 +684,7 @@ class LLMPolicy(Policy):
     control_mode=None,
     camera_keys=(keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE),
     camera_mounts=(),
+    rig_notes='',
     image_size=640,
     image_horizon=3,
     max_calls=100,
@@ -694,6 +704,7 @@ def llm(
     control_mode: command.ControlModeType | None,
     camera_keys: tuple[str, ...],
     camera_mounts: Sequence[Mapping[str, Any]],
+    rig_notes: str,
     image_size: int,
     image_horizon: int,
     max_calls: int,
@@ -712,6 +723,7 @@ def llm(
         control_mode=control_mode,
         camera_keys=tuple(camera_keys),
         camera_mounts=tuple(CameraMount.model_validate(mount) for mount in camera_mounts),
+        rig_notes=rig_notes,
         image_size=image_size,
         image_horizon=image_horizon,
         max_calls=max_calls,
@@ -723,4 +735,34 @@ def llm(
 # The arms of a bimanual embodiment, with its top camera and the camera on each wrist.
 llm_bimanual = llm.override(
     arms=keys.BIMANUAL_ARMS, camera_keys=(keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)
+)
+
+# ``rig_notes`` for two YAM arms that face +x, with their bases at x 0.3 and y +-0.3 and a camera on each wrist.
+# For a hand that points down at z 0.4, these limits on x and yaw keep joint 6 at least 0.3 rad from its limits.
+YAM_CLEARANCE = (
+    'Each hand carries a camera about 0.12 m to its side, and a loose cable runs from that camera back to the forearm. '
+    'Keep every gripper, held object and camera out of the space beside and behind the other hand, and do not close a '
+    'gripper there. '
+    'Keep the hand positions at least 0.2 m apart unless both hands must work on one object or on objects side by '
+    'side. Keep 0.3 m when the left hand has a yaw below 1 or the right hand has a yaw above 2: then its camera and '
+    'cable stand out toward the other arm. '
+    'When the hands must be closer, move one arm at a time, hold the other arm still, and leave the way you came. '
+    'Do not cross the arms, and do not reach over or under the other arm. The forearm and the elbow of an arm lie '
+    'between its hand and its base: keep the other hand and its forearm out of that space, also when the two hands are '
+    'far apart. '
+    'Do not move a hand to x below 0.25: a wrist cannot turn freely there. Keep each hand clear of the base of its '
+    'own arm, which is at x 0.3 and y 0.3 for the left arm and at x 0.3 and y -0.3 for the right arm. Measure the '
+    'straight-line distance in x and y: at least 0.15 m when the gripper points down, and at least 0.2 m when it is '
+    'tilted more than 0.8 rad from straight down. Nearer, the hand presses on its own arm. When one hand is blocked '
+    'in such a pose, do not try the same pose with the other hand. If an object lies in one of these places, look for '
+    'a part of it that a hand can reach from an allowed position, with either arm, and pull or push it back to the '
+    'middle of the table. Leave it only when no part is in reach, and go on with the rest of the task. '
+    'A turn of a hand about its approach axis winds its camera cable. When a hand points down, prefer yaw 0.4 to 2.0 '
+    'for the left hand and yaw 1.1 to 2.75 for the right hand. Two yaws that differ by 3.14 give the same grasp: take '
+    'the one in this range. When x is below 0.4, keep the yaw at 1.6 or less for the left hand and at 1.54 or more '
+    'for the right hand. Turn back the way you came, and do not keep turning in one direction. '
+    'If a measured hand is more than 0.1 m or 0.7 rad from its last target, or stops short of it near the other arm, '
+    'or the cable of an arm looks tight or caught, the hand is blocked. It is also blocked when it is more than 0.05 '
+    'm from its target in two observations in a row and the other arm is near it. Do not push on and do not close the '
+    'gripper: go back along the last path and look again.'
 )

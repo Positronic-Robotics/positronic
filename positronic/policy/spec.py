@@ -56,12 +56,13 @@ from positronic.policy.compatibility import (
     pack_observation_fields_v1,
     restrict_image_size_v1,
     unpack_action_chunk_v1,
+    without_legacy_defaults,
 )
 from positronic.policy.processors import EndOnField, HoldLatestCommands, InferenceSchedule, Periodic, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
 from positronic.utils.versions import Version, resolve_version
 
-ComponentFactory = Callable[..., Processor | Codec | dict[str, Any]]
+ComponentFactory = Callable[..., Processor | dict[str, Any]]
 
 
 COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
@@ -79,7 +80,6 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
         BinarizeGripTraining,
         BinarizeGripInference,
         FlipGrip,
-        Metadata,
         TransformImages,
         ChangeEEFrame,
         ConvertPose,
@@ -101,6 +101,7 @@ COMPONENTS: dict[str, dict[int, Version[ComponentFactory]]] = {
 
 
 COMPONENTS.update({
+    Metadata.WIRE_NAME: {Metadata.WIRE_VERSION: Version(lambda values: Metadata(without_legacy_defaults(values)))},
     BIMANUAL_CARTESIAN_ACTION: {1: Version(bimanual_cartesian_action_v1)},
     BIMANUAL_JOINTS_ACTION: {1: Version(bimanual_joints_action_v1)},
     PauseOnUnavailable.WIRE_NAME: {PauseOnUnavailable.WIRE_VERSION: Version(PauseOnUnavailable.from_spec_args)},
@@ -143,7 +144,7 @@ COMPONENT_ENTRY_POINTS = 'positronic.policy.components'
 
 def _load_component(entry: EntryPoint) -> dict[int, Version[ComponentFactory]]:
     component = entry.load()
-    if not (isinstance(component, type) and issubclass(component, Processor | Codec)):
+    if not (isinstance(component, type) and issubclass(component, Processor)):
         raise TypeError(f'Component {entry.name!r} names {entry.value}, which is not a Processor or Codec class')
     if component.WIRE_NAME != entry.name:
         raise ValueError(f'Component {entry.name!r} names {entry.value}, whose WIRE_NAME is {component.WIRE_NAME!r}')
@@ -164,7 +165,7 @@ def _declared_versions(name: str, installed: EntryPoints) -> dict[int, Version[C
     return _load_component(next(iter(declared)))
 
 
-def from_spec(node: dict[str, Any]) -> Processor | Codec:
+def from_spec(node: dict[str, Any]) -> Processor:
     """Resolve versioned components and expand config translations before constructing their replacements.
 
     Missing versions mean v1; deprecations warn once per component version in this stack. A name outside
@@ -174,7 +175,7 @@ def from_spec(node: dict[str, Any]) -> Processor | Codec:
     catalog: dict[str, dict[int, Version[ComponentFactory]]] = {}
     selected: dict[str, dict[int, ComponentFactory]] = {}
 
-    def build(node: dict[str, Any]) -> Processor | Codec:
+    def build(node: dict[str, Any]) -> Processor:
         if SEQ in node:
             parts = [build(entry) for entry in node[SEQ]]
             if not parts:

@@ -199,8 +199,9 @@ def test_each_rig_shape_this_release_knows_is_one_constant():
         RigShape.molmospaces,
         RigShape.robolab,
         RigShape.abc,
+        RigShape.robodojo,
     ]
-    assert known == ['franka', 'yam', 'yam_d405', 'trossen', 'molmospaces', 'robolab', 'abc']
+    assert known == ['franka', 'yam', 'yam_d405', 'trossen', 'molmospaces', 'robolab', 'abc', 'robodojo']
     assert all(RigShape(shape.name) is shape for shape in known)
 
 

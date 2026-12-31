@@ -5,6 +5,8 @@ import shutil
 import socket
 import subprocess
 import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
 from unittest.mock import ANY
 from urllib.parse import urlencode
 
@@ -20,7 +22,7 @@ from pydantic import TypeAdapter
 from starlette.status import WS_1008_POLICY_VIOLATION
 
 from positronic import geom, keys
-from positronic.drivers.webxr import RIGHT, ControllerButtons
+from positronic.drivers.webxr import RIGHT, ControllerButtons, Frontend
 from positronic.policy.base import PolicyEnd
 from positronic.policy.control import CONTROL_WAITING_HELP
 from positronic.policy.help import Help, HelpKind, WaitingHelp
@@ -210,6 +212,30 @@ def test_a_page_that_loads_again_counts_from_zero(key_window: TestClient, waitin
 def test_the_window_takes_no_keys_when_another_device_gives_the_controls(window: TestClient):
     assert window.get('/status').json()['keys'] is False
     assert window.post('/keys', json={'down': [], 'presses': {}}).status_code == 404
+
+
+@pytest.fixture
+def phone_service(socket_path: Path) -> Iterator[TeleopService]:
+    with TeleopService(
+        ServedUnixSocket(socket_path), ready_limit=5.0, silence_limit=60.0, hold_sec=0.2, frontend=Frontend.PHONE
+    ) as served:
+        yield served
+
+
+def test_a_window_with_keys_takes_the_station_prompt_of_a_trial_that_its_keys_do_not_drive(
+    phone_service: TeleopService, socket_path: Path, connect: Callable[..., TeleopConnection]
+):
+    """A phone approval in a headset trial needs the station prompt also where the window keys drive the leaders."""
+    window = TestClient(window_app(phone_service, keys=True), base_url='http://127.0.0.1:5006')
+    waiting = _waiting_connection(phone_service, socket_path, connect)
+    _ready_from_the_headset(phone_service, waiting)
+    help_request = Help(kind=HelpKind.APPROVE, reason='Continue?')
+    waiting.frame({**FRAME_REQUEST, CONTROL_WAITING_HELP: WaitingHelp(request=help_request, n=1).model_dump_json()})
+    status = window.get('/status').json()
+    assert status['needs_window_prompt'] and status['keys'] is False
+    answer = window.post('/status', params={'button_view': status['button_view']})
+    assert answer.status_code == 200, answer.text
+    assert window.get('/status').json()['needs_window_prompt'] is False
 
 
 def _window_keys(script: str, data: object) -> list[dict[str, object]]:

@@ -1,4 +1,4 @@
-"""MolmoSpaces step frame and privileged task-metrics checks without MolmoSpaces asset packs."""
+"""MolmoSpaces reset, step frame and privileged task-metrics checks without MolmoSpaces asset packs."""
 
 import importlib.util
 import sys
@@ -15,6 +15,7 @@ from positronic.simulator.molmo_spaces import mapping
 
 _MOLMO_DIR = Path(__file__).parents[1]
 _SERVER_DIR = _MOLMO_DIR.parent / 'env_server'
+_ARM_MODULES_DIR = _MOLMO_DIR.parents[1] / 'drivers' / 'roboarm' / 'standalone'
 
 
 def _load(name: str, path: Path) -> types.ModuleType:
@@ -41,7 +42,8 @@ def molmo_env_module(monkeypatch: pytest.MonkeyPatch) -> Any:
     _stub('mujoco.cgl', cgl=cgl)
 
     # Register every isolated helper module via monkeypatch so none leak across tests.
-    for name in ('protocol', 'arm_action', 'motion_guard', 'mujoco_state', 'server'):
+    monkeypatch.setitem(sys.modules, 'motion_guard', _load('motion_guard', _ARM_MODULES_DIR / 'motion_guard.py'))
+    for name in ('protocol', 'arm_action', 'fr3_motion', 'motion_fault', 'mujoco_state', 'server'):
         monkeypatch.setitem(sys.modules, name, _load(name, _SERVER_DIR / f'{name}.py'))
     for name in ('mapping', 'env_hook', 'success_profile'):
         monkeypatch.setitem(sys.modules, name, _load(name, _MOLMO_DIR / f'{name}.py'))
@@ -64,7 +66,10 @@ def molmo_env_module(monkeypatch: pytest.MonkeyPatch) -> Any:
         load_all_episodes=lambda *args, **kwargs: [],
     )
     _stub('molmo_spaces.evaluation.configs')
-    _stub('molmo_spaces.evaluation.configs.evaluation_configs', JsonBenchmarkEvalConfig=object)
+    _stub(
+        'molmo_spaces.evaluation.configs.evaluation_configs',
+        JsonBenchmarkEvalConfig=type('JsonBenchmarkEvalConfig', (), {'policy_dt_ms': 100.0}),
+    )
     _stub('molmo_spaces.evaluation.eval_main', determine_task_horizon=lambda *args, **kwargs: 10.0)
     _stub('molmo_spaces.tasks')
     _stub('molmo_spaces.tasks.json_eval_task_sampler', JsonEvalTaskSampler=object)
@@ -135,24 +140,45 @@ def _make_step_env(
     env._camera_names = []
     env._control_dt = 0.05
     env._grip = 0.0
-    env._motion_guard = molmo_env_module.motion_guard.MotionGuard(1, molmo_env_module.motion_guard.fr3_speed_limit)
+    env._motion_guard = molmo_env_module.motion_guard.MotionGuard(1, molmo_env_module.fr3_motion.FR3_LIMITS)
     env._fault = None
     env._succeeded = False
     return env
 
 
-def _joint_pos(values: Any) -> dict[str, Any]:
-    return protocol.single_arm_action(
-        {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: np.asarray(values)}, 0.0
-    )
+class _TaskSampled(Exception):
+    """Ends a reset where it samples the task of its episode, which needs the asset packs."""
 
 
-def _jerky(env: Any) -> list[dict[str, Any]]:
-    """The slots of the frames of a home target, then two targets that jump 0.5 rad on joint 0."""
-    frames = []
-    for jump in (0.0, 0.5, 0.0):
-        frames.append(env.step({0: _joint_pos(_HOME + np.eye(7, dtype=np.float32)[0] * jump)})[protocol.SLOTS][0])
-    return frames
+@pytest.mark.parametrize(('seed', 'built_seed'), [(7, 7), (None, 2)], ids=['trial_seed', 'episode_seed'])
+def test_molmo_reset_builds_the_episode_and_the_seed_of_its_draw(
+    molmo_env_module: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, seed: int | None, built_seed: int
+) -> None:
+    built = []
+
+    class _Sampler:
+        def __init__(self, cfg: Any, episode: Any) -> None:
+            self._seed = cfg.seed
+
+        def sample_task(self, house_index: int) -> None:
+            built.append((house_index, self._seed))
+            raise _TaskSampled
+
+    episodes = [types.SimpleNamespace(house_index=house, scene_dataset='scenes') for house in (10, 11, 12)]
+    monkeypatch.setattr(molmo_env_module, 'load_all_episodes', lambda path: episodes)
+    monkeypatch.setattr(molmo_env_module, 'JsonEvalTaskSampler', _Sampler)
+    bench = mapping.BenchmarkPath('suite', 'scenes', 'config', 'benchmark')
+    bench.under(tmp_path).mkdir(parents=True)
+    (bench.under(tmp_path) / mapping.MOLMO_BENCHMARK_MANIFEST).touch()
+    env = molmo_env_module.MolmoSpacesEnv(tmp_path, {})
+
+    with pytest.raises(_TaskSampled):
+        env.reset(
+            {**bench._asdict(), mapping.WITH_RIGHT_SHOULDER: False},
+            {0: {mapping.DRAW_EPISODE_INDEX: 2, mapping.DRAW_SEED: seed}},
+        )
+
+    assert built == [(12, built_seed)]
 
 
 @pytest.mark.parametrize(
@@ -218,6 +244,20 @@ def test_molmo_reset_task_metrics_omits_step_end_flags_and_handles_scalar_reward
     assert metrics[f'.{mapping.TASK_METRIC_REWARD}'] == pytest.approx(0.0)
     assert f'.{mapping.TASK_METRIC_TERMINATED}' not in metrics
     assert f'.{mapping.TASK_METRIC_TRUNCATED}' not in metrics
+
+
+def _joint_pos(values: Any) -> dict[str, Any]:
+    return protocol.single_arm_action(
+        {protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: np.asarray(values)}, 0.0
+    )
+
+
+def _jerky(env: Any) -> list[dict[str, Any]]:
+    """The slots of the frames of a home target, then two targets that jump 0.5 rad on joint 0."""
+    frames = []
+    for jump in (0.0, 0.5, 0.0):
+        frames.append(env.step({0: _joint_pos(_HOME + np.eye(7, dtype=np.float32)[0] * jump)})[protocol.SLOTS][0])
+    return frames
 
 
 def test_molmo_step_ends_the_episode_as_a_failure_at_the_second_target_jump(molmo_env_module: Any) -> None:

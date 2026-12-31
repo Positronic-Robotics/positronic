@@ -38,7 +38,9 @@ from typing import Any  # noqa: E402
 
 import arm_action  # noqa: E402 -- positronic-free wire mappings, on PYTHONPATH
 import env_hook  # noqa: E402 -- positronic-free, on PYTHONPATH
+import fr3_motion  # noqa: E402 -- positronic-free, on PYTHONPATH
 import mapping  # noqa: E402 -- positronic-free wire mappings, on PYTHONPATH
+import motion_fault  # noqa: E402 -- positronic-free, on PYTHONPATH
 import motion_guard  # noqa: E402 -- positronic-free, on PYTHONPATH
 import mujoco  # noqa: E402
 import mujoco_state  # noqa: E402 -- positronic-free, on PYTHONPATH
@@ -192,7 +194,7 @@ class MolmoSpacesEnv(EnvProtocol):
         self._control_dt: float | None = None
         self._judge: success_profile.Judge | None = None
         self._grip = 0.0  # The last grip, which the arm keeps on a wire grip that is not finite.
-        self._motion_guard = motion_guard.MotionGuard(1, motion_guard.fr3_speed_limit)
+        self._motion_guard = motion_guard.MotionGuard(1, fr3_motion.FR3_LIMITS)
         self._fault: str | None = None  # The fault that ended the active episode.
         self._succeeded = False  # Whether the judge found a success at a step of the active episode.
         self._meta: dict[str, Any] = {}
@@ -369,7 +371,7 @@ class MolmoSpacesEnv(EnvProtocol):
                     horizons[dt_ms] = steps * dt_ms / 1000.0
                 records.append({
                     **bench._asdict(),
-                    mapping.TOKEN_EPISODE_INDEX: i,
+                    mapping.DRAW_EPISODE_INDEX: i,
                     mapping.TASK_NAME: episodes[i].language.task_description,
                     protocol.TASK_INSTRUCTION: episodes[i].language.task_description,
                     mapping.TASK_HORIZON_SEC: horizons[dt_ms],
@@ -378,17 +380,18 @@ class MolmoSpacesEnv(EnvProtocol):
                 })
         return records
 
-    def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
+    def reset(self, token: dict[str, Any], draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         bench = mapping.BenchmarkPath(**{d: token[d] for d in mapping.BenchmarkPath._fields})
         profile = success_profile.SuccessProfile(
             token.get(mapping.TOKEN_SUCCESS_PROFILE, success_profile.SuccessProfile.MOLMO_NATIVE)
         )
         hook, hook_record = self._hooks.of(token)
+        draw = draws[0]
         self._control_dt = control_dt = self._build(
             hook,
             bench,
-            token[mapping.TOKEN_EPISODE_INDEX],
-            token.get(mapping.TOKEN_SEED),
+            draw[mapping.DRAW_EPISODE_INDEX],
+            draw[mapping.DRAW_SEED],
             token.get(mapping.TOKEN_HORIZON_SEC),
             token[mapping.WITH_RIGHT_SHOULDER],
             token.get(mapping.WITH_OBJECT_IMAGE_POINTS, True),
@@ -472,9 +475,10 @@ class MolmoSpacesEnv(EnvProtocol):
         }
 
     def _motion_fault(self) -> str | None:
-        """The fault of the arm's motion now (``motion_guard.MotionGuard``), or ``None``."""
+        """The fault of the arm's motion now (``motion_fault.motion_faults``), or ``None``."""
         arm = self._robot_view.get_move_group(mapping.MOLMO_ARM_GROUP)
-        (fault,) = self._motion_guard.faults(np.asarray(arm.joint_pos)[None], np.asarray(arm.joint_vel)[None])
+        joint_pos, joint_vel = np.asarray(arm.joint_pos)[None], np.asarray(arm.joint_vel)[None]
+        (fault,) = motion_fault.motion_faults(self._motion_guard, joint_pos, joint_vel)
         return fault
 
     def _measured_arm_q(self) -> np.ndarray:

@@ -10,7 +10,6 @@ the keys come from the announced config and the message is held to them before i
 import time
 import uuid
 from collections.abc import Mapping
-from contextlib import closing
 from threading import Lock
 from typing import Any
 
@@ -19,14 +18,16 @@ from positronic_model_server.serialization import check_int_range, serialize
 from positronic_wire import roboarena as roboarena_wire
 
 from positronic import keys as obs_keys
+from positronic import telemetry
 from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.offboard import roboarena as offboard_roboarena
 from positronic.offboard.client import Reply
 from positronic.offboard.roboarena import DEFAULT_CONNECT_DEADLINE_S, INFER_TIMEOUT_S, RoboarenaClient
-from positronic.policy import Policy, PolicyRun, Runtime, Sequential
-from positronic.policy.codecs import ACTION
+from positronic.policy import Policy, PolicyGenerator, Runtime, Sequential
+from positronic.policy.base import Capabilities
+from positronic.policy.codecs import ACTION, UnpackSamples
 from positronic.policy.executor import report_server_time
-from positronic.policy.keys import ACTION_FPS, CallLog
+from positronic.policy.keys import CallLog
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.remote import call_log_fields, request_digest
 from positronic.vendors.dreamzero import codecs, roboarena
@@ -108,7 +109,9 @@ def local_stack(config: Mapping[str, Any], binarize_grip: bool) -> Sequential:
     codec = CODEC.override(
         binarize_grip=(obs_keys.GRIP,) if binarize_grip else None, **{IMAGE_SIZE_OVERRIDE: image_size(config)}
     ).instantiate()
-    return Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=codec.meta[ACTION_FPS]), codec)
+    return Sequential(
+        TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=codecs.DROID_FPS), UnpackSamples(), codec
+    )
 
 
 # The keys the chunk can arrive under in the server's reply, which is a mapping. The first key that the reply
@@ -120,7 +123,7 @@ class RoboarenaEndpoint:
     """The inference function one episode submits: an observation in, the chunk the server answers.
 
     It gives the server's own ``infer_ms`` to ``report_server_time``. Each call records the series of ``CallLog`` with
-    ``runtime.record``, with no ID: the codec in front of it keeps only the keys of the server, so no ``CALL_ID``
+    ``telemetry.append``, with no ID: the codec in front of it keeps only the keys of the server, so no ``CALL_ID``
     arrives. It holds ``connection_lock`` for the round trip alone.
     """
 
@@ -167,7 +170,7 @@ class RoboarenaEndpoint:
             served_ms = timing[offboard_roboarena.INFER_MS]
             answered[CallLog.SERVED_MS] = served_ms
             report_server_time(served_ms / 1e3)
-        self._runtime.record(CallLog.NAME, answered)
+        telemetry.append(CallLog.NAME, answered)
         return reply.result
 
     def _chunk(self, reply: Mapping[str, Any]) -> np.ndarray:
@@ -203,7 +206,7 @@ class RoboarenaPolicy(Policy):
     Each episode opens its own connection, with `headers` on its handshake. `connect_deadline` bounds that opening
     and `infer_timeout` each inference call, as in `RoboarenaClient`. The codec's geometry and the cameras it sends
     come from the config the server announces on that connection, so the stack is built when the episode starts.
-    Each call records the series of ``CallLog`` with ``runtime.record``.
+    Each call records the series of ``CallLog`` with ``telemetry.append``.
 
     `binarize_grip` closes the gripper above 0.5 and opens it at or below, as the reference DROID clients of
     DreamZero, Cosmos3 and FLUX 3 Action do. False plays the grip that the server answers, for a model whose
@@ -224,7 +227,8 @@ class RoboarenaPolicy(Policy):
         self._infer_timeout = infer_timeout
         self._binarize_grip = binarize_grip
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    @telemetry.instrument(profile=telemetry.Level.STEP)
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         client = RoboarenaClient(
             self._address.host,
             self._address.port,
@@ -237,14 +241,8 @@ class RoboarenaPolicy(Policy):
         config = client.connect()
         try:
             endpoint = RoboarenaEndpoint(runtime, client, config, connection_lock)
-            with closing(runtime.start(local_stack(config, self._binarize_grip), endpoint)) as stack:
-                obs = yield
-                while True:
-                    try:
-                        step = stack.send(obs)
-                    except StopIteration as end:
-                        return end.value
-                    obs = yield step
+            local = local_stack(config, self._binarize_grip)
+            return (yield from local.run(runtime, capabilities, endpoint))
         finally:
             with connection_lock:
                 client.close()

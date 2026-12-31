@@ -14,7 +14,7 @@ Usage
 """
 
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Executor as WorkerExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -27,7 +27,7 @@ import pos3
 import positronic.cfg.ds
 import positronic.cfg.policy
 from pimm.logging import init_logging
-from pimm.time import RECEIVED_WORLD
+from pimm.time import EMITTED_WORLD, RECEIVED_WORLD
 from positronic import keys
 from positronic.dataset import Dataset, Episode
 from positronic.dataset.time import Time
@@ -39,17 +39,11 @@ from positronic.drivers.roboarm.keys import WORKSPACE_BOUNDS
 from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
-from positronic.policy import Policy
+from positronic.policy import Policy, Sample
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, PolicyRun, QueueFull, Step
+from positronic.policy.base import Answer, Capabilities, PolicyRun, QueueFull, Step, select
 from positronic.policy.executor import Executor, WaitStatus
-from positronic.policy.harness import (
-    next_wake_ns,
-    policy_end,
-    policy_frames,
-    refuse_unstated_pose_commands,
-    stated_pose_signals,
-)
+from positronic.policy.harness import next_wake_ns, policy_end, refuse_unstated_pose_commands, stated_pose_signals
 
 TIMELINES = (HARNESS_WORLD, RECEIVED_WORLD, RECORDED_TIME)
 """The timelines to play an episode on, in order of preference. An older recording carries only the later ones."""
@@ -74,7 +68,7 @@ class _Rig:
     """The pose signals whose frame the policy states. A pose command names only their channels."""
 
     @classmethod
-    def of(cls, ep: Episode, timeline: str, observed: list[str], declared: dict[str, EEFrame]) -> Self:
+    def of(cls, ep: Episode, timeline: str, observed: list[str], declared: Mapping[str, EEFrame]) -> Self:
         rig_frames = ee_frames(ep.static)
         stated = stated_pose_signals(declared, rig_frames)
         # A recording can state no frame for a pose, so the suffix also marks a pose.
@@ -111,8 +105,8 @@ class _Recording:
     first_ns: int
     out: Callable[[str], None]
 
-    def samples(self, names: list[str], time_ns: int) -> dict[str, tuple[Any, int]]:
-        """The last sample of each signal in ``names`` at ``time_ns``, as its value and its time on the timeline.
+    def samples(self, names: list[str], time_ns: int) -> dict[str, tuple[Any, Time]]:
+        """The last sample of each signal in ``names`` at ``time_ns``, with all its recorded timestamps.
 
         A signal with no sample by then is absent.
         """
@@ -123,7 +117,7 @@ class _Recording:
                 value, stamp = self.ep.signals[name].time[at]
             except KeyError:
                 continue
-            samples[name] = value, stamp[self.timeline]
+            samples[name] = value, stamp
         return samples
 
     def at(self, names: list[str], time_ns: int) -> dict[str, Any]:
@@ -139,29 +133,40 @@ class _Recording:
     def say(self, time_ns: int, line: str) -> None:
         self.out(f'{(time_ns - self.first_ns) / 1e9:8.3f} s  {line}')
 
+    def capabilities(self, observed: list[str]) -> Capabilities:
+        names = {*observed, keys.TASK, keys.DESCRIPTOR, *policy_keys.OBS.TIME_KEYS}
+        if self.ep.static.get(WORKSPACE_BOUNDS) is not None:
+            names.add(WORKSPACE_BOUNDS)
+        for image in self.ep.static.get(CAMERAS, {}):
+            if not _is_recording_only(self.ep, image):
+                names.add(keys.camera_meta_of(image))
+        return Capabilities(frozenset(names))
+
     def step(self, runtime: Executor, run: PolicyRun, rig: _Rig, time_ns: int) -> Step | None:
         """Send the observation at ``time_ns`` to ``run``, and write each command it returns beside the recorded ones.
 
-        As the harness does, start the tick of ``runtime`` at the time of the oldest camera frame sent.
         Return ``None`` when the policy ends the run. Raise as the harness does: ``ValueError`` for a run that returns
         another value than a ``PolicyEnd``, and ``PolicyCommandError`` for a pose command whose frame the policy does
         not state.
         """
-        samples = self.samples(rig.sent, time_ns)
-        observed_ns = min((stamp for name, (_, stamp) in samples.items() if keys.is_camera(name)), default=None)
-        obs = {
-            **{name: value for name, (value, _) in samples.items()},
-            keys.TASK: self.instruction(time_ns),
-            keys.DESCRIPTOR: self.ep.static.get(eval_keys.EMBODIMENT, ''),
-        }
+        obs: dict[str, Any] = {}
+        for name, (value, stamp) in self.samples(rig.sent, time_ns).items():
+            # Recording time need not share a clock with the world timestamps.
+            if self.timeline != RECORDED_TIME:
+                emitted_ns, received_ns = stamp.get(EMITTED_WORLD), stamp.get(RECEIVED_WORLD)
+                if emitted_ns is not None or received_ns is not None:
+                    value = Sample(value, emitted_ns, received_ns)
+            obs[name] = value
+        obs[keys.TASK] = self.instruction(time_ns)
+        obs[keys.DESCRIPTOR] = self.ep.static.get(eval_keys.EMBODIMENT, '')
         if (bounds := self.ep.static.get(WORKSPACE_BOUNDS)) is not None:
             obs[WORKSPACE_BOUNDS] = bounds
         for image, meta in self.ep.static.get(CAMERAS, {}).items():
             if not _is_recording_only(self.ep, image):
                 obs[keys.camera_meta_of(image)] = meta
         try:
-            obs.update(runtime.start_tick(observed_ns))
-            step = run.send(obs)
+            obs.update(runtime.start_resumption())
+            step = run.send(select(obs, run.signature))
         except StopIteration as end:
             self.say(time_ns, f'the policy ended the run: {policy_end(end)}')
             return None
@@ -196,14 +201,14 @@ class _LimitedExecutor(Executor):
 
 
 @contextmanager
-def _started(runtime: Executor, policy: Policy) -> Iterator[PolicyRun]:
+def _started(runtime: Executor, policy: Policy, capabilities: Capabilities) -> Iterator[PolicyRun]:
     """Start ``policy`` on ``runtime``. On exit, drain the runtime and then close the run, as the harness does.
 
     The runtime closes also when the policy fails to start, so a call that the policy submitted ends.
     """
     run = None
     try:
-        run = runtime.start(policy)
+        run = PolicyRun(policy.run(runtime, capabilities))
         yield run
     finally:
         runtime.close()
@@ -276,9 +281,10 @@ def play(
     runtime = _LimitedExecutor(lambda: now[0], calls)
     answered = 0
     try:
-        with _started(runtime, policy) as run:
-            rig = _Rig.of(ep, timeline, observed, policy_frames(policy, runtime))
-            out(f'Observations sent: {rig.sent}')
+        with _started(runtime, policy, recording.capabilities(observed)) as run:
+            frames = run.signature.ee_frames if run.signature is not None else {}
+            rig = _Rig.of(ep, timeline, observed, frames)
+            out(f'Observations offered: {rig.sent}')
             answered = _play_steps(recording, runtime, run, rig, now, stop_ns)
     except QueueFull:
         if not runtime.refused:

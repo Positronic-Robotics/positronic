@@ -351,7 +351,8 @@ def _download_eval(
     partial: bool,
 ) -> None:
     """Every page of `list_artifacts` for one eval of `run`, each file written under `directory`. A file that is
-    already there with its listed size is kept. With `partial`, a rig plan that runs gives its recordings so far.
+    already there with its listed size is kept. With `partial`, a rig plan that did not finish gives its recordings so
+    far.
 
     A page is fetched only when the files of the page before it are written: its signed URLs expire.
     """
@@ -373,7 +374,7 @@ def _download_eval(
         cursor = page.next
     print(f'{directory}: {fetched} downloaded, {kept} already there')
     if not complete:
-        print('These files are not complete: the run had not finished. Run the command again to get the rest.')
+        print('These files are not complete: more can come. Run the command again to get the rest.')
 
 
 def _evals_to_download(evals: list[EvalView], eval: EvalRef | None, root: Path) -> list[tuple[EvalRef | None, Path]]:
@@ -413,7 +414,7 @@ def download(id: str, output_dir: str, eval: str | None = None, partial: bool = 
 
     A submission of several evals puts the files of each eval in `output_dir/<eval>`. `--eval` downloads the
     files of one eval into `output_dir`. A file that is already there with its listed size is not downloaded again.
-    `--partial` also downloads a rig plan that runs, or that waits for its labels: its recordings so far.
+    `--partial` also downloads a rig plan that did not finish: its recordings so far.
     Where the platform gives the run a replay or a report page, `output_dir/links.md` links each of them.
     """
     run = parse_id(id, SubmissionId)

@@ -18,7 +18,7 @@ uv run positronic eval download --id=<hex id> --output_dir=<dir> --eval=<eval na
 - A submission of several evals has the files of each eval in `<dir>/<eval name>/`. `--eval` downloads the
   files of one eval into `<dir>`. `positronic eval status --id=<hex id>` lists the evals of a submission.
 - The platform refuses a run that is not finished. It also lists a failed run that has scores.
-- `--partial` also downloads a rig plan that runs, or that waits for its labels (below).
+- `--partial` also downloads a rig plan that runs, that waits for its labels, or that was cancelled or failed (below).
 - A file that is already in `<dir>` with the same size is not downloaded again. If a download stops, run the
   same command again.
 - The command writes a file as `<name>.part` until the file is complete.
@@ -36,7 +36,9 @@ uv run positronic eval download --id=<hex id> --output_dir=<dir> --partial
 
 - A recording is ready soon after its episode ends, and the command gets only whole recordings. A label can add
   files to a recording later.
-- The command says when the plan had not finished. Run it again to get the new episodes.
+- The command says when more files can come. Run it again to get the new episodes.
+- A plan that was cancelled or that failed keeps its recordings, and `--partial` downloads them. More files can come
+  while a label is still out: that label can bring back an episode that an earlier label left out.
 - An episode can wait for its label. `PlatformClient.list_episodes` gives such an episode the outcome `unlabeled`.
 - An episode that the lab rejects runs again under another path. The command does not delete the recording that you
   downloaded before. When the plan finishes, download it into a new directory: `<dir>` then holds no such recording.
@@ -47,4 +49,5 @@ uv run positronic eval download --id=<hex id> --output_dir=<dir> --partial
 hold and where to start: `result.json`, then the episodes under `attempts/<n>/episodes/`.
 
 In Python, `PlatformClient.list_artifacts` gives the same files, one page at a time, each with a signed URL. Pass
-`partial=True` for a rig plan that runs. `complete` of a page is false until the plan ends.
+`partial=True` for a rig plan that did not finish. `complete` of a page is false until the plan ends. It is also
+false for a cancelled or failed plan while a late label can bring back a recording.

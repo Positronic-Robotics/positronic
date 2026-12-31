@@ -380,8 +380,8 @@ class PlatformClient:
         None lists the records of its first eval. An eval the submission does not run is refused `bad_request`. A
         platform that sends no `evals` on a view ignores `eval`.
 
-        `partial` also lists a rig plan that runs, or that waits for its labels: the recordings of its episodes so far.
-        `complete` of a page says whether the run had ended.
+        `partial` also lists a rig plan that runs, that waits for its labels, or that was cancelled or failed: the
+        recordings of its episodes so far. `complete` of a page is false while more recordings can come.
         """
         query = SubmissionArtifactsQuery(
             id=submission_id, eval=eval, prefix=prefix, after=after, limit=limit, partial=partial

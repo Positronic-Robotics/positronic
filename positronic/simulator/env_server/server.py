@@ -5,10 +5,13 @@ This module must work in an isolated interpreter without Positronic installed.
 Protocol (msgpack frames, see ``protocol``), between a client and its slot:
   client ``{'cmd': 'tasks', 'spec': ...}``    -> server ``{'tasks': [{...}, ...]}``
   client ``{'cmd': 'reset', 'token': ...}``   -> server ``{'obs', 'meta', 'robot_meta', 'control_dt'}``, opt. ``goal``
-    (a reset can also carry ``'batch_size': n`` and ``'refill': True``)
+    (a reset can also carry ``'draw': ...``, ``'batch_size': n`` and ``'refill': True``)
   client ``{'cmd': 'step', 'action': {...}}`` -> server ``{'obs', 'done', 'control_dt'}``, opt. ``goal``
   client ``{'cmd': 'close'}``                 -> server ``{'ok': True}``
 Command handling failures return ``{'error': str}`` without closing the session; the client re-raises them.
+
+A reset has two parts. The ``token`` names the scene, and it is a function of the eval's config and its arguments only.
+The ``draw`` is what one episode draws in that scene, such as its index and its seed. An env with no draw gets none.
 
 ``control_dt`` is the control period in seconds and can vary per step.
 ``meta`` identifies the scene; ``robot_meta`` identifies the robot model. Either metadata dict can be empty when the
@@ -19,7 +22,8 @@ An env serves at most ``num_slots`` slots: independent episodes that one env cal
 one. Each client that connects takes the next free slot and drives only that slot, so N clients can run N different
 policies in one env:
 
-* The slots that reset together are a batch. All of them reset with one token, and the env resets every slot.
+* The slots that reset together are a batch. All of them reset with one token, each with a draw of its own, and the
+  env resets every slot.
 * The first reset of a batch carries the batch size, at most ``num_slots``. A reset with no batch size asks for
   ``num_slots``. The env resets for a batch of that size, and each slot of the batch drives one env slot.
 * A batch's first reset waits for as many slots as the batch size, but not longer than ``join_deadline`` seconds
@@ -27,14 +31,16 @@ policies in one env:
   the env gets no action for it. A slot that asks for another batch size than the slots that wait is refused. A
   slot past the batch size waits for the next batch.
 * A later reset of a batch answers when every slot of the batch has asked for one or has left. A batch whose reset
-  failed stays a batch, so its retry is a later reset.
+  failed stays a batch, so its retry is a later reset. When some slots ask for the token of the batch again and the
+  others for another one, the env resets for the first group alone, and the others wait until no slot asks for the
+  token of the batch. So a client can run an episode of a scene again while the others are done with that scene.
 * A step answers when every slot in an episode has sent its action. The env gets no action for the other slots.
   A slot that reports ``done`` stops holding the others back; a client may still step it until its next reset.
 * A reset that carries ``refill`` resets its slot alone into the batch that runs, between two steps, and answers at
-  once. Its token must be the token of the batch, and its batch size, if it gives one, the size of the batch. A slot
-  of the batch takes its own env slot again; a slot outside the batch takes an env slot that no slot of the batch
-  holds. The env must reset one slot alone (``EnvProtocol.reset_slot``). A refill is refused while a slot waits to
-  join the next batch, so that the batch ends for it.
+  once. Its token must be the token of the batch, and its batch size, if it gives one, the size of the batch. Its draw
+  is its own. A slot of the batch takes its own env slot again; a slot outside the batch takes an env slot that no
+  slot of the batch holds. The env must reset one slot alone (``EnvProtocol.reset_slot``). A refill is refused while
+  a slot waits to join the next batch, so that the batch ends for it.
 * A slot leaves when its client closes or disconnects, also while it waits on an answer, and a new client can
   then take it. A slot outside the batch that asks for a reset waits until every slot of the batch has left, and
   then joins the next batch.
@@ -90,9 +96,12 @@ class EnvProtocol(ABC):
         return 1
 
     @abstractmethod
-    def reset(self, token: Any, slots: int | None = None) -> dict[str, Any]:
-        """Construct or reuse the environment for ``slots`` slots, and re-randomize every slot from an opaque token.
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
+        """Construct or reuse the environment of ``token`` for ``slots`` slots, and re-randomize every slot.
 
+        ``token`` is the scene that the slots share, a function of the eval's config and its arguments. ``draws`` maps
+        a slot index to what that slot alone draws in the scene, such as its seed, or to ``None`` where its client
+        sent no draw. It leaves out each slot that no client drives.
         ``slots`` is at most ``num_slots``, and ``None`` asks for ``num_slots``. An env that builds its slots at reset
         builds that many; an env with one slot ignores it.
         Return the ``slots`` field (one ``{'obs': ...}`` per slot), scene ``meta``, ``robot_meta``, and ``control_dt``
@@ -100,11 +109,12 @@ class EnvProtocol(ABC):
         other than its task's listed instruction also carries ``goal``.
         """
 
-    def reset_slot(self, token: Any, slot: int) -> dict[str, Any]:
-        """Re-randomize env slot ``slot`` alone, while the other slots of the batch keep their state.
+    def reset_slot(self, token: Any, draw: Any, slot: int) -> dict[str, Any]:
+        """Re-randomize env slot ``slot`` alone from ``draw``, while the other slots of the batch keep their state.
 
-        ``token`` is the token of the last reset of the batch. Return the fields of ``reset``; ``slots`` holds at least
-        the entry of ``slot``. An env that cannot reset one slot alone raises.
+        ``token`` is the token of the last reset of the batch, and ``draw`` is one value of the ``draws`` of ``reset``.
+        Return the fields of ``reset``; ``slots`` holds at least the entry of ``slot``. An env that cannot reset one
+        slot alone raises.
         """
         raise NotImplementedError(f'{type(self).__name__} resets no slot alone')
 
@@ -281,7 +291,7 @@ class EnvServer:
         in_batch = slot.phase in (_Phase.ENDED, _Phase.RESET_FAILED)
         env_slot = self._env_slots[index] if in_batch else self._free_env_slot()
         try:
-            answer = self._env.reset_slot(token, env_slot)
+            answer = self._env.reset_slot(token, request.msg.get(protocol.DRAW), env_slot)
         except Exception:
             if in_batch:
                 slot.phase = _Phase.RESET_FAILED
@@ -330,17 +340,19 @@ class EnvServer:
         return taken
 
     def _reset(self, indices: list[int]) -> None:
-        """Reset the env for the slots ``indices``, which then are the batch."""
+        """Reset the env for the slots ``indices``, which share one episode start."""
         requests = self._take_pending(indices)
         try:
             tokens = {protocol.encode(request.msg[protocol.TOKEN]) for request in requests.values()}
             if len(tokens) > 1:
                 raise ValueError(
-                    f'{len(requests)} slots asked for {len(tokens)} different resets at once, but all slots of one env '
+                    f'{len(requests)} slots asked for {len(tokens)} different tokens at once, but all slots of one env '
                     'server share one scene and one task: run every client of this server in one task order'
                 )
             self._batch_token = None  # a reset that raises leaves the env in no known scene
-            answer = self._env.reset(next(iter(requests.values())).msg[protocol.TOKEN], self._batch_size)
+            token = next(iter(requests.values())).msg[protocol.TOKEN]
+            draws = {self._env_slots[index]: request.msg.get(protocol.DRAW) for index, request in requests.items()}
+            answer = self._env.reset(token, draws, self._batch_size)
         except Exception as e:
             for index, request in requests.items():
                 self._slots[index].phase = _Phase.RESET_FAILED
@@ -372,6 +384,15 @@ class EnvServer:
                 self._slots[index].phase = _Phase.ENDED
             request.reply.put(frame)
 
+    def _slots_on_batch_token(self, batch: list[int]) -> list[int]:
+        """The slots of ``batch`` whose parked reset asks for the token of the batch again."""
+        pending = [(index, self._slots[index].pending) for index in batch]
+        return [
+            index
+            for index, request in pending
+            if request is not None and protocol.encode(request.msg.get(protocol.TOKEN)) == self._batch_token
+        ]
+
     def _advance(self) -> None:
         """Run the batch step or the batch reset, or start a batch, if every slot it waits for is ready."""
         in_batch = (_Phase.WAITING, _Phase.RUNNING, _Phase.ENDED, _Phase.RESET_FAILED)
@@ -382,7 +403,7 @@ class EnvServer:
                 if all(self._slots[index].pending is not None for index in running):
                     self._step(running)
             elif all(self._slots[index].phase is _Phase.WAITING for index in batch):
-                self._reset(batch)
+                self._reset(self._slots_on_batch_token(batch) or batch)
             return
         joining = [index for index, slot in enumerate(self._slots) if slot.phase is _Phase.JOINING]
         size = self._joining_batch_size()

@@ -263,6 +263,7 @@ class RigShape(Name, described_as='a rig shape'):
     molmospaces: ClassVar[RigShape]
     robolab: ClassVar[RigShape]
     abc: ClassVar[RigShape]
+    robodojo: ClassVar[RigShape]
 
     _constants: ClassVar[dict[str, RigShape]] = {}
 

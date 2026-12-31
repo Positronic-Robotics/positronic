@@ -8,7 +8,7 @@ With ``--max-envs`` above one it also checks a batch of clones, in an env of its
 
 Run a check script on a RoboLab-capable box as the launcher runs ``serve.py`` (AppLauncher flags apply)::
 
-    PYTHONPATH=positronic/simulator/env_server \
+    PYTHONPATH=positronic/simulator/env_server:positronic/drivers/roboarm/standalone \
         uv run --extra isaac50 --project <robolab clone> positronic/simulator/robolab/droid_validate.py --headless
 
 On the Isaac Sim 6 stack, the flags are ``--python 3.12 --extra isaac60 --with websockets==17.1``, and
@@ -50,7 +50,7 @@ def token(cameras: str) -> dict:
 
 def reset(env: RobolabEnv, token: dict) -> dict:
     """Reset the env under validation and report its one slot's frame: these checks drive a single scene."""
-    return protocol.slot_frame(env.reset(token), 0)
+    return protocol.slot_frame(env.reset(token, {}), 0)
 
 
 def step(env: RobolabEnv, action: dict) -> dict:

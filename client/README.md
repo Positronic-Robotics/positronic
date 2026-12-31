@@ -236,8 +236,8 @@ this release knows, such as `RigShape.franka`. The platform refuses a plan for a
 with `bad_request`, and `PlatformError.embodiments` holds the names that the plan can state. A platform that does not
 have the list answers 404, which raises `PlatformError` with `http_status` 404.
 
-The simulators are `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator, and `abc`, the ABC
-simulator.
+The simulators are `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator, `abc`, the ABC
+simulator, and `robodojo`, the RoboDojo simulator.
 
 A plan that names no `rig_shape` runs on a `franka`, a single-arm Franka. A station is one rig. Each station of that
 shape can take episodes of the plan, so one plan can run on more than one station. To name one station, see
@@ -438,7 +438,7 @@ client.set_station(created.submission_id, StationName('bench-a'))
 - After a change, the recorded episodes stay, and an episode that started ends on its station. So one plan can have
   episodes from two stations.
 - A station sends an additional camera image, for example a right stereo view, only to a policy server that names the
-  key of that image in its [needs](../positronic/policy/docs/needs.md#the-check-in-a-run).
+  key of that image in its [needs](../positronic/offboard/README.md#observation-requirements).
 - A retry under the same transaction key states the same `station` as the first request, also after a change.
 - A DAgger plan that names a station stays on that station.
 - A plan that `resumes` another one does not take its station. State `station` again.
@@ -882,10 +882,11 @@ refuses every other run: a run still going has a part-written prefix, and a run 
 `scores` reads its records off `submissions.get`. It also lists a finished rig plan, for the account
 that filed it (§Eval plans).
 
-`partial=true` also lists a rig plan that runs, or that waits for its labels. The page then holds the whole
-recording of each episode so far that counts or that waits for its label. `complete` is false on each page, also
-on the last one, until the plan ends. A list is whole only where each of its pages is complete. An episode that
-the lab rejects leaves the list and runs again, and its new recording has another key.
+`partial=true` also lists a rig plan that runs, that waits for its labels, or that was cancelled or failed. The
+page then holds the whole recording of each episode so far that counts or that waits for its label. `complete` is
+false on each page, also on the last one, until the plan ends. For a cancelled or failed plan, it is also false
+while a late label can bring back a recording. A list is whole only where each of its pages is complete. An episode
+that the lab rejects leaves the list and runs again, and its new recording has another key.
 
 `users.me` reports the plan's rules as a list of `QuotaLimit`, each with its own key, window and
 subject; `MeResponse.quota_for(QUOTA_SUBMISSIONS_DAY)` reads one by key, from the keys the package

@@ -1,5 +1,6 @@
 """The MolmoSpaces environment install, checked without uv or the network."""
 
+import os
 import sys
 import tomllib
 from pathlib import Path
@@ -9,6 +10,7 @@ import pytest
 from packaging.requirements import Requirement
 from packaging.version import Version
 
+from positronic.drivers.roboarm.standalone import motion_guard
 from positronic.simulator.env_server.client import EnvConnection
 from positronic.simulator.env_server.launcher import PYTHONPATH_ENV
 from positronic.simulator.molmo_spaces import launcher
@@ -27,6 +29,14 @@ def test_the_install_passes_the_overrides(tmp_path, monkeypatch):
 
     (args,) = installs
     assert args[args.index('--override') + 1] == str(launcher._MOLMO_OVERRIDES)
+
+
+def test_the_server_reaches_the_wire_modules_its_own_and_the_shared_arm_modules():
+    assert launcher.molmo_subprocess_env()[PYTHONPATH_ENV].split(os.pathsep) == [
+        str(launcher._ENV_SERVER_DIR),
+        str(launcher._MAPPING_DIR),
+        str(Path(motion_guard.__file__).parent),
+    ]
 
 
 def _requirements(path: Path) -> list[Requirement]:
