@@ -8,7 +8,6 @@ no result files.
 import argparse
 import os
 import sys
-import traceback
 import types
 from pathlib import Path
 from typing import Any
@@ -18,10 +17,10 @@ import keys
 import telemetry
 from env.camera_manager.capture.render_sync import add_zero_delay_kit_args  # pyright: ignore[reportMissingImports]
 from isaaclab.app import AppLauncher  # pyright: ignore[reportMissingImports]
-from physx_errors import PhysxErrors
+from physx_errors import PhysxErrors, exit_when_env_lost
 from renderer import wait_for_renderer
 from robodojo_env import RobodojoEnv
-from server import DEFAULT_JOIN_DEADLINE, EnvLost, EnvServer
+from server import DEFAULT_JOIN_DEADLINE, EnvServer
 
 parser = argparse.ArgumentParser(description='Serve RoboDojo over the env-server protocol.')
 parser.add_argument('--host', default='localhost')
@@ -72,7 +71,6 @@ _policy_client.WsModelClient = _NoPolicyClient  # pyright: ignore[reportAttribut
 sys.modules[_POLICY_CLIENT_MODULE] = _policy_client
 
 # RoboDojo's modules need the running app.
-import omni.physx  # noqa: E402  # pyright: ignore[reportMissingImports]
 import omni.usd  # noqa: E402  # pyright: ignore[reportMissingImports]
 from env.global_configs import (  # noqa: E402  # pyright: ignore[reportMissingImports]
     BENCHMARK,
@@ -80,7 +78,6 @@ from env.global_configs import (  # noqa: E402  # pyright: ignore[reportMissingI
     ROOT_DIR,
 )
 from omegaconf import OmegaConf  # noqa: E402  # pyright: ignore[reportMissingImports]
-from omni.physx.bindings._physx import ErrorEvent  # noqa: E402  # pyright: ignore[reportMissingImports]
 from src.eval_client.eval_env import create_eval_env  # noqa: E402  # pyright: ignore[reportMissingImports]
 from task.RoboDojo import task_registry  # noqa: E402  # pyright: ignore[reportMissingImports]
 from utils.cluttered_generator import UnStableError  # noqa: E402  # pyright: ignore[reportMissingImports]
@@ -142,24 +139,15 @@ def _eval_env(task: str, layout_set: int, num_envs: int) -> Any:
 
 
 def robodojo_env() -> RobodojoEnv:
-    errors = PhysxErrors(
-        omni.physx.get_physx_interface().get_error_event_stream(),
-        fatal_events={int(ErrorEvent.PHYSX_CUDA_ERROR), int(ErrorEvent.PHYSX_TOO_MANY_ERRORS)},
-    )
-    return RobodojoEnv(Path(ROOT_DIR).resolve(), _eval_env, UnStableError, errors.failure, args.max_envs)
+    physics_failure = PhysxErrors.of_isaac_sim().failure
+    return RobodojoEnv(Path(ROOT_DIR).resolve(), _eval_env, UnStableError, physics_failure, args.max_envs)
 
 
 def main() -> None:
     env = robodojo_env()
     # Under --timing the parent forwards the telemetry dir and run id through the environment. Inert otherwise.
-    try:
-        with telemetry.bind_from_env():
-            EnvServer(env, args.host, args.port, join_deadline=args.join_deadline).serve_forever()
-    except EnvLost:
-        # A normal exit closes the Isaac app, which does not end after PhysX lost the GPU.
-        traceback.print_exc()
-        sys.stderr.flush()
-        os._exit(1)
+    with exit_when_env_lost(), telemetry.bind_from_env():
+        EnvServer(env, args.host, args.port, join_deadline=args.join_deadline).serve_forever()
     simulation_app.close()
 
 
