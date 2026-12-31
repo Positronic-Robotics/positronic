@@ -17,6 +17,12 @@ from yam_env import YamAbcEnv, YamEnv
 from robolab.core.sensors.contact_sensor_utils import (  # pyright: ignore[reportMissingImports]
     get_batch_contact_sensor,
 )
+from robolab.core.utils.isaaclab_compat import (  # pyright: ignore[reportMissingImports]
+    as_torch,
+    quat_isaaclab_to_wxyz,
+    write_root_pose,
+    write_root_velocity,
+)
 
 # The env class of each ``--robot`` name, and its robot in ``keys``.
 _ENVS = {'yam_env:YamEnv': (YamEnv, keys.YAM), 'yam_env:YamAbcEnv': (YamAbcEnv, keys.YAM_ABC)}
@@ -114,7 +120,7 @@ def _check_yam_refused_delta_holds(env: YamEnv) -> None:
 
 
 def _finger_joints(env: YamEnv, side: str) -> tuple[float, float]:
-    names, q = env._robot.data.joint_names, env._robot.data.joint_pos[0]
+    names, q = env._robot.data.joint_names, as_torch(env._robot.data.joint_pos)[0]
     finger = float(q[names.index(f'{side}_{yam_spec.FINGER_JOINT}')])
     return finger, float(q[names.index(f'{side}_{yam_spec.FINGER_MIMIC_JOINT}')])
 
@@ -147,12 +153,12 @@ def _check_yam_eef_pose(env: YamEnv) -> None:
     for _ in range(validate.SETTLE_STEPS):
         out = validate.step(env, _YAM_HOLD)
     data, origin = env._robot.data, env._env.scene.env_origins[0]
-    root = (data.root_pos_w[0] - origin).cpu().numpy()
+    root = (as_torch(data.root_pos_w)[0] - origin).cpu().numpy()
     assert np.allclose(root, 0.0, atol=1e-4), f'the robot root is at {root.tolist()} in the env, not at its origin'
     for side in yam_spec.SIDES:
         body = data.body_names.index(f'{side}_{yam_spec.GRIPPER_SITE}')
-        pos = (data.body_pos_w[0, body] - origin).cpu().numpy() + np.asarray(env.STATION.root_in_world)
-        quat = data.body_quat_w[0, body].cpu().numpy()
+        pos = (as_torch(data.body_pos_w)[0, body] - origin).cpu().numpy() + np.asarray(env.STATION.root_in_world)
+        quat = quat_isaaclab_to_wxyz(as_torch(data.body_quat_w)[0, body]).cpu().numpy()
         obs = out[protocol.FRAME_OBS]
         reported_pos = obs[protocol.arm_channel(protocol.OBS_EEF_POS, side)]
         reported_quat = obs[protocol.arm_channel(protocol.OBS_EEF_QUAT, side)]
@@ -169,8 +175,9 @@ def _grasp_point(env: YamEnv, side: str) -> torch.Tensor:
     """The world point between the pads of ``side``'s hand, at the middle of the pads."""
     data = env._robot.data
     body = data.body_names.index(f'{side}_{yam_spec.WRIST_LINK}')
-    in_wrist = torch.tensor([yam_spec.PAD_MIDDLE_IN_WRIST], dtype=torch.float32, device=data.body_pos_w.device)
-    return data.body_pos_w[0, body] + quat_apply(data.body_quat_w[0:1, body], in_wrist)[0]
+    pos, quat = as_torch(data.body_pos_w)[0, body], as_torch(data.body_quat_w)[0:1, body]
+    in_wrist = torch.tensor([yam_spec.PAD_MIDDLE_IN_WRIST], dtype=torch.float32, device=pos.device)
+    return pos + quat_apply(quat, in_wrist)[0]
 
 
 def _put_at_rest(env: YamEnv, name: str, point: torch.Tensor) -> None:
@@ -179,11 +186,11 @@ def _put_at_rest(env: YamEnv, name: str, point: torch.Tensor) -> None:
     obj = rl_env.scene[name]
     pos, _quat = env._world.get_pose(name, is_relative=True, env_id=0)
     centre = torch.as_tensor(env._world.get_centroid(name, env_id=0), dtype=torch.float32, device=rl_env.device)
-    pose = obj.data.root_state_w[0:1, :7].clone()
+    pose = as_torch(obj.data.root_state_w)[0:1, :7].clone()
     pose[0, :3] = point - (centre - pos.to(rl_env.device))
     clone_0 = torch.tensor([0], device=rl_env.device)
-    obj.write_root_pose_to_sim(pose, env_ids=clone_0)
-    obj.write_root_velocity_to_sim(torch.zeros(1, 6, device=rl_env.device), env_ids=clone_0)
+    write_root_pose(obj, pose, env_ids=clone_0)
+    write_root_velocity(obj, torch.zeros(1, 6, device=rl_env.device), env_ids=clone_0)
 
 
 def _fingers_in_contact(env: YamEnv, name: str) -> set[str]:
