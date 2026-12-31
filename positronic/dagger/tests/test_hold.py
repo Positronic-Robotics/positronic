@@ -366,7 +366,7 @@ def test_the_policies_observe_whose_commands_the_rig_did_not_get_until_the_hold_
         Source([{TARGET_GRIP: 0.0}]),
         Source([{}, {TARGET_GRIP: 1.0}, {TARGET_GRIP: 1.0}, {TARGET_GRIP: 0.1}]),
     )
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     run = start_policy(runtime, SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
     try:
         steps = [_send(run, {_Q: [0.0, 0.0], GRIP: 0.0}) for _ in range(5)]
@@ -551,7 +551,7 @@ def test_switch_hold_offers_the_held_source_only_with_a_step_limit(step_limits: 
             return PolicyEnd.COMPLETE
 
     policy = SwitchHold(Dagger(Base(), Source([{}])), CHANNELS, step_limits)
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(policy.run(runtime, Capabilities())):
             pass
 
@@ -564,15 +564,15 @@ def test_switch_hold_gives_the_held_source_to_a_policy_that_declares_it_and_asks
             obs = yield Signature(required=OBS.TIME_KEYS, optional=(CONTROL_HELD,))
             for commands in ({}, {TARGET_GRIP: 1.0}, {TARGET_GRIP: 1.0}):
                 seen.append(obs.get(CONTROL_HELD))
-                obs = yield Step(commands, obs[OBS.TIME_NS])
+                obs = yield Step(commands, At(obs[OBS.TIME_NS]))
             return PolicyEnd.COMPLETE
 
     policy = SwitchHold(Dagger(Source([{TARGET_GRIP: 0.0}]), Manager()), CHANNELS, {None: LIMIT})
     offered = Capabilities(frozenset({GRIP, _Q, *OBS.TIME_KEYS}))
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(policy.run(runtime, offered)) as run:
             assert run.signature is not None
             assert CONTROL_HELD not in run.signature.required | run.signature.optional
             for _ in range(3):
-                run.send({_Q: [0.0, 0.0], GRIP: 0.0, **runtime.start_tick()})
+                run.send({_Q: [0.0, 0.0], GRIP: 0.0, **runtime.start_resumption()})
     assert seen == [None, None, M]
