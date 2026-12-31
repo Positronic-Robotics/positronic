@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from websockets.exceptions import ConnectionClosedError
 from websockets.frames import OP_PING
 from websockets.sync.client import connect
 from websockets.sync.server import ServerConnection
@@ -32,7 +33,7 @@ from positronic.simulator.env_server.adapter import EnvAdapter
 from positronic.simulator.env_server.client import EnvConnection
 from positronic.simulator.env_server.launcher import free_port
 from positronic.simulator.env_server.proxy import RemoteEnvControlSystem
-from positronic.simulator.env_server.server import DEFAULT_JOIN_DEADLINE, EnvProtocol
+from positronic.simulator.env_server.server import DEFAULT_JOIN_DEADLINE, EnvLost, EnvProtocol, EnvServer
 from positronic.simulator.env_server.tests.conftest import serve_env
 from positronic.simulator.env_server.tests.mujoco_env import make_mujoco_env
 from positronic.tests.testing_coutils import drive_scheduler
@@ -437,6 +438,49 @@ def test_a_slot_whose_reset_failed_cannot_step():
             conn.step(_action(0.0))
 
 
+_LOST = 'the simulator stopped'
+
+
+class _LostScene(_ClonedScene):
+    """A scene whose simulator fails for good in the reset of ``_FAILING_TOKEN``, or else in the first step."""
+
+    def reset(self, token: Any, draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
+        if token == _FAILING_TOKEN:
+            raise EnvLost(_LOST)
+        return super().reset(token, draws, slots)
+
+    def step(self, actions: dict[int, dict[str, Any]]) -> dict[str, Any]:
+        raise EnvLost(_LOST)
+
+
+@contextmanager
+def _serve_until_lost(env: EnvProtocol) -> Iterator[tuple[str, int]]:
+    """Serve ``env``, whose loss must end the server in the block."""
+    host, port = 'localhost', free_port()
+    server = EnvServer(env, host, port)
+    with ThreadPoolExecutor(1) as pool:
+        serving = pool.submit(server.serve_forever)
+        try:
+            yield host, port
+            with pytest.raises(EnvLost, match=_LOST):
+                serving.result(timeout=10.0)
+        finally:
+            server.shutdown()
+
+
+@pytest.mark.timeout(60.0)
+@pytest.mark.parametrize('token', [_FAILING_TOKEN, 'known scene'])
+def test_a_lost_env_fails_the_request_of_each_slot_with_its_reason_and_ends_the_server(token: str):
+    def run_until_lost(conn: EnvConnection) -> None:
+        with pytest.raises(ConnectionClosedError, match=_LOST):
+            conn.reset(token)
+            conn.step(_action(0.0))
+
+    with _serve_until_lost(_LostScene(ends_at=[9, 9])) as (host, port):
+        first, second = _connect(host, port), _connect(host, port)
+        _together(partial(run_until_lost, first), partial(run_until_lost, second))
+
+
 @pytest.mark.timeout(60.0)
 def test_a_batch_resets_at_its_join_deadline_when_no_request_comes(monkeypatch):
     """The server wakes at the deadline, not at its next idle check, which this test moves far away."""
@@ -791,6 +835,50 @@ def _drive_one_proxy(
         proxy.reset(params or {})
         drive_scheduler(scheduler, steps=4)
         return grip_rx.value
+
+
+class _TwoResets(pimm.ControlSystem):
+    """Asks for two resets one after the other, and goes on when one fails."""
+
+    def __init__(self):
+        self.reset = pimm.calls.ControlSystemCaller[Any, None](self)
+        self.failures: list[Exception] = []
+
+    def run(self, should_stop: pimm.SignalReceiver, clock: pimm.Clock) -> Iterator[pimm.Command]:
+        for _ in range(2):
+            answer = self.reset({})
+            while not answer.done():
+                yield pimm.Yield()
+            try:
+                answer.result()
+            except Exception as failure:
+                self.failures.append(failure)
+
+
+def _ask_for_two_resets(host: str, port: int, token: str) -> _TwoResets:
+    adapter, driver = _GripAdapter(0.0), _TwoResets()
+    adapter.reset_token = lambda params: token
+    with pimm.World(virtual_time=True) as world:
+        proxy = RemoteEnvControlSystem(adapter, nullcontext((host, port)))
+        world.connect(driver.reset, proxy.env_reset)
+        world.run([driver, proxy])
+    return driver
+
+
+@pytest.mark.timeout(60.0)
+def test_a_reset_that_finds_the_server_gone_ends_the_run():
+    with _serve_until_lost(_LostScene(ends_at=[9])) as (host, port):
+        with pytest.raises(ConnectionClosedError, match=_LOST):
+            _ask_for_two_resets(host, port, _FAILING_TOKEN)
+
+
+@pytest.mark.timeout(60.0)
+def test_a_run_goes_on_after_a_reset_that_the_env_refuses():
+    with serve_env(_ClonedScene(ends_at=[9])) as (host, port):
+        driver = _ask_for_two_resets(host, port, _FAILING_TOKEN)
+    assert [str(failure) for failure in driver.failures] == [
+        f"env server: ValueError: no scene for '{_FAILING_TOKEN}'"
+    ] * 2
 
 
 @pytest.mark.timeout(60.0)
