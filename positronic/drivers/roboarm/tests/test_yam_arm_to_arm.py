@@ -158,6 +158,17 @@ def test_an_arm_that_went_back_goes_on_to_its_last_pose_with_no_new_command(
     assert np.max(np.diff(turned[back:])) > 1e-3  # it goes on
 
 
+def _hand_sent(trace: pair_harness.PairTrace, arm: int, from_s: float, to_s: float) -> np.ndarray:
+    """Where the joints sent put the hand of ``arm`` in the world frame, between two times of the case."""
+    sent, mount, kin = trace.traces[arm], pair_harness.MOUNTS[arm], YamKinematics()
+    span = (sent.times > sent.start_s + from_s) & (sent.times < sent.start_s + to_s)
+    return np.array([(mount * kin.fk(q[:6])).translation for q in sent.sent[span]])
+
+
+def _travel(hand: np.ndarray) -> float:
+    return float(np.sum(np.linalg.norm(np.diff(hand, axis=0), axis=1)))
+
+
 @pytest.mark.parametrize('servo_on', [False, True], ids=['follow', 'servo'])
 def test_a_hand_that_the_other_arm_keeps_from_a_still_target_rests_near_it(
     servo_on: bool, judge_model: MenagerieYamPair
@@ -179,12 +190,35 @@ def test_a_hand_that_the_other_arm_keeps_from_a_still_target_rests_near_it(
     case = pair_harness.PairCase(0, (arms[0], arms[1]), CLEAN_LINK, duration_s=duration_s)
     trace = pair_harness.run_pair(case, guard=True, servo_on=servo_on)
     _assert_apart(pair_harness.judge_pair(trace, judge_model))
-    right = trace.traces[1]
-    last = (right.times > right.start_s + 5.0) & (right.times < right.start_s + duration_s)
-    mount, kin = pair_harness.MOUNTS[1], YamKinematics()
-    hand = np.array([(mount * kin.fk(q[:6])).translation for q in right.sent[last]])
-    assert np.sum(np.linalg.norm(np.diff(hand, axis=0), axis=1)) < 0.005
+    hand = _hand_sent(trace, 1, 5.0, duration_s)
+    assert _travel(hand) < 0.005
     assert np.linalg.norm(hand[-1] - targets[1].translation) < 0.045
+
+
+@pytest.mark.parametrize(
+    ('joints', 'at_s'),
+    [
+        (([-1.08, 1.71, 0.82, 0.54, 0.52, -0.93], [0.79, 1.93, 1.02, 0.55, -0.35, -0.26]), (0.31, 0.33)),
+        (([-0.96, 1.93, 1.17, 0.58, 0.56, -0.62], [1.25, 1.71, 1.25, -0.45, -0.36, -0.57]), (0.51, 0.08)),
+    ],
+    ids=['right-slides', 'left-slides'],
+)
+def test_two_arms_on_the_servo_that_keep_each_other_from_still_targets_both_rest(
+    joints: tuple[list[float], list[float]], at_s: tuple[float, float], judge_model: MenagerieYamPair
+):
+    duration_s, kin = 9.0, YamKinematics()
+    targets = [mount * kin.fk(np.array(q)) for mount, q in zip(pair_harness.MOUNTS, joints, strict=True)]
+    arms = []
+    for target, start_s in zip(targets, at_s, strict=True):
+        steps = (harness.Step(start_s, harness.Kind.POSE, command.CartesianPosition(target)),)
+        arms.append(harness.Case(0, steps, harness.Faults(), duration_s=duration_s))
+    case = pair_harness.PairCase(0, (arms[0], arms[1]), CLEAN_LINK, duration_s=duration_s)
+    trace = pair_harness.run_pair(case, guard=True, servo_on=True)
+    _assert_apart(pair_harness.judge_pair(trace, judge_model))
+    for arm, target in enumerate(targets):
+        hand = _hand_sent(trace, arm, 5.5, duration_s)
+        assert np.linalg.norm(hand[-1] - target.translation) > 0.02  # the other arm keeps it from its target
+        assert _travel(hand) < 0.005
 
 
 def test_with_no_box_two_arms_that_reach_into_the_middle_stay_apart(judge_model: MenagerieYamPair):

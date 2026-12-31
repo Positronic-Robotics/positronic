@@ -400,7 +400,7 @@ class ArmToArmGuard:
     ) -> bool:
         """Whether the arm rests at the joints ``sent`` in place of the step to ``admitted``. It rests where the other
         arm ``turned`` that step, the slide toward the target is over, and the step does not bring the arm nearer to
-        the target. A step that takes a pair nearer than its gap apart is always free."""
+        the target. A step that takes a pair nearer than its gap clearly apart is free."""
         other_moves = self._clock.now() - self._other_moved_at <= self._REST_S
         if aim is None or self._mode is not _Mode.FOLLOW or other_moves:
             self._slide = None
