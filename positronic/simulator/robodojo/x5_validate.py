@@ -8,7 +8,7 @@ Run it on a GPU host after ``launcher.ensure_robodojo`` builds RoboDojo's enviro
 
     cd ~/.cache/positronic/robodojo/src
     PYTHONPATH=<positronic>/positronic/simulator/env_server:. OMNI_KIT_ACCEPT_EULA=YES \\
-        .venv/bin/python <positronic>/positronic/simulator/robodojo/x5_validate.py --headless
+        .venv-isaac60/bin/python <positronic>/positronic/simulator/robodojo/x5_validate.py --headless
 """
 
 import xml.etree.ElementTree as ET

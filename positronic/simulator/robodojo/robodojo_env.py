@@ -88,6 +88,9 @@ class RobodojoEnv(EnvProtocol):
 
     # The fields of the result of RoboDojo's IK, and its status for a solution.
     _IK_STATUS, _IK_SOLVED, _IK_JOINTS = 'status', 'Success', 'joint_value'
+    # The most episodes at a time of a task. With 10 toasters in one scene, the GPU solver of Isaac Sim 6.0.1 crashes at
+    # the first reset, and larger PhysX buffers do not help.
+    _TASK_LIMITS = {'make_toast': 5}
 
     def __init__(
         self, root: Path, eval_env: Callable[[str, int, int], Any], unstable_layout: type[Exception], max_envs: int = 1
@@ -312,7 +315,10 @@ class RobodojoEnv(EnvProtocol):
         num_envs = self._max_envs if slots is None else slots
         if not 1 <= num_envs <= self._max_envs:
             raise ValueError(f'{num_envs} slots asked for, but this server steps 1 to {self._max_envs}')
-        native = self._native_env(token[keys.TOKEN_TASK], int(token[keys.TOKEN_LAYOUT_SET]), num_envs)
+        task = token[keys.TOKEN_TASK]
+        if num_envs > (limit := self._TASK_LIMITS.get(task, num_envs)):
+            raise ValueError(f'Isaac Sim steps at most {limit} episodes of {task} at once, not {num_envs}')
+        native = self._native_env(task, int(token[keys.TOKEN_LAYOUT_SET]), num_envs)
         self._slots = [_Slot() for _ in range(num_envs)]
         for slot, draw in draws.items():
             self._slots[slot].attempts = draw[keys.DRAW_ATTEMPT]

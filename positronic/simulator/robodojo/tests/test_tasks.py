@@ -146,11 +146,18 @@ def test_a_trial_count_runs_that_many_layouts_of_each_task_from_the_first(listin
     assert [layout for _, _, layout in _layouts(trials)] == [0, 1, 2, 3, 0, 1, 2, 3]
 
 
-@pytest.mark.parametrize(('layout_set', 'layouts'), [(0, [*range(29), 30]), (1, [*range(30)])])
+@pytest.mark.parametrize(
+    ('task', 'layout_set', 'layouts'),
+    [
+        ('general_pickup', 0, [*range(29), 30]),
+        ('general_pickup', 1, [*range(30)]),
+        ('fill_egg_holder', 0, [*range(10), 11, 12, 13, *range(15, 29), 30, 31, 32]),
+    ],
+)
 def test_the_next_layout_takes_the_place_of_one_that_is_unstable_every_time(
-    monkeypatch: pytest.MonkeyPatch, listing: _Listing, layout_set: int, layouts: list[int]
+    monkeypatch: pytest.MonkeyPatch, listing: _Listing, task: str, layout_set: int, layouts: list[int]
 ):
-    record = _record('general_pickup', '', step_limit=200, eval_nums=30)
+    record = _record(task, '', step_limit=200, eval_nums=30)
     monkeypatch.setattr(listing, 'tasks', lambda selection: [record])
 
     trials = list(robodojo_cfg.benchmark.override(layout_set=layout_set).instantiate().tasks())

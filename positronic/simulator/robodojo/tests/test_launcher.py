@@ -202,7 +202,7 @@ def test_the_robot_configs_take_the_asset_path_after_the_fetch(spawned: SimpleNa
     (configure,) = [run for run in spawned.runs if 'update_embodiment_config_path.py' in ' '.join(run.command)]
 
     assert spawned.runs.index(configure) > spawned.runs.index(_fetch(spawned))
-    assert configure.command[0] == str(spawned.src / '.venv' / 'bin' / 'python')
+    assert configure.command[0] == str(spawned.src / '.venv-isaac60' / 'bin' / 'python')
     assert configure.cwd == str(spawned.src)
 
 
@@ -210,7 +210,7 @@ def test_the_robot_configs_take_the_asset_path_after_the_fetch(spawned: SimpleNa
 def test_the_server_runs_in_the_checkout_and_reaches_the_wire_modules_and_robodojo(spawned: SimpleNamespace):
     server = spawned.server
 
-    assert server['command'][:2] == [str(spawned.src / '.venv' / 'bin' / 'python'), str(launcher._ENV_SCRIPT)]
+    assert server['command'][:2] == [str(spawned.src / '.venv-isaac60' / 'bin' / 'python'), str(launcher._ENV_SCRIPT)]
     assert server['cwd'] == str(spawned.src)
     assert server['env']['PYTHONPATH'].split(':') == [
         str(Path(launcher.__file__).parents[1] / 'env_server'),
@@ -234,9 +234,9 @@ def test_each_package_has_one_constraint():
     assert len(names) == len(set(names))
 
 
-def test_isaac_sims_starlette_overrides_the_pin_of_isaac_lab():
-    # Isaac Lab pins starlette==0.49.1, and Isaac Sim's fastapi takes starlette<0.46: uv resolves neither alone.
-    assert 'starlette==0.45.3' in _pins(launcher._ROBODOJO_OVERRIDES)
+def test_each_override_is_the_version_that_the_constraints_pin():
+    # uv ignores the constraint of a package that has an override, so a difference is a silent downgrade.
+    assert set(_pins(launcher._ROBODOJO_OVERRIDES)) <= set(_pins(launcher._ROBODOJO_CONSTRAINTS))
 
 
 def _flag(command: list[str], name: str) -> str:
