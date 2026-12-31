@@ -688,7 +688,7 @@ class _Arm(DriverRun[command.CommandType]):
             if self._setpoint is not None:
                 self.setpoint_out.emit(self._setpoint)
             if self._arm_to_arm is not None:
-                self.other_arm_bindings_out.emit(self._arm_to_arm.held_commands)
+                self.other_arm_bindings_out.emit(self._arm_to_arm.holds)
             if self._force_cap_n != self._reported_force_cap_n:
                 self.emit_meta()
         except Exception:

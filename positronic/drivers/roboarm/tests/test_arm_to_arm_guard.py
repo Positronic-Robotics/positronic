@@ -670,10 +670,10 @@ def test_a_command_counts_once_however_long_the_other_arm_holds_it():
     right.guard.start_command()
     right.target = INTO_MIDDLE[1]
     arms.run(4.0)
-    assert right.guard.held_commands == 1
+    assert right.guard.holds == 1
     right.guard.start_command()
     arms.run(0.5)
-    assert right.guard.held_commands == 2
+    assert right.guard.holds == 2
 
 
 def _swaying() -> _Pair:
@@ -699,14 +699,14 @@ def test_an_arm_that_comes_no_nearer_to_a_still_target_rests():
     arms = _swaying()
     right = arms.arms[1]
     arms.run(3.0)
-    held = right.guard.held_commands
+    held = right.guard.holds
     arms.run(3.0)
     assert _turned_rad(right, 3.0) < 1e-3
     assert right.guard.holding
     assert arms.nearest().room_m >= -ROUNDING_M
     missed = [right._miss(joints) for joints in right.came]
     assert missed[-1] < min(missed) + 0.05
-    assert right.guard.held_commands == held
+    assert right.guard.holds == held
 
 
 def test_an_arm_with_no_target_to_come_nearer_to_goes_on():
@@ -724,7 +724,7 @@ def test_a_rest_counts_beside_the_command_that_the_other_arm_holds():
         right.streams = streams
         right.guard.start_command()
         arms.run(4.0)
-        counts.append(right.guard.held_commands)
+        counts.append(right.guard.holds)
     assert counts[1] == counts[0] + 1
 
 

@@ -117,17 +117,6 @@ class Aim:
     miss: Callable[[np.ndarray], float]
 
 
-@dataclass
-class _Slide:
-    """The slide of an arm along the other arm, while its target stands still and the other arm rests."""
-
-    target: np.ndarray
-    at: np.ndarray  # the joints sent when the other arm turned a step last
-    nearest: float = np.inf  # the least miss of the joints sent
-    turned_rad: float = 0.0  # how far the joints turned since the slide came to ``nearest``
-    over: bool = False  # the slide comes no nearer: the arm rests
-
-
 class HeldByOtherArm(TimeoutError):
     """A blocking move that the other arm held until its deadline."""
 
@@ -198,6 +187,18 @@ class _Mode(Enum):
     WAIT = auto()  # it waits for the other arm to move on
 
 
+@dataclass
+class _Slide:
+    """The slide of an arm along the other arm, while its target stands still and the other arm rests."""
+
+    target: np.ndarray
+    at: np.ndarray  # the joints sent when the other arm turned a step last
+    miss: float = np.inf  # how far ``at`` is from the target, as ``Aim.miss``
+    nearest: float = np.inf  # the least ``miss`` of the slide
+    turned_rad: float = 0.0  # how far the joints turned since the slide came to ``nearest``
+    over: bool = False  # the slide comes no nearer: the arm rests
+
+
 class ArmToArmGuard:
     """Keeps the parts of one arm clear of the other arm, and sends its own pose to the other arm."""
 
@@ -244,8 +245,8 @@ class ArmToArmGuard:
         self._other_rest: np.ndarray | None = None  # the rigid parts of the other arm when it moved last
         self._last: ArmPose | None = None  # the pose that this arm sent last
         self.holding = False  # the last step was held
-        self.held_commands = 0  # the commands that the other arm kept this arm short of, and the rests of a slide
-        self._counted = True  # the command in force is in ``held_commands``
+        self.holds = 0  # the commands that the other arm kept this arm short of, and the rests of a slide
+        self._counted = True  # the command in force is in ``holds``
         self._slide: _Slide | None = None  # None until the other arm turns a step toward a still target
         self._held_since: float | None = None
         self._free_since: float | None = None
@@ -308,7 +309,7 @@ class ArmToArmGuard:
         return True
 
     def start_command(self) -> None:
-        """A new command is in force: it counts once in ``held_commands`` where the other arm holds it."""
+        """A new command is in force: it counts once in ``holds`` where the other arm holds it."""
         self._counted = False
 
     def way_out(self, sent: np.ndarray) -> np.ndarray | None:
@@ -346,7 +347,9 @@ class ArmToArmGuard:
         silent = self.silent
         admitted = sent if silent and not shutting_down else self._admitted(sent, read, joints, within, checked)
         turned = bool(np.max(np.abs(admitted - joints)) > self._ROUNDING_RAD) and not silent
-        if rests := self._rests(aim, sent, read, admitted, turned=turned):
+        self._track_slide(aim, sent, turned=turned)
+        rests = turned and self._rests(aim, sent, read, admitted)
+        if rests:
             admitted = sent
         now = self._clock.now()
         wanted = np.max(np.abs(joints - sent))
@@ -379,38 +382,36 @@ class ArmToArmGuard:
             joints = checked(sent + np.clip(clear * min(1.0, most / max(farthest, 1e-12)), *within))
         return sent
 
-    def _slide_on(self, aim: Aim, sent: np.ndarray, miss: float) -> _Slide:
-        """The slide toward ``aim``, after the other arm turned a step from the joints ``sent``, which are ``miss`` from
-        the target. A rest of the arm counts once in ``held_commands``."""
+    def _track_slide(self, aim: Aim | None, sent: np.ndarray, *, turned: bool) -> None:
+        """Follow the slide toward ``aim`` to the joints ``sent``, from which the other arm ``turned`` the next step or
+        not. A new target or a move of the other arm ends it. A slide that is over counts once in ``holds``."""
+        other_moves = self._clock.now() - self._other_moved_at <= self._REST_S
+        if aim is None or self._mode is not _Mode.FOLLOW or other_moves:
+            self._slide = None
+            return
+        if self._slide is not None and not np.array_equal(self._slide.target, aim.target):
+            self._slide = None
+        if not turned:
+            return
         slide = self._slide
         if slide is None:
             slide = self._slide = _Slide(aim.target, sent)
-        if miss < slide.nearest - self._NEARER:
-            slide.nearest, slide.turned_rad = miss, 0.0
+        slide.miss = aim.miss(sent)
+        if slide.miss < slide.nearest - self._NEARER:
+            slide.nearest, slide.turned_rad = slide.miss, 0.0
         else:
             slide.turned_rad += float(np.max(np.abs(sent - slide.at)))
         slide.at = sent
         if not slide.over and slide.turned_rad > self._SLIDE_RAD:
             slide.over = True
-            self.held_commands += 1
-        return slide
+            self.holds += 1
 
-    def _rests(
-        self, aim: Aim | None, sent: np.ndarray, read: np.ndarray, admitted: np.ndarray, *, turned: bool
-    ) -> bool:
-        """Whether the arm rests at the joints ``sent`` in place of the step to ``admitted``. It rests where the other
-        arm ``turned`` that step, the slide toward the target is over, and the step does not bring the arm nearer to
-        the target. A step that takes a pair nearer than its gap clearly apart is free."""
-        other_moves = self._clock.now() - self._other_moved_at <= self._REST_S
-        if aim is None or self._mode is not _Mode.FOLLOW or other_moves:
-            self._slide = None
-            return False
-        if self._slide is not None and not np.array_equal(self._slide.target, aim.target):
-            self._slide = None
-        if not turned:
-            return False
-        miss = aim.miss(sent)
-        if not self._slide_on(aim, sent, miss).over or aim.miss(admitted) < miss:
+    def _rests(self, aim: Aim | None, sent: np.ndarray, read: np.ndarray, admitted: np.ndarray) -> bool:
+        """Whether the arm rests at the joints ``sent`` in place of a turned step to ``admitted``: the slide is over,
+        and the step brings the arm no nearer to the target. A step that takes a pair nearer than its gap clearly apart
+        is free."""
+        slide = self._slide
+        if aim is None or slide is None or not slide.over or aim.miss(admitted) < slide.miss:
             return False
         return not self._goes_apart(sent, read, admitted - sent)
 
@@ -427,7 +428,7 @@ class ArmToArmGuard:
 
     def _report_hold(self, silent: bool) -> None:
         if not self._counted:
-            self.held_commands += 1
+            self.holds += 1
             self._counted = True
         if silent:
             self._log.warning('The arm holds still: it hears nothing from the other arm', key='silent')
