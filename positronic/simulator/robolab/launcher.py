@@ -57,6 +57,14 @@ class IsaacStack(StrEnum):
         return {IsaacStack.ISAAC50: (), IsaacStack.ISAAC60: ('websockets==17.1',)}[self]
 
     @property
+    def kit_args(self) -> tuple[str, ...]:
+        """The settings that Isaac Sim starts with, as arguments of the env server. Isaac Lab 3 turns on geometry
+        streaming, which leaves every mesh out of the image when the GPU memory runs low. ``/UJITSO/enabled`` stays on:
+        UJITSO also holds the cache of the collision meshes, and a scene builds about four times slower without it."""
+        no_streaming = '--kit_args=--/UJITSO/geometry=false --/persistent/UJITSO/geometry=false'
+        return {IsaacStack.ISAAC50: (), IsaacStack.ISAAC60: (no_streaming,)}[self]
+
+    @property
     def venv(self) -> str:
         """The venv of the stack in the RoboLab checkout. Each stack has its own, so a sync of one stack leaves a
         running server of the other as it is. Isaac Sim 5 keeps uv's default, which hosts set up before hold."""
@@ -150,6 +158,7 @@ def _spawn(
         '--join-deadline',
         str(join_deadline),
         *(arg for lib in task_libs for arg in ('--task-lib', str(lib))),
+        *stack.kit_args,
         '--headless',
     ]
     # Isaac Sim prompts for its EULA on stdin at first launch; the server is headless, so accept it here.
