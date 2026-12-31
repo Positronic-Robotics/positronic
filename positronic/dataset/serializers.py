@@ -5,7 +5,7 @@ import numpy as np
 
 import pimm
 from positronic import geom, keys
-from positronic.drivers.camera import CameraFrame
+from positronic.drivers.camera import RIGHT_SIZE, CameraFrame
 from positronic.drivers.roboarm import BoxSide, RobotStatus, Setpoint, State
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
@@ -39,6 +39,16 @@ class Serializers:
     and the Harness observation assembly. Each method owns a domain type's split into the
     canonical ``name + suffix`` entries.
     """
+
+    # TODO(#638): Expose native signals instead of declaring the possible serializer entries.
+    ARM_STATE = (keys.STATUS_SUFFIX, keys.JOINTS_SUFFIX, keys.JOINT_VEL_SUFFIX, keys.EE_POSE_SUFFIX)
+    GUARD = (
+        keys.GUARD_BINDINGS_SUFFIX,
+        keys.GUARD_SELF_BINDINGS_SUFFIX,
+        keys.GUARD_DEEPEST_SUFFIX,
+        keys.GUARD_COMMITTED_TARGET_SUFFIX,
+    )
+    SETPOINT = (keys.JOINTS_SUFFIX, keys.GRIP_SUFFIX, keys.FROM_SERVO_SUFFIX)
 
     @staticmethod
     def transform_3d(x: geom.Transform3D) -> np.ndarray:
@@ -127,6 +137,11 @@ class Serializers:
     def command(value: Any) -> Any:
         """Serialize the value of any command channel: a ``CommandType`` through ``robot_command``, else as is."""
         return Serializers.robot_command(value) if isinstance(value, CommandType) else value
+
+    @staticmethod
+    def camera_suffixes(meta: dict[str, Any]) -> tuple[str, ...]:
+        """The primary image and any right view delivered in the same frame. Depth has its own port."""
+        return ('', keys.output_suffix(keys.RIGHT_VIEW)) if meta.get(RIGHT_SIZE) is not None else ('',)
 
     @staticmethod
     def camera_images(data: pimm.shared_memory.NumpySMAdapter) -> np.ndarray | dict[str, np.ndarray]:

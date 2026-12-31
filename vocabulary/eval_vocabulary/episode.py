@@ -19,6 +19,9 @@ TERMINATED = 'eval.terminated'
 ENDED_BY = 'eval.ended_by'
 # The `PolicyEnd` of a trial that the policy ended. It is the policy's claim, not a verdict.
 POLICY_END = 'eval.policy_end'
+# The fault of a trial that ended because it could not go on, as the env or the harness names it. Absent for any other
+# trial.
+FAULT = 'eval.fault'
 # The instruction that the policy got, as it was at the end of the trial.
 TASK = 'task'
 # The signal of each instruction that the policy got: a sample at the first observation, and one at each change.
@@ -72,6 +75,19 @@ ABC_REWARD_SIGNAL = f'{ABC_TASK_EVAL_SIGNAL}.reward'
 # `MOLMO_REWARD_SIGNAL` is the task's own reward at that step, which MolmoSpaces defines per task.
 MOLMO_TASK_METRICS_SIGNAL = 'task_metrics'
 MOLMO_REWARD_SIGNAL = f'{MOLMO_TASK_METRICS_SIGNAL}.reward'
+
+# RoboDojo's process score at each step, from 0 to 100. RoboDojo scores a failed episode as its last value over 100.
+ROBODOJO_PROCESS_SCORE_SIGNAL = 'process_score'
+# RoboDojo's counters of the task's checks at each step, one signal per counter: `<ROBODOJO_CHECKS_SIGNAL>.<counter>`.
+ROBODOJO_CHECKS_SIGNAL = 'checks'
+# The pose of each object of a RoboDojo layout at each step, as one signal per object:
+# `<ROBODOJO_OBJECT_POSE_SIGNAL>.<object>`, the [x, y, z, qw, qx, qy, qz] of the object in the env frame.
+ROBODOJO_OBJECT_POSE_SIGNAL = 'object_pose'
+# The last gripper command of each RoboDojo arm at each step, 1 for open: `<ROBODOJO_COMMANDED_GRIP_SIGNAL>.<arm>`.
+ROBODOJO_COMMANDED_GRIP_SIGNAL = 'commanded_grip'
+# The `FAULT` of a RoboDojo trial whose layout RoboDojo finds unstable. RoboDojo's own eval leaves such a layout out of
+# its count.
+ROBODOJO_UNSTABLE_LAYOUT_FAULT = 'unstable_layout'
 
 
 class EndedBy(StrEnum):

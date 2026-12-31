@@ -1,5 +1,6 @@
 from .base import (
     Answer,
+    Capabilities,
     Obs,
     Policy,
     PolicyEnd,
@@ -12,6 +13,7 @@ from .base import (
     Sample,
     Signature,
     Step,
+    UnmetNeeds,
     prepare,
 )
 from .codecs import Codec, PolicyCommandError
@@ -29,9 +31,11 @@ __all__ = [
     'Runtime',
     'Sequential',
     'Signature',
+    'UnmetNeeds',
     'Step',
     'prepare',
     'Answer',
+    'Capabilities',
     'Obs',
     'Sample',
     'Codec',

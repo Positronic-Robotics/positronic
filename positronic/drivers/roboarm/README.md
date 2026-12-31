@@ -19,17 +19,38 @@ An arm that publishes no model, such as Kinova, states no frame for any pose sig
 `robot_meta` (`eval.NO_MODEL_ROBOT_META`). Its rig runs joint-only policies only: the harness refuses a policy that
 states frames there.
 
-A policy trained in some other end-effector frame carries the constant transform from the rig site to it
-(`ChangeEEFrame`, see [codec guide](../../policy/codecs/README.md#end-effector-frames)). The transform lets one
-checkpoint run on any embodiment that keeps the contract. At the start of each episode the harness compares the
-policy's `ee_frames` with the rig's. A remote policy gets its `ee_frames` from its server when its session opens, so
-the harness compares them then, before the first observation goes to the server. A policy observes only the poses it
-states at the rig's site. A policy that names another site is refused. The harness fails the episode at a pose command on
-a channel whose pose the policy does not state: `robot_command.pose` is the pose of the `robot_command` channel. So a
-policy that states none speaks joints only, and it observes no pose signal.
-
 `Impedance.frame` is the stiffness point, measured from the rig site. The Franka driver accepts an offset only, and
 refuses a turned frame. `DROID_IMPEDANCE` puts it at the flange.
+
+## Declaring pose frames in a policy
+
+Declare the frame of each pose the run reads or commands in its [signature](../../policy/DESIGN.md#observation-signatures).
+For example, a policy that reads the measured pose and drives the hand at the rig's grip point starts with:
+
+```python
+from positronic import keys
+from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
+from positronic.policy import Signature
+from positronic.policy.keys import OBS
+
+frame = EEFrame(site=GRIPPER_SITE)
+obs = yield Signature(
+    required=(OBS.TIME_NS, keys.EE_POSE),
+    ee_frames={keys.EE_POSE: frame, keys.TARGET_EE_POSE: frame},
+)
+```
+
+`keys.TARGET_EE_POSE` (`robot_command.pose`) is the pose of a Cartesian command on `keys.ROBOT_COMMAND`.
+Declaring its frame lets the policy command the hand without asking to observe the last target.
+
+A remote policy combines the frames declared by its server and client stack when the session opens.
+Before the first step, the harness and replay check the declared sites against the rig's. They reject a
+site mismatch, withhold undeclared poses and refuse Cartesian commands on channels whose pose the policy
+has not declared. The harness records the declarations under `inference.policy.ee_frames`.
+
+`Signature.merge` requires agreement on shared frames. `Signature.remap` translates frame keys along
+with input names. For a checkpoint trained in another frame, use
+[`ChangeEEFrame`](../../policy/codecs/README.md#end-effector-frames) to declare and convert the pose.
 
 ## Old recordings
 
@@ -55,6 +76,7 @@ pins the YAM constant to poses of the earlier model.
 | RoboLab (`simulator/robolab/`) | `gripper` | Ships the FR3 model unchanged. The env measures and drives at `robolab_eef`; `RobolabDroidAdapter` converts, and `robolab/droid_validate.py` checks that conversion against RoboLab's own scene. |
 | RoboLab YAM (`simulator/robolab/yam_spec.py`) | `gripper` | Each arm of the two-arm model carries a `<side>_gripper` link at the site of the i2rt model. `YamEnv` reports every pose in the world frame of the rig recordings, `YamAbcEnv` in ABC's world frame. |
 | MolmoSpaces (`simulator/molmo_spaces/`) | `gripper` | Ships the FR3 model unchanged. The env measures and drives at the 2F-85 grasp site, in the arm base `fr3_link0`. MolmoSpaces' own robot base is at the bottom of the stand below it. |
+| RoboDojo (`simulator/robodojo/`) | `gripper` | The bundled ARX X5 model (`assets/arx_x5`) carries the link `gripper` between the inner faces of the closed fingers. The env measures and drives at `link6`; `RobodojoAdapter` converts, and `robodojo/x5_validate.py` checks the model against RoboDojo's own scene. |
 | LIBERO (`simulator/libero/`) | `gripper` | `LiberoAdapter` takes the env's grip site to be the panda's `end_effector` (`PANDA_HAND_FRAME`); it is not ([#557](https://github.com/Positronic-Robotics/positronic/issues/557)). |
 | YAM (`yam/driver.py`) | `gripper` | The site in `yam.xml` and the link in the bundled URDF, 40.8 mm off the wrist axis, where the fingertips of the crank gripper meet. The linear gripper of the model closes on the axis. Each mount puts the arm-base frame 9.5 mm below the one of ABC's arm, so the same joints report the same `ee_pose` in both. The single arm is mounted there too, and records its mount. |
 | SO-101 (`so101/driver.py`) | `gripper` | Coincident with `gripper_frame_link`. |

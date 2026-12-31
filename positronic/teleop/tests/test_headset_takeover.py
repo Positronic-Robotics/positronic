@@ -405,7 +405,9 @@ def test_the_scripted_headset_takes_over_from_the_model_and_hands_back_in_each_h
             handoffs=2,
             model_sec=0.3,
         )
-        run = start_policy(runtime, SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}))
+        run = start_policy(
+            runtime, SwitchHold(policy, (keys.ROBOT_COMMAND, keys.TARGET_GRIP), {None: limit}), offered=OBS
+        )
         steps, end = _drive(run, 30.0, period_sec=CAMERA_PERIOD_SEC)
         trials.result(timeout=10)
     assert 'Completion unconfirmed' in caplog.text
@@ -1044,7 +1046,7 @@ def test_a_session_that_names_no_input_drives_with_the_headset_and_the_pedal_doe
 ):
     with _Headset(both_service) as headset, _Pedal(both_service) as pedal:
         with _in_thread(_ready_from, both_service, pedal, headset, 'Press B: Ready'):
-            run = start_policy(runtime, _policy(socket_path))
+            run = start_policy(runtime, _policy(socket_path), offered=OBS)
         assert both_service.state().teleop_input is TeleopInput.HEADSET
         pedal.hold(a=1.0)
         _assert_no_commands(both_service, run)
@@ -1061,7 +1063,9 @@ def test_a_session_that_names_the_leaders_drives_with_the_leaders_and_the_headse
     left = keys.LEFT_ARM
     with _Headset(both_service) as headset, _Pedal(both_service) as pedal:
         with _in_thread(_ready_from, both_service, headset, pedal, 'Press the right pedal: Ready'):
-            run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL', teleop_input='LEADERS'))
+            run = start_policy(
+                runtime, _policy(socket_path, arms='BIMANUAL', teleop_input='LEADERS'), offered=LEADER_OBS
+            )
         assert both_service.state().teleop_input is TeleopInput.LEADERS
         headset.hold(a=1.0)
         leaders[left].joints = FOLLOWER_JOINTS[left]
@@ -1087,7 +1091,7 @@ def test_a_pedal_press_in_the_first_sample_of_a_leader_trial_is_ready(
     # The pedal sends while no trial runs, and its next sample after the start of the trial presses confirm
     both_service.take_controls(pedal(0, {}))
     with _in_thread(ready):
-        run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL', teleop_input='LEADERS'))
+        run = start_policy(runtime, _policy(socket_path, arms='BIMANUAL', teleop_input='LEADERS'), offered=LEADER_OBS)
     assert both_service.phase is Phase.RUNNING
     run.close()
 

@@ -6,11 +6,16 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping
 from concurrent.futures import Executor as WorkerExecutor
 from contextlib import closing, contextmanager
-from typing import Any, ClassVar, Final, Generic, ParamSpec, Self, cast
+from types import MappingProxyType
+from typing import Any, ClassVar, Final, Generic, ParamSpec, Self, cast, overload
 
 from attr import dataclass, field
 from eval_vocabulary.episode import PolicyEnd
 from typing_extensions import TypeAliasType, TypeVar
+
+from positronic.drivers.roboarm.models import EEFrame
+from positronic.utils import merge_compatible
+from positronic.utils.lazy import OverlayMapping
 
 
 class NotAnswered(RuntimeError):
@@ -71,18 +76,135 @@ class UnmetNeeds(RuntimeError):
 
 
 @dataclass(frozen=True)
-class Signature:
-    """The interface of one run, expressed in the child's own observation names."""
+class Capabilities:
+    """The interface a parent offers its child: which observations it can supply and which commands it can accept.
 
-    required: tuple[str, ...] = ()
-    optional: tuple[str, ...] = ()
+    Only observation names are represented today. An observation can be absent on any given tick.
+    """
+
+    observations: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class Signature:
+    """The interface a run asks of its parent: which inputs it may read and which outputs the parent must accept.
+
+    The run reads only required and optional observations. ``ee_frames`` states the frame of
+    each pose it reads or commands. Stating a frame does not request the observation.
+    """
+
+    required: frozenset[str] = field(default=frozenset(), converter=frozenset)
+    optional: frozenset[str] = field(default=frozenset(), converter=frozenset)
+
+    # TODO(#638): Describe frames with the signals that carry poses.
+    ee_frames: Mapping[str, EEFrame] = field(factory=dict, hash=False)
+
+    def __attrs_post_init__(self) -> None:
+        object.__setattr__(self, 'ee_frames', MappingProxyType(dict(self.ee_frames)))
+        if not self.optional.isdisjoint(self.required):
+            object.__setattr__(self, 'optional', self.optional - self.required)
+
+    @staticmethod
+    @overload
+    def merge(parent: Capabilities, first: Signature, /, *others: Signature | None) -> Signature: ...
+
+    @staticmethod
+    @overload
+    def merge(parent: Capabilities, *signatures: Signature | None) -> Signature | None: ...
+
+    @staticmethod
+    def merge(parent: Capabilities, *signatures: Signature | None) -> Signature | None:
+        """Combine the requirements of runs that share an observation.
+
+        An input is required if any run requires it. With a mix of declared and unspecified
+        inputs, the remaining fields the parent offers are optional. If no run declares
+        its inputs, return ``None``. Shared poses must agree on their frame.
+
+        >>> from positronic import keys
+        >>> parent = Capabilities(frozenset({keys.GRIP, keys.TASK}))
+        >>> grip = Signature(required=(keys.GRIP,))
+        >>> Signature.merge(parent, grip, Signature()) == grip
+        True
+        >>> Signature.merge(parent, grip, None) == Signature(required=(keys.GRIP,), optional=(keys.TASK,))
+        True
+        """
+        declared = [s for s in signatures if s is not None]
+        if not declared:
+            return None
+        required = {name for s in declared for name in s.required}
+        optional = parent.observations if None in signatures else {name for s in declared for name in s.optional}
+        frames: dict[str, EEFrame] = {}
+        for signature in declared:
+            frames = merge_compatible(frames, signature.ee_frames)
+        return Signature(required, optional, frames)
+
+    @staticmethod
+    @overload
+    def remap(signature: Signature, sources: Mapping[str, str | None]) -> Signature: ...
+
+    @staticmethod
+    @overload
+    def remap(signature: None, sources: Mapping[str, str | None]) -> None: ...
+
+    @staticmethod
+    def remap(signature: Signature | None, sources: Mapping[str, str | None]) -> Signature | None:
+        """Map the inputs a child asks for to the inputs its parent must request.
+
+        ``sources`` maps each child input to its upstream name. Use ``None`` for an input the
+        parent generates itself. Omit a name to pass it through unchanged.
+
+        >>> from positronic import keys
+        >>> from positronic.policy.keys import SAMPLE_INDEX
+        >>> child = Signature(required=('position', SAMPLE_INDEX), optional=(keys.GRIP,))
+        >>> upstream = Signature.remap(child, {'position': keys.JOINTS, SAMPLE_INDEX: None})
+        >>> upstream == Signature(required=(keys.JOINTS,), optional=(keys.GRIP,))
+        True
+        """
+        if signature is None or not sources:
+            return signature
+
+        def upstream_names(names: frozenset[str]) -> set[str]:
+            return {source for name in names if (source := sources.get(name, name)) is not None}
+
+        frames: dict[str, EEFrame] = {}
+        for name, frame in signature.ee_frames.items():
+            if (source := sources.get(name, name)) is not None:
+                frames = merge_compatible(frames, {source: frame})
+        return Signature(upstream_names(signature.required), upstream_names(signature.optional), frames)
 
     def resolve(self, offered: Iterable[str]) -> frozenset[str]:
         """Select names without reading any values. Refuse a missing required input before driving the child."""
         available = frozenset(offered)
-        if missing := sorted(set(self.required) - available):
-            raise UnmetNeeds(f'Missing required observations: {missing}')
-        return available.intersection(self.required + self.optional)
+        if missing := self.required - available:
+            raise UnmetNeeds(
+                '\n'.join([
+                    'This run does not give what the policy needs.',
+                    *(f'  observation {key}: the run gives no {key}' for key in sorted(missing)),
+                    f'The run gives the observations: {", ".join(sorted(available)) or "none"}',
+                ])
+            )
+        return self.required | (self.optional & available)
+
+
+def select(obs: Obs, signature: Signature | None) -> Obs:
+    """Select the observations named by the signature. Without a signature, return ``obs`` unchanged.
+
+    Raise ``UnmetNeeds`` if a required observation is missing. Include optional observations when present.
+
+    >>> from positronic import keys
+    >>> obs = {keys.GRIP: 0.4, keys.TASK: 'pick up the cup'}
+    >>> select(obs, None) is obs
+    True
+    >>> dict(select(obs, Signature()))
+    {}
+    >>> dict(select(obs, Signature(required=(keys.GRIP,))))
+    {'grip': 0.4}
+    """
+    if signature is None:
+        return obs
+    offered = frozenset(obs)
+    withheld = offered - signature.resolve(offered)
+    return OverlayMapping(obs, remove=withheld) if withheld else obs
 
 
 @dataclass
@@ -177,10 +299,6 @@ class Runtime(ABC):
     """
 
     @abstractmethod
-    def set_metadata(self, name: str, value: Any) -> None:
-        """Write a deep copy of an episode value on the control thread, replacing any value at this name."""
-
-    @abstractmethod
     def submit(self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Answer[T]:
         """Submit without waiting; raise ``QueueFull`` if the runtime's admission capacity is exhausted."""
 
@@ -200,8 +318,8 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
 
     Constructors hold configuration. Each ``run`` creates one episode's generator, keeping mutable
     episode state in its locals. Delegate with ``yield from`` or enter ``prepare`` to get a run with
-    a signature and send it inputs. Dependencies arrive as live callables or prepared runs. A policy
-    returns a ``PolicyEnd``; a parent that delegates returns the child's result.
+    a signature and send it inputs. Dependencies are ordinary callables or processors the parent starts
+    with its own offer. A policy returns a ``PolicyEnd``; a parent that delegates returns the child's result.
     """
 
     # A receiver resolves this name through its registry of installed processor classes.
@@ -209,17 +327,14 @@ class Processor(ABC, Generic[InputT, OutputT, ReturnT]):
     WIRE_VERSION: ClassVar[int] = 1
 
     @abstractmethod
-    def run(self, runtime: Runtime, *args: Any, **kwargs: Any) -> ProcessorGenerator[InputT, OutputT, ReturnT]: ...
+    def run(
+        self, runtime: Runtime, capabilities: Capabilities, *args: Any, **kwargs: Any
+    ) -> ProcessorGenerator[InputT, OutputT, ReturnT]: ...
 
     def meta(self) -> dict[str, Any]:
-        """Model and configuration metadata shared across episodes.
+        """Settings published with a deployment, available before any run starts.
 
-        The harness reads two entries. ``needs`` states what the policy needs from a run, as
-        ``positronic/policy/docs/needs.md`` says. ``ee_frames``, nested and keyed by pose signal, states the frame of
-        each pose signal the policy reads. A run that learns its frames or its needs only as it starts, such as a remote
-        run, writes that entry with ``runtime.set_metadata`` once, before its first yield. Only one run on a runtime
-        may write ``needs``: a second write replaces the first. ``positronic/drivers/roboarm/README.md`` says what the
-        harness does with the frames, and with a policy that states none.
+        Declare run requirements in the first yield and report episode facts with telemetry.
         """
         return {}
 

@@ -10,16 +10,24 @@ from positronic import keys
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.drivers.recording import HARNESS_STEP, HARNESS_WORLD
 from positronic.drivers.roboarm.keys import EE_FRAMES
-from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
+from positronic.drivers.roboarm.models import EEFrame
 from positronic.eval import InferenceCharge
 from positronic.policy import control
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Policy, PolicyEnd, PolicyGenerator, Runtime, Step
+from positronic.policy.base import (
+    Capabilities,
+    Policy,
+    PolicyEnd,
+    PolicyGenerator,
+    Runtime,
+    Signature,
+    Step,
+    UnmetNeeds,
+)
 from positronic.policy.control import step_sources
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind, HelpOutcome, HelpResult, WaitingHelp
 from positronic.policy.keys import OBS
-from positronic.policy.needs import Needs, UnmetNeeds, needs_entry
 from positronic.policy.processors import HoldLatestCommands
 from positronic.policy.selector import Mix, Role, Selector, Source
 from positronic.policy.sequential import Sequential
@@ -29,14 +37,12 @@ SOURCE = control.CONTROL_SOURCE
 
 
 class Script(Policy):
-    def __init__(self, name, calls, *steps, meta=None):
-        self.name, self.calls, self.steps, self.metadata = name, calls, steps, meta or {}
+    def __init__(self, name, calls, *steps, signature: Signature | None = None):
+        self.name, self.calls, self.steps = name, calls, steps
+        self.signature = signature
 
-    def meta(self):
-        return self.metadata
-
-    def run(self, runtime):
-        yield
+    def run(self, runtime, capabilities: Capabilities):
+        yield self.signature
         for step in self.steps:
             self.calls.append(self.name)
             if isinstance(step, PolicyEnd):
@@ -72,16 +78,16 @@ def test_helper_work_does_not_advance_the_decision_clock_of_the_driver():
     now = [0]
 
     class Helper(Policy):
-        def run(self, runtime: Runtime) -> PolicyGenerator:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             obs = yield
             now[0] += 30_000_000
             yield Step({}, obs[OBS.TIME_NS] + 1_000_000_000)
             return PolicyEnd.COMPLETE
 
     class Driver(Policy):
-        def run(self, runtime: Runtime) -> PolicyGenerator:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             poll = HoldLatestCommands(fps=10, synchronous=True)
-            return (yield from poll.run(runtime, lambda request: [{'joint': 1}]))
+            return (yield from poll.run(runtime, capabilities, lambda request: [{'joint': 1}]))
 
     selector = Selector(
         Source('model', Role.DRIVER, Driver()), Source('person', Role.HELPER, Helper()), pick=person_on_commands
@@ -106,7 +112,7 @@ def test_a_helper_end_ends_the_run_at_once_whatever_the_rule_picks(runtime: Exec
             run.send({})
     assert stop.value.value is PolicyEnd.GIVE_UP
     assert calls == ['person', 'model', 'person']
-    assert statics == {f'{control.CONTROL_END}.person': 'give_up'}
+    assert statics == {policy_keys.TYPE: Selector.TYPE, f'{control.CONTROL_END}.person': 'give_up'}
 
 
 def test_a_driver_end_ends_the_run_at_the_first_step_where_no_helper_drives(runtime: Executor, statics: dict[str, Any]):
@@ -123,12 +129,12 @@ def test_a_driver_end_ends_the_run_at_the_first_step_where_no_helper_drives(runt
     with closing(start_policy(runtime, selector)) as run:
         assert run.send({}) == Step({'grip': 1}, 10, {SOURCE: 'person', 'shadow.model.joint': 1})
         assert run.send({}) == Step({}, 0, {SOURCE: 'program', 'shadow.model.joint': 2})
-        assert statics == {}
+        assert statics == {policy_keys.TYPE: Selector.TYPE}
         with pytest.raises(StopIteration) as stop:
             run.send({})
     assert stop.value.value is PolicyEnd.COMPLETE
     assert calls == ['person', 'program', 'model', 'person', 'model']
-    assert statics == {f'{control.CONTROL_END}.program': 'complete'}
+    assert statics == {policy_keys.TYPE: Selector.TYPE, f'{control.CONTROL_END}.program': 'complete'}
 
 
 def test_each_source_that_does_not_drive_records_its_outputs_and_its_commands_as_its_shadow(runtime):
@@ -253,7 +259,7 @@ def test_a_source_that_pauses_and_ends_when_the_rule_picks_it_ends_the_run(runti
             run.send({})
     assert stop.value.value is PolicyEnd.COMPLETE
     assert calls == ['person', 'person', 'program']
-    assert statics == {f'{control.CONTROL_END}.program': 'complete'}
+    assert statics == {policy_keys.TYPE: Selector.TYPE, f'{control.CONTROL_END}.program': 'complete'}
 
 
 def test_the_rule_picks_the_driver_when_each_source_pauses(runtime: Executor):
@@ -351,70 +357,37 @@ def test_a_mix_that_gives_an_ended_driver_no_share_gives_the_rig_the_other_sourc
 
 
 @pytest.mark.parametrize('wrap', [lambda policy: policy, Sequential], ids=['bare', 'sequential'])
-def test_one_error_names_each_unmet_need_of_each_source_before_any_source_runs(
+def test_a_suspended_source_cannot_require_a_pose_whose_frame_only_a_sibling_declares(
     runtime: Executor, wrap: Callable[[Policy], Policy]
 ):
     calls = []
-    model_needs = Needs(observations=(keys.EE_POSE, keys.WRIST_IMAGE, keys.TASK))
-    model = Script('model', calls, Step({'joint': 1}, 10), meta=needs_entry(model_needs))
-    person_meta = needs_entry(Needs(observations=(keys.GRIP,))) | ee_frames_entry({keys.EE_POSE: EEFrame(site='tcp')})
-    person = Script('person', calls, Step({}, 10), meta=person_meta)
+    model = Script('model', calls, Step({'joint': 1}, 10), signature=Signature(required=(keys.EE_POSE,)))
+    person_inputs = Signature(ee_frames={keys.EE_POSE: EEFrame(site='tcp')})
+    person = Script('person', calls, Step({'grip': 1}, 10), signature=person_inputs)
     selector = Selector(
-        Source('model', Role.DRIVER, wrap(model)), Source('person', Role.HELPER, wrap(person)), pick=person_on_commands
+        Source('model', Role.DRIVER, wrap(model), shadow=False),
+        Source('person', Role.HELPER, wrap(person)),
+        pick=person_on_commands,
     )
-    with closing(start_policy(runtime, selector)) as run, pytest.raises(UnmetNeeds) as error:
-        run.send({keys.EE_POSE: 0, keys.TASK: 'stack'})
-
-    assert str(error.value) == (
-        'This run does not give what the sources of the selector need.\n'
-        f'  model: observation {keys.EE_POSE}: the run gives no {keys.EE_POSE}\n'
-        f'  model: observation {keys.WRIST_IMAGE}: the run gives no {keys.WRIST_IMAGE}\n'
-        f'  person: observation {keys.GRIP}: the run gives no {keys.GRIP}\n'
-        f'The run gives the observations: {OBS.TICK}, {OBS.TIME_NS}, {keys.EE_POSE}, {keys.TASK}'
-    )
+    with pytest.raises(UnmetNeeds, match=f'model.*{keys.EE_POSE}'):
+        start_policy(runtime, selector, offered=(keys.EE_POSE,))
     assert calls == []
 
 
-class RecordingNeeds(Script):
-    """A ``Script`` whose run writes ``needs`` as its ``NEEDS`` before its first yield, as a remote run does once its
-    session opens."""
-
-    def __init__(self, name, calls, *steps, needs, meta=None):
-        super().__init__(name, calls, *steps, meta=meta)
-        self.needs = needs
-
-    def run(self, runtime):
-        runtime.set_metadata(policy_keys.NEEDS, needs_entry(self.needs)[policy_keys.NEEDS])
-        return (yield from super().run(runtime))
-
-
-def test_a_source_that_records_needs_as_it_starts_fails_on_a_first_observation_that_lacks_them(runtime: Executor):
+def test_a_selector_checks_the_needs_of_all_sources_before_their_first_step(runtime: Executor):
     calls = []
-    model = RecordingNeeds('model', calls, Step({'joint': 1}, 10), needs=Needs(observations=(keys.WRIST_IMAGE,)))
-    person = Script('person', calls, Step({}, 10))
+    model = Script('model', calls, Step({'joint': 1}, 10), signature=Signature(required=(keys.WRIST_IMAGE,)))
+    person = Script('person', calls, Step({}, 10), signature=Signature(required=(keys.GRIP,)))
     selector = Selector(
         Source('model', Role.DRIVER, model), Source('person', Role.HELPER, person), pick=person_on_commands
     )
-    with closing(start_policy(runtime, selector)) as run, pytest.raises(UnmetNeeds) as error:
-        run.send({keys.TASK: 'stack'})
-
-    assert str(error.value) == (
-        'This run does not give what the sources of the selector need.\n'
-        f'  model: observation {keys.WRIST_IMAGE}: the run gives no {keys.WRIST_IMAGE}\n'
-        f'The run gives the observations: {OBS.TICK}, {OBS.TIME_NS}, {keys.TASK}'
-    )
+    with closing(start_policy(runtime, selector, offered=(keys.WRIST_IMAGE, keys.GRIP))) as run:
+        assert run.signature == Signature(required=(OBS.TIME_NS, keys.WRIST_IMAGE, keys.GRIP))
+        with pytest.raises(UnmetNeeds) as error:
+            run.send({})
+    assert keys.WRIST_IMAGE in str(error.value)
+    assert keys.GRIP in str(error.value)
     assert calls == []
-
-
-def test_a_source_is_checked_for_the_needs_of_its_meta_and_the_needs_its_run_writes(runtime):
-    model = RecordingNeeds(
-        'model', [], needs=Needs(observations=(keys.WRIST_IMAGE,)), meta=needs_entry(Needs(observations=(keys.TASK,)))
-    )
-    selector = Selector(Source('model', Role.DRIVER, model), pick=min)
-    with closing(start_policy(runtime, selector)) as run, pytest.raises(UnmetNeeds) as error:
-        run.send({keys.TASK: 'stack'})
-    assert f'model: observation {keys.WRIST_IMAGE}' in str(error.value)
-    assert f'model: observation {keys.TASK}' not in str(error.value)
 
 
 def test_a_source_with_the_name_of_a_held_step_fails():
@@ -428,7 +401,7 @@ class Watch(Policy):
     def __init__(self, *steps):
         self.steps, self.seen = steps, []
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         for step in self.steps:
             self.seen.append(dict(obs))
@@ -652,3 +625,26 @@ def test_step_sources_of_a_record_with_no_source_has_no_steps(tmp_path):
         episode.append('motor', 1, Time(**{HARNESS_WORLD: 1, HARNESS_STEP: 0}))
 
     assert step_sources(LocalDataset(tmp_path)[-1]) == ()
+
+
+def test_a_mixed_selector_preserves_the_offer_without_leaking_inputs_to_the_declared_source(runtime: Executor):
+    seen = []
+
+    class Inspect(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            obs = yield Signature(required=(keys.GRIP,), optional=(keys.TASK,))
+            seen.append(dict(obs))
+            yield Step({}, 10)
+            return PolicyEnd.COMPLETE
+
+    other = Watch(Step({}, 10))
+    selector = Selector(Source('model', Role.DRIVER, Inspect()), Source('person', Role.HELPER, other), pick=min)
+    offered = {keys.GRIP: 0.1, keys.TASK: 'move', keys.WRIST_IMAGE: object()}
+    with closing(start_policy(runtime, selector, offered=offered)) as run:
+        assert run.signature is not None
+        with pytest.raises(UnmetNeeds, match=keys.GRIP):
+            run.signature.resolve([OBS.TIME_NS])
+        assert run.signature.resolve([*offered, OBS.TIME_NS]) >= offered.keys()
+        run.send(offered)
+    assert seen == [{keys.GRIP: 0.1, keys.TASK: 'move'}]
+    assert other.seen[0].items() >= offered.items()

@@ -14,7 +14,7 @@ from positronic.dataset.episode import Episode
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.episode import Derive, Get
 from positronic.drivers.roboarm.ik import SOLVERS
-from positronic.policy.base import Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import (
     ACTION,
     GR00T_MODALITY,
@@ -113,6 +113,24 @@ class DreamZeroObservationCodec(Codec):
             return np.stack([image.resize_with_pad_per_frame(w, h, image.Resample.BILINEAR, f) for f in frame])
         return image.resize_with_pad_per_frame(w, h, image.Resample.BILINEAR, frame)
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        names = {
+            roboarena.JOINT_POSITION,
+            roboarena.GRIPPER_POSITION,
+            roboarena.WRIST_IMAGE,
+            roboarena.exterior_image(0),
+            roboarena.exterior_image(1),
+        }
+        if keys.TASK in parent.observations:
+            names.add(roboarena.PROMPT)
+        return Capabilities(frozenset(names))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(
+            required=(keys.JOINTS, keys.GRIP),
+            optional=(keys.TASK, self._wrist_camera, self._exterior_camera_1, self._exterior_camera_2),
+        )
+
     def encode(self, inputs: Obs) -> dict[str, Any]:
         joint_pos = np.asarray(inputs[keys.JOINTS], dtype=np.float32).reshape(-1)
         grip = np.asarray(inputs[keys.GRIP], dtype=np.float32).reshape(-1)
@@ -130,7 +148,6 @@ class DreamZeroObservationCodec(Codec):
 
         return obs
 
-    @property
     def meta(self) -> dict[str, Any]:
         return observations_entry((self._wrist_camera, self._exterior_camera_1, self._exterior_camera_2))
 
@@ -168,6 +185,9 @@ class DreamZeroActionCodec(Codec):
                 }
             },
         }
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature()
 
     def _derive_action_joints(self, episode: Episode) -> Signal[Any]:
         return transforms.astype(episode[self._tgt_joints_key], np.float32)
@@ -225,10 +245,11 @@ phail_v1 = joints.override(action=codecs.phail_v1_execution.override(action=_act
 
 # The pretrained DROID model (wan2.1) asserts exactly 320x180 frames; the wan2.2 fine-tunes resize the
 # 176-tall codec output at load, so only the DROID-serving codec needs the taller image.
+DROID_FPS = 15.0
 droid = codecs.compose.override(
     obs=dreamzero_obs.override(image_size=(IMAGE_WIDTH, 180)),
     action=codecs.droid_execution.override(action=_action),
-    training_fps=15.0,
+    training_fps=DROID_FPS,
 )
 droid_3cam = droid.override(**{'obs.exterior_camera_2': keys.EXTERIOR_IMAGE_2})
 

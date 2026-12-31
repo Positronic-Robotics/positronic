@@ -31,6 +31,7 @@ from positronic.teleop.tests.test_service import (
     _TELEOP_STACK,
     CAMERA_PERIOD_SEC,
     HAND,
+    OBS,
     PAIRED_FRAGMENT,
     PAIRING_KEY,
     _buttons,
@@ -165,7 +166,9 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
             )
             ends, moves = [], []
             for _ in range(2):
-                started = pool.submit(start_policy, runtime, _policy(socket_path, operator_position='BACK'))
+                started = pool.submit(
+                    start_policy, runtime, _policy(socket_path, operator_position='BACK'), offered=OBS
+                )
                 # A failure of the scripted headset is the cause of a run that never gets Ready, so it raises first.
                 wait([trials, started], return_when=FIRST_COMPLETED)
                 if trials.done():

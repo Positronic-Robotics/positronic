@@ -9,9 +9,9 @@ from positronic import keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms.image import Resample, ResizeMode, transform_frame
 from positronic.drivers.camera import BASELINE, CAMERA_MATRIX
-from positronic.policy.base import Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import Codec
-from positronic.policy.needs import Needs, needs_entry
+from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
 from positronic.vendors import foveavla
 
@@ -36,11 +36,28 @@ class FoveaVLAObservation(Codec):
         self._image = image
         self._right = keys.camera_output(image, keys.RIGHT_VIEW)
         self._camera = keys.camera_meta_of(image)
+        self._inputs = (self._image, self._right, self._camera, keys.JOINTS, keys.GRIP, keys.TASK)
 
-    @property
     def meta(self) -> dict[str, Any]:
-        return needs_entry(
-            Needs(observations=(self._image, self._right, self._camera, keys.JOINTS, keys.GRIP, keys.TASK))
+        return observations_entry(self._inputs)
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(required=self._inputs)
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return Capabilities(
+            frozenset({
+                foveavla.JOINT_POSITION,
+                foveavla.GRIPPER_POSITION,
+                foveavla.PROMPT,
+                foveavla.EXTERIOR_IMAGE,
+                foveavla.LEFT_RGB,
+                foveavla.RIGHT_RGB,
+                foveavla.SOURCE_SIZE,
+                foveavla.FX,
+                foveavla.BASELINE_M,
+                foveavla.SOURCE_IMAGE,
+            })
         )
 
     def encode(self, data: Obs) -> dict:

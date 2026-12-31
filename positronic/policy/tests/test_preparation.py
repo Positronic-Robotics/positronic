@@ -3,6 +3,7 @@ from typing import assert_type
 import pytest
 
 from positronic import keys
+from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.policy.base import (
     Obs,
     PolicyEnd,
@@ -18,6 +19,28 @@ from positronic.policy.base import (
 from positronic.utils.lazy import LazyDict
 
 
+def test_a_signature_describes_sets_of_names_and_required_takes_precedence():
+    signature = Signature(required=(keys.GRIP, keys.JOINTS, keys.GRIP), optional=(keys.TASK, keys.GRIP))
+    assert signature.required == frozenset({keys.JOINTS, keys.GRIP})
+    assert signature.optional == frozenset({keys.TASK})
+    assert signature == Signature(required=(keys.JOINTS, keys.GRIP), optional=(keys.TASK,))
+
+
+def test_a_command_frame_is_independent_of_observation_selection():
+    frame = EEFrame(site=GRIPPER_SITE)
+    frames = {keys.TARGET_EE_POSE: frame}
+    signature = Signature(ee_frames=frames)
+    frames.clear()
+    assert signature.ee_frames == {keys.TARGET_EE_POSE: frame}
+    assert not signature.resolve([keys.TARGET_EE_POSE])
+
+
+def test_remapping_two_poses_to_one_signal_requires_agreement_on_the_frame():
+    signature = Signature(ee_frames={'left': EEFrame(site='a'), 'right': EEFrame(site='b')})
+    with pytest.raises(ValueError, match=keys.EE_POSE):
+        Signature.remap(signature, {'left': keys.EE_POSE, 'right': keys.EE_POSE})
+
+
 def test_resolve_selects_only_declared_names_without_reading_values():
     def unread():
         pytest.fail('Resolving a signature must not read the sensor')
@@ -26,6 +49,18 @@ def test_resolve_selects_only_declared_names_without_reading_values():
     signature = Signature(required=(keys.JOINTS,), optional=(keys.GRIP, keys.EXTERIOR_IMAGE))
     assert signature.resolve(offered) == {keys.JOINTS, keys.GRIP}
     assert signature.resolve([keys.JOINTS]) == {keys.JOINTS}
+
+
+def test_resolving_optional_inputs_does_not_read_values():
+    def unread():
+        pytest.fail('Resolving an input must not read the sensor')
+
+    signature = Signature(required=(keys.GRIP,), optional=(keys.WRIST_IMAGE,))
+    offered = LazyDict({}, dict.fromkeys((keys.GRIP, keys.WRIST_IMAGE, keys.TASK), unread))
+    assert signature.resolve(offered) == {keys.GRIP, keys.WRIST_IMAGE}
+    assert signature.resolve([keys.GRIP, keys.EXTERIOR_IMAGE]) == {keys.GRIP}
+    with pytest.raises(UnmetNeeds, match=keys.GRIP):
+        signature.resolve([keys.WRIST_IMAGE])
 
 
 def test_a_bare_yield_leaves_the_choice_of_inputs_to_the_parent():
@@ -191,7 +226,7 @@ def test_delegation_hands_the_finishing_observation_to_the_next_child_without_an
     def parent() -> PolicyGenerator:
         with prepare(approach()) as first, prepare(grasp()) as second:
             assert first.signature is not None and second.signature is not None
-            obs = yield Signature(required=first.signature.required + second.signature.required)
+            obs = yield Signature(required=first.signature.required | second.signature.required)
             end, obs = yield from first.delegate(obs)
             assert_type(end, PolicyEnd)
             assert_type(obs, Obs)

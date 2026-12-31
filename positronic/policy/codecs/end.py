@@ -2,6 +2,7 @@ from typing import Any
 
 from positronic_model_server.spec import ARGS, NAME, VERSION
 
+from positronic.policy.base import Capabilities, Signature
 from positronic.policy.keys import END
 
 from .base import Codec
@@ -18,6 +19,9 @@ class EndCommand(Codec):
 
     def __init__(self, field: str = END):
         self._field = field
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature()
 
     def _decode_single(self, data: dict) -> dict:
         return {END: data[self._field]} if self._field in data else {}

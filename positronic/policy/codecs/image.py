@@ -1,7 +1,7 @@
 import os
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import astuple
 from enum import Enum
@@ -18,11 +18,11 @@ from positronic import telemetry, telemetry_keys
 from positronic.dataset.transforms import image
 from positronic.dataset.transforms.image import CropBox, Resample, ResizeMode, fitted_size, zero_padded
 from positronic.gui.video_stream import AnnexBEncoder
-from positronic.policy.base import Obs, ProcessorGenerator
+from positronic.policy.base import Capabilities, Obs, Processor, ProcessorGenerator, Runtime, Signature, prepare, select
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_positive_int
 
-from .base import Codec, LiveRun
+from .base import Codec
 from .metadata import Metadata
 from .observation import SelectObservationFields
 
@@ -85,6 +85,15 @@ def _image_paths(paths: list[list[str | int]]) -> tuple[tuple[str | int, ...], .
     return tuple(tuple(path) for path in paths)
 
 
+def _image_inputs(
+    parent: Capabilities, paths: Iterable[tuple[str | int, ...]] | None, child: Signature | None
+) -> Signature | None:
+    if paths is None:
+        return child
+    names = {path[0] for path in paths if path and isinstance(path[0], str)}
+    return Signature.merge(parent, Signature(required=names), child) if names else child
+
+
 class EncodeImages(Codec):
     """JPEG-encode uint8 RGB observations recursively, or restrict encoding to explicit paths.
 
@@ -142,6 +151,12 @@ class EncodeImages(Codec):
             return encode_jpeg(image, self._quality)
         return encode_jpeg(image, self._quality, opencv_jpeg)
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return _image_inputs(parent, self._paths, child)
+
     def encode(self, data: Obs) -> Obs:
         images: list[np.ndarray] = []
 
@@ -187,6 +202,12 @@ class EncodeVideo(Codec):
         if not isinstance(value, np.ndarray) or value.dtype != np.uint8 or value.ndim != 3 or value.shape[-1] != 3:
             raise ValueError(f'Video path {list(path)!r} selects no uint8 RGB image of shape (H, W, 3)')
         return b''.join(unit.data for unit in self._encoders[path].encode(value))
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return _image_inputs(parent, self._encoders, child)
 
     def encode(self, data: Obs) -> Obs:
         for path in self._encoders:
@@ -349,6 +370,12 @@ class TransformImages(Codec):
 
         return self._map_images(data, replace)
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return _image_inputs(parent, self._paths, child)
+
     def encode(self, data):
         _, frames = self._collect_frames(data)
         return self._replace_frames(data, frames)
@@ -362,23 +389,26 @@ class TransformImages(Codec):
             fields = frozenset(path[0] for path in self._paths)
         return _TransformedOnRead(unchanged, fields, partial(self._replace_frames, data, frames))
 
-    def _wrap_run(self, inner: LiveRun) -> ProcessorGenerator[Obs, Any]:
-        """Send each input to ``inner`` as ``_encode_on_read`` gives it, and each step back as ``inner`` yields it."""
+    @telemetry.instrument(profile=telemetry.Level.STEP)
+    def run(
+        self, runtime: Runtime, capabilities: Capabilities, child: Processor[Obs, Any]
+    ) -> ProcessorGenerator[Obs, Any]:
+        """Defer resizing until the inner run reads an image, also when a worker does the read."""
         encode = telemetry.traced(
             telemetry_keys.SPAN_POLICY_ENCODE, telemetry.Level.STEP, **{telemetry_keys.ATTR_CODEC: type(self).__name__}
         )(self._encode_on_read)
-
-        @telemetry.traced(telemetry.component_name(self), telemetry.Level.STEP)
-        def send(obs: Obs) -> Any:
-            return inner.send(encode(dict(obs)))
-
-        obs = yield
-        while True:
-            try:
-                step = send(obs)
-            except StopIteration as end:
-                return end.value
-            obs = yield step
+        offered = self.capabilities(capabilities)
+        with prepare(child.run(runtime, offered)) as inner:
+            if inner.signature is not None:
+                inner.signature.resolve(offered.observations)
+            obs = yield self.signature(capabilities, inner.signature)
+            while True:
+                encoded = select(encode(dict(obs)), inner.signature)
+                try:
+                    step = inner.send(encoded)
+                except StopIteration as end:
+                    return end.value
+                obs = yield step
 
     def decode(self, data):
         return data
@@ -460,11 +490,18 @@ class EncodeDepth(Codec):
             check_positive_int(width, f'{field} width')
             check_positive_int(height, f'{field} height')
         self._depths = dict(depths)
+        self._inputs = tuple(key for key, _ in self._depths.values())
 
     @classmethod
     def from_spec_args(cls, **args: Any) -> Self:
         depths = args.pop('depths')
         return cls({field: (key, (width, height)) for field, (key, (width, height)) in depths.items()}, **args)
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return Capabilities(frozenset(field for field, (key, _) in self._depths.items() if key in parent.observations))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(required=self._inputs)
 
     def encode(self, data: Obs) -> dict:
         return {
@@ -472,9 +509,8 @@ class EncodeDepth(Codec):
             for field, (key, (width, height)) in self._depths.items()
         }
 
-    @property
     def meta(self) -> dict:
-        return observations_entry(key for key, _ in self._depths.values())
+        return observations_entry(self._inputs)
 
     def to_spec(self) -> dict[str, Any]:
         depths = {field: [key, [width, height]] for field, (key, (width, height)) in self._depths.items()}

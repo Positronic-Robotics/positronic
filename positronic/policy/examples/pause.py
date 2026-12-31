@@ -10,7 +10,7 @@ drives, and the hand back goes to its fourth waypoint.
 from contextlib import closing
 
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Policy, PolicyEnd, PolicyGenerator, Runtime, Step, prepare
+from positronic.policy.base import Capabilities, Policy, PolicyEnd, PolicyGenerator, Runtime, Step, prepare
 from positronic.policy.control import CONTROL_SOURCE
 from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor
@@ -22,7 +22,7 @@ class Scripted(Policy):
     def __init__(self, *steps: Step):
         self._steps = steps
 
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         yield
         for step in self._steps:  # noqa: UP028
             yield step
@@ -31,8 +31,8 @@ class Scripted(Policy):
 
 def run(policy: Dagger) -> list[Step]:
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
-        with prepare(policy.run(runtime)) as rollout:
-            return [rollout.send(runtime.start_tick()) for _ in range(4)]
+        with prepare(policy.run(runtime, Capabilities())) as rollout:
+            return [rollout.send(runtime.start_resumption()) for _ in range(4)]
 
 
 def main() -> dict[str, list[Step]]:

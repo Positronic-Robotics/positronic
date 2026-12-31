@@ -21,7 +21,18 @@ from positronic.offboard.replay_episode import NOT_RECORDED, play
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Policy, PolicyCommandError, RemotePolicy, Sample
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Obs, PolicyEnd, PolicyGenerator, QueueFull, Runtime, Step
+from positronic.policy.base import (
+    Answer,
+    Capabilities,
+    Obs,
+    PolicyEnd,
+    PolicyGenerator,
+    QueueFull,
+    Runtime,
+    Signature,
+    Step,
+    UnmetNeeds,
+)
 from positronic.policy.keys import OBS
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
@@ -123,13 +134,10 @@ class _Local(Policy):
         self._call_started = threading.Event()
         self._open = False
 
-    def meta(self) -> dict[str, Any]:
-        return ee_frames_entry(self._frames) if self._frames else {}
-
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         self._open = True
         try:
-            obs = yield
+            obs = yield Signature(optional=capabilities.observations, ee_frames=self._frames)
             while len(self.seen) < 3:
                 self.seen.append(obs)
                 for _ in range(self._calls):
@@ -243,7 +251,7 @@ class _Prefetches(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         answer: Answer[None] | None = None
         obs = yield
         while True:
@@ -286,7 +294,7 @@ class _SubmitsAsItStarts(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         for _ in range(self._calls):
             runtime.submit(lambda: None)
             self.submitted += 1
@@ -328,7 +336,7 @@ class _FailsToStart(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         runtime.submit(self._call)
         assert self._call_started.wait(5)
         raise RuntimeError('the policy fails to start')
@@ -358,7 +366,7 @@ class _AsksToResumeLate(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         obs = yield
         while True:
             self.seen_joints.append(float(obs[keys.JOINTS][0]))
@@ -379,7 +387,7 @@ class _ReturnsNone(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         obs = yield
         obs = yield Step({}, obs[OBS.TIME_NS] + round(1e9 / FPS))
         not_an_end: Any = None
@@ -401,7 +409,8 @@ class _KeepsEachStep(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+        self.offered = capabilities.observations
         obs = yield
         while True:
             self.seen.append((float(obs[keys.JOINTS][0]), float(obs[keys.GRIP])))
@@ -468,6 +477,8 @@ def test_a_recording_only_camera_stays_out_of_the_replay_and_does_not_move_its_s
     play(ep, ticks, out=lambda _: None)
     play(ep, policy, out=lambda _: None)
 
+    assert {keys.WRIST_IMAGE, keys.camera_meta_of(keys.WRIST_IMAGE), keys.GRIP, *OBS.TIME_KEYS} <= ticks.offered
+    assert not {camera, keys.camera_meta_of(camera), keys.camera_output(camera, keys.DEPTH)} & ticks.offered
     assert [joints for joints, _ in ticks.seen] == [0, 1, 2, 3]
     np.testing.assert_allclose(policy.seen[0][keys.JOINTS], np.zeros(7))
     assert keys.WRIST_IMAGE in policy.seen[0]
@@ -498,3 +509,21 @@ def test_an_episode_with_a_depth_key_outside_its_camera_plays_without_the_depth(
     play(_episode(signals={keys.WRIST_IMAGE: _frames([0]), RECORDED_DEPTH: _depth([0])}), policy, out=lambda _: None)
 
     assert all(keys.WRIST_IMAGE in names and RECORDED_DEPTH not in names for names in policy.names)
+
+
+def test_declared_inputs_are_checked_after_pose_withholding_in_replay():
+    seen = []
+
+    class Inspect(Policy):
+        def __init__(self, name: str):
+            self.name = name
+
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            obs = yield Signature(required=(self.name,), optional=(keys.TASK, keys.WRIST_IMAGE))
+            seen.append(set(obs))
+            return PolicyEnd.COMPLETE
+
+    play(_episode(), Inspect(keys.JOINTS))
+    with pytest.raises(UnmetNeeds, match=keys.EE_POSE):
+        play(_episode(), Inspect(keys.EE_POSE))
+    assert seen == [{keys.JOINTS, keys.TASK}]

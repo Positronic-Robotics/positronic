@@ -72,7 +72,7 @@ from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM, StreamTuning
 from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.eval import Embodiment, Task, mount_pose
 from positronic.eval import keys as eval_keys
-from positronic.policy.base import Policy, PolicyGenerator, Step
+from positronic.policy.base import Capabilities, Policy, PolicyGenerator, Step
 from positronic.policy.harness import Harness, Rollout
 from positronic.policy.keys import OBS
 from positronic.simulator.amazon_abc import mapping as abc_mapping
@@ -5568,7 +5568,7 @@ class _Idle(Policy):
     def __init__(self):
         self.observed = False
 
-    def run(self, runtime) -> PolicyGenerator:
+    def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
         obs = yield
         while True:
             self.observed = True

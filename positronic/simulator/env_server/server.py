@@ -31,7 +31,9 @@ policies in one env:
   the env gets no action for it. A slot that asks for another batch size than the slots that wait is refused. A
   slot past the batch size waits for the next batch.
 * A later reset of a batch answers when every slot of the batch has asked for one or has left. A batch whose reset
-  failed stays a batch, so its retry is a later reset.
+  failed stays a batch, so its retry is a later reset. When some slots ask for the token of the batch again and the
+  others for another one, the env resets for the first group alone, and the others wait until no slot asks for the
+  token of the batch. So a client can run an episode of a scene again while the others are done with that scene.
 * A step answers when every slot in an episode has sent its action. The env gets no action for the other slots.
   A slot that reports ``done`` stops holding the others back; a client may still step it until its next reset.
 * A reset that carries ``refill`` resets its slot alone into the batch that runs, between two steps, and answers at
@@ -338,7 +340,7 @@ class EnvServer:
         return taken
 
     def _reset(self, indices: list[int]) -> None:
-        """Reset the env for the slots ``indices``, which then are the batch."""
+        """Reset the env for the slots ``indices``, which share one episode start."""
         requests = self._take_pending(indices)
         try:
             tokens = {protocol.encode(request.msg[protocol.TOKEN]) for request in requests.values()}
@@ -382,6 +384,15 @@ class EnvServer:
                 self._slots[index].phase = _Phase.ENDED
             request.reply.put(frame)
 
+    def _slots_on_batch_token(self, batch: list[int]) -> list[int]:
+        """The slots of ``batch`` whose parked reset asks for the token of the batch again."""
+        pending = [(index, self._slots[index].pending) for index in batch]
+        return [
+            index
+            for index, request in pending
+            if request is not None and protocol.encode(request.msg.get(protocol.TOKEN)) == self._batch_token
+        ]
+
     def _advance(self) -> None:
         """Run the batch step or the batch reset, or start a batch, if every slot it waits for is ready."""
         in_batch = (_Phase.WAITING, _Phase.RUNNING, _Phase.ENDED, _Phase.RESET_FAILED)
@@ -392,7 +403,7 @@ class EnvServer:
                 if all(self._slots[index].pending is not None for index in running):
                     self._step(running)
             elif all(self._slots[index].phase is _Phase.WAITING for index in batch):
-                self._reset(batch)
+                self._reset(self._slots_on_batch_token(batch) or batch)
             return
         joining = [index for index, slot in enumerate(self._slots) if slot.phase is _Phase.JOINING]
         size = self._joining_batch_size()

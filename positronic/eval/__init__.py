@@ -97,6 +97,9 @@ class Observation:
 
     source: pimm.ControlSystemEmitter
     serializer: Serializer | None
+    # TODO(#638): Remove suffixes when the embodiment declares native signals instead of serializer outputs.
+    # The possible suffixes of this source's policy-facing names. An empty suffix keeps the binding name.
+    suffixes: tuple[str, ...] = ('',)
 
 
 @dataclass

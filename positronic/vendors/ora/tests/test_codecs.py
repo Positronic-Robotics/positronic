@@ -131,7 +131,7 @@ def test_the_request_carries_its_call_id_and_the_round_trip_of_each_call_that_en
 
 
 def test_the_metadata_names_the_rig_and_the_prompt_map():
-    meta = codecs.yam_bimanual.override(rig=codecs.RigName.YAM_BOX).instantiate().meta
+    meta = codecs.yam_bimanual.override(rig=codecs.RigName.YAM_BOX).instantiate().meta()
 
     assert meta[codecs.RIG_META] == codecs.RigName.YAM_BOX
     assert meta[codecs.PROMPTS_META] == codecs.ORA_PROMPTS

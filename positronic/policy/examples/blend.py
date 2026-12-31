@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import closing
 
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Policy, PolicyEnd, Step, prepare
+from positronic.policy.base import Capabilities, Policy, PolicyEnd, Step, prepare
 from positronic.policy.control import CONTROL_SOURCE, CONTROL_USES, CONTROL_WEIGHT
 from positronic.policy.dagger import Blend
 from positronic.policy.executor import Executor
@@ -23,7 +23,7 @@ class Scripted(Policy):
     def __init__(self, *steps: Step):
         self._steps = steps
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         yield
         for step in self._steps:  # noqa: UP028
             yield step
@@ -38,8 +38,8 @@ def doubt(base: Step) -> float:
 def play(weight: float | Callable[[Step], float], base: Scripted, manager: Scripted) -> list[Step]:
     blend = Blend(base, manager, weight=weight)
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
-        with prepare(blend.run(runtime)) as run:
-            steps = [run.send(runtime.start_tick()) for _ in range(3)]
+        with prepare(blend.run(runtime, Capabilities())) as run:
+            steps = [run.send(runtime.start_resumption()) for _ in range(3)]
     for step in steps:
         record = [step.outputs[name] for name in (CONTROL_SOURCE, CONTROL_USES, CONTROL_WEIGHT)]
         print(*record, dict(step.commands))

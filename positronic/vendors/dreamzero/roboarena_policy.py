@@ -24,9 +24,10 @@ from positronic.offboard import roboarena as offboard_roboarena
 from positronic.offboard.client import Reply
 from positronic.offboard.roboarena import DEFAULT_CONNECT_DEADLINE_S, INFER_TIMEOUT_S, RoboarenaClient
 from positronic.policy import Policy, PolicyGenerator, Runtime, Sequential
+from positronic.policy.base import Capabilities
 from positronic.policy.codecs import ACTION, UnpackSamples
 from positronic.policy.executor import report_server_time
-from positronic.policy.keys import ACTION_FPS, CallLog
+from positronic.policy.keys import CallLog
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.remote import call_log_fields, request_digest
 from positronic.vendors.dreamzero import codecs, roboarena
@@ -109,7 +110,7 @@ def local_stack(config: Mapping[str, Any], binarize_grip: bool) -> Sequential:
         binarize_grip=(obs_keys.GRIP,) if binarize_grip else None, **{IMAGE_SIZE_OVERRIDE: image_size(config)}
     ).instantiate()
     return Sequential(
-        TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=codec.meta[ACTION_FPS]), UnpackSamples(), codec
+        TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=codecs.DROID_FPS), UnpackSamples(), codec
     )
 
 
@@ -227,7 +228,7 @@ class RoboarenaPolicy(Policy):
         self._binarize_grip = binarize_grip
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime) -> PolicyGenerator:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         client = RoboarenaClient(
             self._address.host,
             self._address.port,
@@ -241,7 +242,7 @@ class RoboarenaPolicy(Policy):
         try:
             endpoint = RoboarenaEndpoint(runtime, client, config, connection_lock)
             local = local_stack(config, self._binarize_grip)
-            return (yield from local.run(runtime, endpoint))
+            return (yield from local.run(runtime, capabilities, endpoint))
         finally:
             with connection_lock:
                 client.close()

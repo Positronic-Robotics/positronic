@@ -95,7 +95,7 @@ How the client fills the delay and merges successive predictions is a swappable 
 
 ## The pieces
 
-A `Policy` is a reusable processor definition. Each episode starts its `run(runtime)`
+A `Policy` is a reusable processor definition. Each episode starts its `run(runtime, capabilities)`
 generator, which receives observations and yields commands plus the next requested
 wake-up time. Generator locals hold episode state.
 
@@ -232,11 +232,10 @@ A `PolicyServer` sends `Model.meta()` in its metadata. A protocol v3 `Model` tak
 - `PolicyServer` copies the frames of its client stack into its metadata. A server of another kind puts the same
   frames in its metadata too.
 
-A `needs` entry in the server metadata, such as `"needs": {"observations": ["image.wrist"]}`, makes the run stop
-with `UnmetNeeds` before the first command when it lacks an observation that the entry names
-([What a policy needs](../positronic/policy/docs/needs.md)). An entry that names a camera also makes the client send
-only the cameras that it names. An entry that names no camera keeps every camera. The client sends an output of a
-camera, such as `image.exterior.depth`, only when the entry names its key.
+List required observations in the server metadata. For example, `"needs": {"observations": ["image.wrist"]}`
+requires the wrist image. If the rig cannot supply it, the client raises `UnmetNeeds` before the first
+command. The server and its client stack together determine
+[which cameras and outputs the client selects](../positronic/offboard/README.md#observation-requirements).
 
 A server that states no frame gets no `robot_state.ee_pose`. A codec of its client stack that reads the pose fails at
 the first observation:
