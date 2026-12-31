@@ -455,6 +455,9 @@ class Step:
     outputs: Mapping[str, Any] = field(factory=dict)
 
 
+def wait_for(answer: Answer[T], obs: Obs) -> Generator[Step, Obs, tuple[T, Obs]]: ...
+
+
 class PolicyEnd(StrEnum):
     COMPLETE = 'complete'
     GIVE_UP = 'give_up'
@@ -474,6 +477,10 @@ with `return (yield from child.run(runtime, capabilities))`.
 Combine requests with `|`: `At(t) | OnAnswer(answer)` asks for whichever comes first.
 A parent can combine `left.wake | right.wake` and check `left.wake.ready(obs[OBS.TIME_NS])`
 before calling the left child. The check neither reads the result nor changes visibility.
+
+When an empty command mapping is appropriate, `result, obs = yield from wait_for(answer, obs)`
+yields `Step({}, OnAnswer(answer))` until the answer is visible. It returns the result and the latest
+observation. If the answer is already visible, it returns immediately with the supplied observation.
 
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
@@ -647,7 +654,7 @@ Each parent closes the runs it starts. External dependencies remain owned by the
 - Coordinating recovery across guards and schedulers, including pending inference
   and whether temporal history or server session state needs resetting;
   [#789](https://github.com/Positronic-Robotics/positronic/issues/789).
-- [Suspending a run without producing a decision](docs/processor-execution.md#a-caller-chooses-what-to-do-while-waiting).
+- [Control ownership independent of command updates](docs/processor-execution.md#7d-selection-and-ownership).
 - The shape of the robot description, and a server's ability to refuse one.
 - The wall-time timeline across machines — the rig clock and the server
   clock differ, and the records from both must align. #528 tracks the

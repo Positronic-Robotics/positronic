@@ -43,13 +43,13 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.base import (
     At,
     Capabilities,
-    OnAnswer,
     Policy,
     PolicyEnd,
     PolicyGenerator,
     Runtime,
     Signature,
     Step,
+    wait_for,
 )
 from positronic.policy.codecs import SetControlMode, UnpackSamples
 from positronic.policy.keys import OBS
@@ -652,9 +652,8 @@ class LLMPolicy(Policy):
                 if isinstance(messages, PolicyEnd):
                     return messages
                 answer = runtime.submit(request, messages, self.tools)
-                while not answer.done():
-                    obs = yield Step({}, OnAnswer(answer))
-                decision = conversation.respond(answer.result())
+                response, obs = yield from wait_for(answer, obs)
+                decision = conversation.respond(response)
                 if decision is None:
                     continue
                 parts = conversation.accept(*decision, unpack.encode(obs), obs[OBS.TIME_NS])

@@ -243,6 +243,13 @@ class Step:
     outputs: Mapping[str, Any] = field(factory=dict)
 
 
+def wait_for(answer: Answer[T], obs: Obs) -> Generator[Step, Obs, tuple[T, Obs]]:
+    """Yield empty command mappings until the answer is visible. Return its result and the current observation."""
+    while not answer.done():
+        obs = yield Step({}, OnAnswer(answer))
+    return answer.result(), obs
+
+
 P = ParamSpec('P')
 InputT = TypeVar('InputT')
 OutputT = TypeVar('OutputT')
