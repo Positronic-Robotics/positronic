@@ -131,9 +131,10 @@ class MjcfKinematics:
         turned = float(np.max(np.abs(np.asarray(after) - np.asarray(before))))
         if turned == 0.0:
             return np.inf
-        return (self._pose_error(target, before) - self._pose_error(target, after)) / turned
+        return (self.miss_m(target, before) - self.miss_m(target, after)) / turned
 
-    def _pose_error(self, target: geom.Transform3D, q: np.ndarray) -> float:
+    def miss_m(self, target: geom.Transform3D, q: np.ndarray) -> float:
+        """``miss`` as one number, in meters: a turn of 1 rad weighs as FOLLOW_ROT_WEIGHT m."""
         pos, rot = self.miss(target, q)
         return pos + FOLLOW_ROT_WEIGHT * rot
 

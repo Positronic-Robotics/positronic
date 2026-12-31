@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import TYPE_CHECKING, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
 import numpy as np
 
@@ -21,6 +21,10 @@ from positronic.drivers.roboarm.motion import StepRange
 
 if TYPE_CHECKING:
     import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
+
+    from positronic import geom
+
+    from .mjcf_kinematics import MjcfKinematics
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +44,10 @@ class SharedSpace:
     An arm holds still while the newest pose of the other arm is older than ``silent_s``. A blocking move waits
     ``meet_timeout_s`` at most for a pose of the other arm, and ``blocked_timeout_s`` longer than a free move while the
     other arm is in its way.
+
+    An arm with an ``Aim`` rests where a slide along the other arm turns its joints ``slide_rad`` and brings it no
+    nearer to a still target than ``nearer_m``. At rest, a step goes apart where it widens the least room by
+    ``apart_m_per_rad`` per radian of joint turn; a slide widens it less.
     """
 
     goes_back: bool
@@ -51,6 +59,9 @@ class SharedSpace:
     silent_s: float = 0.06
     meet_timeout_s: float = 30.0
     blocked_timeout_s: float = 10.0
+    slide_rad: float = 0.03
+    nearer_m: float = 1e-4
+    apart_m_per_rad: float = 0.15
 
 
 @dataclass(frozen=True)
@@ -108,6 +119,20 @@ def connect_shared_space(world: pimm.World, devices: Iterable[object]) -> None:
     world.connect(other.pose, one.other_pose)
 
 
+@dataclass(frozen=True)
+class Aim:
+    """Where a streamed command asks an arm to go. ``target`` holds the numbers of the target: a target that stands
+    still keeps each of them. ``miss`` gives how far the arm at some joints is from the target, in m."""
+
+    target: np.ndarray
+    miss: Callable[[np.ndarray], float]
+
+    @classmethod
+    def at_pose(cls, target: 'geom.Transform3D', kin: 'MjcfKinematics') -> 'Aim':
+        """The aim of a command that asks for the arm-base pose ``target``."""
+        return cls(np.concatenate([target.translation, target.rotation.as_quat]), lambda q: kin.miss_m(target, q))
+
+
 class HeldByOtherArm(TimeoutError):
     """A blocking move that the other arm held until its deadline."""
 
@@ -135,6 +160,7 @@ class GapChecks:
             sk.guard(sk.ArmModel(model.chain, bodies, model.self_collision, model.base_pose), None, params)
             for bodies in (links, hand, fingers)
         )
+        self._hand_gap_m = hand_gap_m
         self._link_widening_m = arm_gap_m - hand_gap_m  # a check of two links adds it to the clearance of the checks
 
     def at(self, joints: np.ndarray) -> PartCapsules:
@@ -145,18 +171,24 @@ class GapChecks:
         rows[:, 6] += self._link_widening_m
         return rows
 
-    def clear_step(self, starts: Sequence[np.ndarray], step: np.ndarray, others: Sequence[PartCapsules]) -> np.ndarray:
-        """``step``, or the part of it, with one slide, that each check lets through from each of ``starts``. A pair
-        nearer than its gap may only stay or go apart."""
+    def _against(self, others: Sequence[PartCapsules]) -> tuple[tuple['sk.Guard', list[np.ndarray]], ...]:
+        """Each check, with the parts of the ``others`` that it keeps clear of."""
         links = [other.links for other in others]
         wide_links = [self._wider(rows) for rows in links]
         hands = [other.hand for other in others]
         fingers = [other.fingers for other in others]
-        checks = (
-            (self._links, [*wide_links, *hands, *fingers]),
-            (self._hand, [*links, *hands]),
-            (self._fingers, links),
-        )
+        return ((self._links, [*wide_links, *hands, *fingers]), (self._hand, [*links, *hands]), (self._fingers, links))
+
+    def least_room(self, joints: np.ndarray, others: Sequence[PartCapsules]) -> float:
+        """How far, in m, the pair with the least room may still come together with the arm at ``joints``; below zero
+        where a pair is nearer than its gap."""
+        pairs = (pair for guard, bodies in self._against(others) for pair in guard.distances(joints, bodies).others)
+        return min(pair.clearance for pair in pairs) - self._hand_gap_m
+
+    def clear_step(self, starts: Sequence[np.ndarray], step: np.ndarray, others: Sequence[PartCapsules]) -> np.ndarray:
+        """``step``, or the part of it, with one slide, that each check lets through from each of ``starts``. A pair
+        nearer than its gap may only stay or go apart."""
+        checks = self._against(others)
         for start in starts:
             for guard, bodies in checks:
                 clip = guard.clip(start, start + step, bodies)
@@ -169,6 +201,18 @@ class _Mode(Enum):
     FOLLOW = auto()  # the arm follows its command
     BACK = auto()  # it goes back along its own path
     WAIT = auto()  # it waits for the other arm to move on
+
+
+@dataclass
+class _Slide:
+    """The slide of an arm along the other arm, while its target stands still and the other arm rests."""
+
+    target: np.ndarray
+    at: np.ndarray  # the joints sent when the other arm turned a step last
+    miss: float = np.inf  # how far ``at`` is from the target, as ``Aim.miss``
+    nearest: float = np.inf  # the least ``miss`` of the slide
+    turned_rad: float = 0.0  # how far the joints turned since the slide came to ``nearest``
+    over: bool = False  # the slide comes no nearer: the arm rests
 
 
 class ArmToArmGuard:
@@ -192,6 +236,8 @@ class ArmToArmGuard:
     # How often a cut step goes through the other checks of the arm and back before the arm holds
     _ROUNDS = 3
     _ROUNDING_RAD = 1e-9
+    # A pair nearer than its gap by less than this is at its gap
+    _ROUNDING_M = 1e-5
     _LOG_EVERY_S = 5.0
 
     def __init__(
@@ -211,8 +257,9 @@ class ArmToArmGuard:
         self._other_rest: np.ndarray | None = None  # the rigid parts of the other arm when it moved last
         self._last: ArmPose | None = None  # the pose that this arm sent last
         self.holding = False  # the last step was held
-        self.held_commands = 0  # the commands that the other arm kept this arm short of
-        self._counted = True  # the command in force is in ``held_commands``
+        self.holds = 0  # the commands that the other arm kept this arm short of, and the rests of a slide
+        self._counted = True  # the command in force is in ``holds``
+        self._slide: _Slide | None = None  # None until the other arm turns a step toward a still target
         self._held_since: float | None = None
         self._free_since: float | None = None
         self._mode = _Mode.FOLLOW
@@ -274,7 +321,7 @@ class ArmToArmGuard:
         return True
 
     def start_command(self) -> None:
-        """A new command is in force: it counts once in ``held_commands`` where the other arm holds it."""
+        """A new command is in force: it counts once in ``holds`` where the other arm holds it."""
         self._counted = False
 
     def way_out(self, sent: np.ndarray) -> np.ndarray | None:
@@ -301,17 +348,24 @@ class ArmToArmGuard:
         checked: Callable[[np.ndarray], np.ndarray],
         *,
         shutting_down: bool,
+        aim: Aim | None = None,
     ) -> np.ndarray:
         """The joints to send in place of ``joints``, from the joints ``sent`` last and the joints ``read``. The other
         arm gets the pose of the arm there. A step that the other arm turns stays inside ``within``, the
         ``turned_step_range`` of the step to ``joints``. ``checked`` gives joints that the other checks of the arm let
         through: a cut step goes through them again. An arm that is ``shutting_down`` parks also past an arm that is
-        silent."""
+        silent. With the ``aim`` of a streamed command, an arm rests where a slide along the other arm comes no nearer
+        to a target that stands still."""
         silent = self.silent
         admitted = sent if silent and not shutting_down else self._admitted(sent, read, joints, within, checked)
+        turned = bool(np.max(np.abs(admitted - joints)) > self._ROUNDING_RAD) and not silent
+        self._track_slide(aim, sent, turned=turned)
+        rests = turned and self._rests(aim, sent, read, admitted)
+        if rests:
+            admitted = sent
         now = self._clock.now()
         wanted = np.max(np.abs(joints - sent))
-        self.holding = bool(wanted > self._STEP_RAD and np.max(np.abs(admitted - sent)) < wanted / 2)
+        self.holding = rests or bool(wanted > self._STEP_RAD and np.max(np.abs(admitted - sent)) < wanted / 2)
         if self.holding:
             self._report_hold(silent)
         self._advance(admitted, now, blocked=self.holding and not silent)
@@ -340,9 +394,53 @@ class ArmToArmGuard:
             joints = checked(sent + np.clip(clear * min(1.0, most / max(farthest, 1e-12)), *within))
         return sent
 
+    def _track_slide(self, aim: Aim | None, sent: np.ndarray, *, turned: bool) -> None:
+        """Follow the slide toward ``aim`` to the joints ``sent``, from which the other arm ``turned`` the next step or
+        not. A new target or a move of the other arm ends it. A slide that is over counts once in ``holds``."""
+        other_moves = self._clock.now() - self._other_moved_at <= self._REST_S
+        if aim is None or self._mode is not _Mode.FOLLOW or other_moves:
+            self._slide = None
+            return
+        if self._slide is not None and not np.array_equal(self._slide.target, aim.target):
+            self._slide = None
+        if not turned:
+            return
+        slide = self._slide
+        if slide is None:
+            slide = self._slide = _Slide(aim.target, sent)
+        slide.miss = aim.miss(sent)
+        if slide.miss < slide.nearest - self.shared.nearer_m:
+            slide.nearest, slide.turned_rad = slide.miss, 0.0
+        else:
+            slide.turned_rad += float(np.max(np.abs(sent - slide.at)))
+        slide.at = sent
+        if not slide.over and slide.turned_rad > self.shared.slide_rad:
+            slide.over = True
+            self.holds += 1
+
+    def _rests(self, aim: Aim | None, sent: np.ndarray, read: np.ndarray, admitted: np.ndarray) -> bool:
+        """Whether the arm rests at the joints ``sent`` in place of a turned step to ``admitted``: the slide is over,
+        and the step brings the arm no nearer to the target. A step that takes a pair nearer than its gap clearly apart
+        is free."""
+        slide = self._slide
+        if aim is None or slide is None or not slide.over or aim.miss(admitted) < slide.miss:
+            return False
+        return not self._goes_apart(sent, read, admitted - sent)
+
+    def _goes_apart(self, sent: np.ndarray, read: np.ndarray, step: np.ndarray) -> bool:
+        """Whether a pair is nearer than its gap at the joints ``sent`` or ``read``, and ``step`` takes it apart."""
+        least = self.shared.apart_m_per_rad * float(np.max(np.abs(step)))
+        pose = cast(ArmPose, self._pose)
+        others = (pose.sent, pose.read)
+        for start in (sent, read):
+            room = self._checks.least_room(start, others)
+            if room < -self._ROUNDING_M and self._checks.least_room(start + step, others) - room > least:
+                return True
+        return False
+
     def _report_hold(self, silent: bool) -> None:
         if not self._counted:
-            self.held_commands += 1
+            self.holds += 1
             self._counted = True
         if silent:
             self._log.warning('The arm holds still: it hears nothing from the other arm', key='silent')
