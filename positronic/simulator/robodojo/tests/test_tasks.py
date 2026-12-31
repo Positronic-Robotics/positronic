@@ -166,6 +166,25 @@ def test_an_eval_leaves_out_the_unstable_layouts_of_its_task_in_its_layout_set(
     assert [layout for _, _, layout in _layouts(trials)] == layouts
 
 
+def test_a_list_of_layout_sets_runs_every_task_on_each_set_one_set_after_another(listing: _Listing):
+    trials = list(robodojo_cfg.benchmark.override(layout_set=[2, 0], seed=500, trial_count=1).instantiate().tasks())
+
+    assert listing.asked == [{}]
+    assert _layouts(trials) == [
+        ('stack_bowls', 2, 0),
+        ('stack_blocks_by_language', 2, 0),
+        ('stack_bowls', 0, 0),
+        ('stack_blocks_by_language', 0, 0),
+    ]
+    assert _seed_offsets(trials) == [500] * 4
+    assert [trial.meta[eval_keys.TRIAL_INDEX] for trial in trials] == [0, 1, 2, 3]
+
+
+def test_an_eval_with_no_layout_set_is_refused():
+    with pytest.raises(ValueError, match='no layout set'):
+        robodojo_cfg.benchmark.override(layout_set=[]).instantiate()
+
+
 def test_the_trials_of_one_task_share_a_token_and_draw_their_own_layouts_and_seeds(listing: _Listing):
     trials = list(robodojo_cfg.benchmark.override(layout_set=2, seed=500, trial_count=2).instantiate().tasks())
     adapter = RobodojoAdapter(CAMERAS)
