@@ -176,10 +176,11 @@ def test_the_trials_of_one_task_share_a_token_and_draw_their_own_layouts_and_see
     assert first == second != other
     drawn = {ROBODOJO_LAYOUT, eval_keys.SEED}
     assert adapter.reset_token({k: v for k, v in scenes[0].items() if k not in drawn}) == first
+    attempts = {robodojo_keys.DRAW_ATTEMPT: 1, robodojo_keys.DRAW_MAX_ATTEMPTS: ROBODOJO_MAX_LAYOUT_ATTEMPTS}
     draws = [adapter.reset_draw(scene) for scene in scenes[:2]]
     assert draws == [
-        {robodojo_keys.DRAW_LAYOUT: 0, robodojo_keys.DRAW_SEED: 500, robodojo_keys.DRAW_ATTEMPT: 1},
-        {robodojo_keys.DRAW_LAYOUT: 1, robodojo_keys.DRAW_SEED: 501, robodojo_keys.DRAW_ATTEMPT: 1},
+        {robodojo_keys.DRAW_LAYOUT: 0, robodojo_keys.DRAW_SEED: 500, **attempts},
+        {robodojo_keys.DRAW_LAYOUT: 1, robodojo_keys.DRAW_SEED: 501, **attempts},
     ]
 
 
@@ -441,10 +442,6 @@ def test_an_episode_records_the_names_that_a_scorer_reads():
     assert privileged.keys() == signals
     assert robodojo_keys.COMMANDED_GRIP == ROBODOJO_COMMANDED_GRIP_SIGNAL
     assert robodojo_keys.FAULT_UNSTABLE_LAYOUT == ROBODOJO_UNSTABLE_LAYOUT_FAULT
-
-
-def test_the_env_and_the_eval_allow_a_layout_the_same_attempts():
-    assert robodojo_keys.MAX_LAYOUT_ATTEMPTS == ROBODOJO_MAX_LAYOUT_ATTEMPTS
 
 
 def test_the_embodiment_drives_both_arms_with_a_grip_each_and_reads_the_three_cameras():

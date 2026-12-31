@@ -45,7 +45,8 @@ def _check_garment(slot: int, garment: Any) -> None:
 
 def _check_reset(env: RobodojoEnv, task: str, slots: int, layout: int) -> None:
     """The garment of each slot is on the table after a reset, and RoboDojo finds the other objects stable."""
-    draws = {slot: {keys.DRAW_LAYOUT: layout + slot, keys.DRAW_SEED: 0, keys.DRAW_ATTEMPT: 1} for slot in range(slots)}
+    draw = {keys.DRAW_SEED: 0, keys.DRAW_ATTEMPT: 1, keys.DRAW_MAX_ATTEMPTS: 3}
+    draws = {slot: {**draw, keys.DRAW_LAYOUT: layout + slot} for slot in range(slots)}
     env.reset({keys.TOKEN_TASK: task, keys.TOKEN_LAYOUT_SET: 0}, draws)
     assert not env._native.unstable_envs, f'the layouts of slots {sorted(env._native.unstable_envs)} are unstable'
     for slot, garments in enumerate(env._native.scene_manager._garment_objects):

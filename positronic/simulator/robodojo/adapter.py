@@ -11,6 +11,7 @@ from eval_vocabulary.episode import (
     ROBODOJO_LAYOUT_ATTEMPT,
     ROBODOJO_LAYOUT_ATTEMPTS,
     ROBODOJO_LAYOUT_SET,
+    ROBODOJO_MAX_LAYOUT_ATTEMPTS,
 )
 
 import pimm
@@ -60,6 +61,7 @@ class RobodojoAdapter(WireCommandAdapter):
             robodojo_keys.DRAW_LAYOUT: params[ROBODOJO_LAYOUT],
             robodojo_keys.DRAW_SEED: params[eval_keys.SEED],
             robodojo_keys.DRAW_ATTEMPT: params[ROBODOJO_LAYOUT_ATTEMPT],
+            robodojo_keys.DRAW_MAX_ATTEMPTS: ROBODOJO_MAX_LAYOUT_ATTEMPTS,
         }
 
     def observations(self, raw_obs: dict[str, Any]) -> dict[str, Any]:

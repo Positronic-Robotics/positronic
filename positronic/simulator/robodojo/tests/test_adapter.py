@@ -7,6 +7,7 @@ from eval_vocabulary.episode import (
     ROBODOJO_LAYOUT_ATTEMPT,
     ROBODOJO_LAYOUT_ATTEMPTS,
     ROBODOJO_LAYOUT_SET,
+    ROBODOJO_MAX_LAYOUT_ATTEMPTS,
 )
 
 import pimm
@@ -39,7 +40,7 @@ def test_a_task_record_gives_the_task_its_step_limit_its_episode_count_and_its_a
     }
 
 
-def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_the_layout_the_seed_and_the_attempt():
+def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_the_layout_the_seed_and_the_attempts():
     params = {
         eval_keys.TASK: 'stack_bowls',
         robodojo_keys.STEP_LIMIT: 800,
@@ -56,6 +57,7 @@ def test_the_reset_token_names_the_task_and_the_layout_set_and_the_draw_names_th
         robodojo_keys.DRAW_LAYOUT: 12,
         robodojo_keys.DRAW_SEED: 512,
         robodojo_keys.DRAW_ATTEMPT: 2,
+        robodojo_keys.DRAW_MAX_ATTEMPTS: ROBODOJO_MAX_LAYOUT_ATTEMPTS,
     }
 
 
