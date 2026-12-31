@@ -291,7 +291,8 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
     arms = {}
 
     def robot(channel, *, base_pose, **_):
-        arms[channel] = MagicMock(base_pose=base_pose)
+        # An ``isinstance`` check against a protocol sees a port that a mock makes on demand on Python 3.11 only.
+        arms[channel] = MagicMock(base_pose=base_pose, sent_speed_share=MagicMock())
         return arms[channel]
 
     monkeypatch.setattr(yam_driver, 'Robot', robot)
@@ -307,6 +308,8 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
         'grip.right': (right.grip, None),
         'robot_setpoint.left': (left.setpoint, Serializers.setpoint),
         'robot_setpoint.right': (right.setpoint, Serializers.setpoint),
+        'robot_setpoint.left.speed_share': (left.sent_speed_share, None),
+        'robot_setpoint.right.speed_share': (right.sent_speed_share, None),
         keys.EXTERIOR_IMAGE: (top.frame, Serializers.camera_images),
     }
     assert {name: (cmd.dest, cmd.serializer) for name, cmd in built.commands.items()} == {
