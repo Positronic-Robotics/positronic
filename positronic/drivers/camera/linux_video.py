@@ -69,7 +69,7 @@ class V4l2Camera(pimm.ControlSystem):
     STALE_FRAME_SEC = 1.0
     # A camera that sends no image this long after it opens holds a camera fault.
     FIRST_FRAME_SEC = 5.0
-    # A camera that sends no image this long after its last one holds a camera fault, which fails a running episode.
+    # A camera that sends no image this long after its last one holds a camera fault.
     SILENT_STREAM_SEC = 5.0
     POLL_SEC = 0.002
 
