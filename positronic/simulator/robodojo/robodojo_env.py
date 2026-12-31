@@ -29,7 +29,7 @@ from scipy.spatial.transform import Rotation
 
 if __package__:
     from positronic.simulator.env_server import arm_action, arm_fault, protocol, telemetry
-    from positronic.simulator.env_server.server import EnvProtocol
+    from positronic.simulator.env_server.server import EnvLost, EnvProtocol
     from positronic.simulator.robodojo import keys, task_catalog
 else:
     import arm_action
@@ -38,7 +38,7 @@ else:
     import protocol
     import task_catalog
     import telemetry
-    from server import EnvProtocol
+    from server import EnvLost, EnvProtocol
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +85,9 @@ class RobodojoEnv(EnvProtocol):
     An attempt of the draw above 1 leaves fewer resets. Each layout that fails the last reset ends its episode at the
     first step with ``keys.FAULT_UNSTABLE_LAYOUT``. An episode that RoboDojo marks unstable after a step ends with the
     same fault. The other slots go on.
+
+    ``physics_failure`` gives why PhysX can simulate no more, or None. RoboDojo does not see such a failure, so the env
+    asks after each reset and each step, and raises ``EnvLost``.
     """
 
     # The fields of the result of RoboDojo's IK, and its status for a solution.
@@ -94,13 +97,19 @@ class RobodojoEnv(EnvProtocol):
     _TASK_LIMITS = {'make_toast': 5}
 
     def __init__(
-        self, root: Path, eval_env: Callable[[str, int, int], Any], unstable_layout: type[Exception], max_envs: int = 1
+        self,
+        root: Path,
+        eval_env: Callable[[str, int, int], Any],
+        unstable_layout: type[Exception],
+        physics_failure: Callable[[], str | None],
+        max_envs: int = 1,
     ):
         if max_envs < 1:
             raise ValueError(f'a server steps at least one episode, not {max_envs}')
         self._root = root
         self._eval_env = eval_env
         self._unstable_layout = unstable_layout
+        self._physics_failure = physics_failure
         self._max_envs = max_envs
         self._key: tuple[str, int, int] | None = None
         self._native: Any = None
@@ -272,6 +281,10 @@ class RobodojoEnv(EnvProtocol):
         self._slots[slot].fault = fault
         self._native.end_flag[slot], self._native.success[slot] = True, False
 
+    def _check_physics(self) -> None:
+        if (failure := self._physics_failure()) is not None:
+            raise EnvLost(f'PhysX stopped: {failure}')
+
     class _EpisodeSeed(int):
         """The seed of an episode for ``EvalEnv.reset``, with the ``layout`` of the episode.
 
@@ -300,6 +313,8 @@ class RobodojoEnv(EnvProtocol):
                 unstable = set(seeds)
             else:
                 unstable = set(native.unstable_envs)
+            finally:
+                self._check_physics()
             if not unstable:
                 return
             layouts = [seeds[slot].layout for slot in sorted(unstable)]
@@ -435,6 +450,7 @@ class RobodojoEnv(EnvProtocol):
         native, slots = self._native, list(actions)
         native_actions = [self._native_action(action, slot) for slot, action in actions.items()]
         native.take_action_batch(native_actions, env_idx_list=slots)
+        self._check_physics()
         for slot, arm_state_fault in zip(slots, self._arm_faults(slots), strict=True):
             # RoboDojo's ``run_eval`` leaves an env that it marks unstable out of its count, as it does at reset.
             fault = keys.FAULT_UNSTABLE_LAYOUT if slot in native.unstable_envs else arm_state_fault
