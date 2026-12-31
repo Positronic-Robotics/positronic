@@ -1405,7 +1405,7 @@ def test_a_synchronous_call_logs_live_episode_times_without_advancing_the_decisi
     ):
         capabilities = Capabilities(frozenset(OBS.TIME_KEYS))
         with closing(ExecutionRuntime(executor)) as runtime, prepare(policy.run(runtime, capabilities)) as run:
-            step = run.send(executor.start_tick())
+            step = run.send(executor.start_resumption())
             assert step is not None and step.resume_at_ns == 110_000_000
     series = _logged_series(log)
     assert _call(series, CallLog.SENT_NS) == [10_000_000]
@@ -2042,6 +2042,7 @@ def test_session_controls_its_own_capacity_and_workers(runtime, capacity):
             result = runtime.wait(timeout_sec=2)
             assert result.status is WaitStatus.ANSWERS_READY
             completed += len(result.completed)
+        runtime.start_resumption()
         occupied.result()
         while runtime.has_ready_answers():
             run.send({policy_keys.OBS_TIME_NS: capacity * 100_000_000})
@@ -2809,6 +2810,7 @@ def test_a_server_charge_costs_the_server_span_without_its_wait_for_the_slot(ser
         answer = cast(_UnchargedAnswer, runtime.submit(round_trip, session, {}, False))
         assert answer.call.result(timeout=5).reply.result == {'action': 'test'}
         now[0] = round(charged_ms * 1e6)
+        runtime.start_resumption()
         assert answer.done()
         assert answer.elapsed_sec == pytest.approx(charged_ms / 1e3)
     finally:

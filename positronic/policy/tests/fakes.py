@@ -31,7 +31,7 @@ def start_policy(
         with prepare(policy.run(runtime, Capabilities(frozenset((*OBS.TIME_KEYS, *offered))), *args, **kwargs)) as run:
             obs = yield run.signature
             while True:
-                obs = OverlayMapping(obs, add=runtime.start_tick())
+                obs = OverlayMapping(obs, add=runtime.start_resumption())
                 try:
                     step = run.send(select(obs, run.signature))
                 except StopIteration as end:
