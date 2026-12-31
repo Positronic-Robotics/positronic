@@ -98,6 +98,9 @@
 - `.real.yam.bimanual_yambox_d405_4cam` runs the yambox station with its three D405 cameras and records a fourth D405 as `image.exterior_2`. The policy does not see the fourth camera. Set `YAM_FOURTH_D405_SERIAL` to the USB serial of the camera. `.real.yam.bimanual` takes `recorded_cameras`, the cameras that an episode records and the policy does not see
 - `serve_molmo_spaces` takes `hook_env`, and the launcher command takes `--hook-env DIR NAME=VALUE`: environment variables for the env server of each hook file under a directory of the hook root. The env server of a hook file gets the variables of each such directory that holds the file, and the variables of the innermost directory win. A directory outside the hook root is refused, and so is `PYTHONPATH`, which holds the env server modules
 
+### Platform client
+- A plan that names a RoboDojo eval can state `layout_set`, one of RoboDojo's three layout sets: 0, 1 or 2. A plan that states none runs set 0. A dump leaves the field out while it is None ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.83
+
 ### Simulation
 - An env-server reset has a `draw` beside its `token`. The token is a function of the scene only. The draw is what one trial alone draws in that scene: the seed of an ABC or LIBERO trial, and the episode index and the seed of a MolmoSpaces trial. All slots of a batch still send one token, and each slot sends its own draw, so an env server with several slots can run trials with different seeds in one batch. RoboLab has no draw, and its messages do not change ([the reset](../positronic/simulator/README.md#the-token-and-the-draw-of-a-reset))
 - An env server or an adapter of your own must change. `EnvProtocol.reset` takes `(token, draws, slots)`, and `reset_slot` takes `(token, draw, slot)`. `EnvAdapter` has a new abstract method, `reset_draw`. `EnvConnection.reset` takes the draw as its second argument and `batch_size` by keyword only

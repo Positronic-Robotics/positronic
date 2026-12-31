@@ -575,6 +575,17 @@ eval: molmo.franka_pick_mini_full
 sample: {percent: 10, seed: 7}           # or {count: 50, seed: 7}
 ```
 
+A plan that names a RoboDojo eval may state `layout_set`. RoboDojo publishes three layout sets, 0, 1 and
+2: each one is another arrangement of the objects for the same tasks. A plan that states none runs set 0,
+the set of RoboDojo's own benchmark. The platform refuses a set that it does not offer and a layout set on
+another eval, each with `bad_request`. A leaderboard ranks runs of the eval's own set alone. A plan that
+states its own tasks takes no layout set.
+
+```yaml
+eval: robodojo.example                   # a RoboDojo eval of `catalog.evals`
+layout_set: 1
+```
+
 A `private_eval` plan that names an eval may state `resumes`: the id of a failed run of the same eval
 and org. The run takes only the trials that the failed run did not score, in the eval's own order. The
 platform refuses a run that did not fail, a run that scored no episode, a run that failed on a fault of
