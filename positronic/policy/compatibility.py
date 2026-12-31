@@ -17,6 +17,7 @@ from positronic.drivers.roboarm import RobotStatus
 from positronic.policy import keys as policy_keys
 from positronic.policy import training
 from positronic.policy.base import (
+    At,
     Capabilities,
     Obs,
     Policy,
@@ -159,7 +160,7 @@ class PauseOnUnavailable(Policy):
                         return end.value
                     obs = yield step
                 else:
-                    obs = yield Step({}, obs[OBS.TIME_NS] + self.MILLISECOND_NS)
+                    obs = yield Step({}, At(obs[OBS.TIME_NS] + self.MILLISECOND_NS))
 
     def to_spec(self) -> dict[str, Any]:
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}

@@ -22,6 +22,7 @@ from positronic.keys import (
     TARGET_GRIP,
 )
 from positronic.policy.base import (
+    At,
     Capabilities,
     Policy,
     PolicyEnd,
@@ -78,7 +79,7 @@ class Source(Policy):
             while call != self.returns_at:
                 self.observations.append(obs)
                 element = self.elements[min(call, len(self.elements) - 1)]
-                obs = yield Step(element, obs[OBS.TIME_NS] + self.period_ns)
+                obs = yield Step(element, At(obs[OBS.TIME_NS] + self.period_ns))
                 call += 1
             return self.end
         finally:

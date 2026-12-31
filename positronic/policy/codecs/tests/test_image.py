@@ -22,7 +22,7 @@ from positronic.eval import InferenceCharge
 from positronic.gui.video_stream import AnnexBDecoder
 from positronic.policy import keys as policy_keys
 from positronic.policy import spec, training
-from positronic.policy.base import Capabilities, Policy, Processor, Runtime, Step
+from positronic.policy.base import At, Capabilities, Policy, Processor, Runtime, Step
 from positronic.policy.codecs import (
     LEROBOT_FEATURES,
     Codec,
@@ -655,7 +655,9 @@ class TestTransformImages:
                 obs = yield
                 while True:
                     held = [name for name in ('left', 'right', 'state') if name in obs]
-                    obs = yield Step({'held': held} | {name: obs[name] for name in obs['read']}, obs[OBS.TIME_NS] + 1)
+                    obs = yield Step(
+                        {'held': held} | {name: obs[name] for name in obs['read']}, At(obs[OBS.TIME_NS] + 1)
+                    )
 
         transformed = []
         transform_frames = TransformImages.transform_frames
@@ -669,7 +671,7 @@ class TestTransformImages:
         runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
         run = start_policy(runtime, Sequential(codec, ReadNamed()), offered=(*frames, 'state', 'read'))
         try:
-            held = Step({'held': ['left', 'right', 'state'], 'state': 1}, 1)
+            held = Step({'held': ['left', 'right', 'state'], 'state': 1}, At(1))
             assert run.send({**frames, 'state': 1, 'read': ['state']}) == held
             assert transformed == []
             step = run.send({**frames, 'read': ['left', 'right', 'left']})

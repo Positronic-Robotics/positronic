@@ -16,7 +16,7 @@ from typing import Any, ParamSpec, TypeVar
 
 from positronic import telemetry, telemetry_keys
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Answer, NotAnswered, QueueFull, Runtime
+from positronic.policy.base import Answer, NotAnswered, QueueFull, Runtime, Wake
 from positronic.policy.keys import OBS
 from positronic.utils import check_positive_int
 
@@ -152,6 +152,10 @@ class WaitResult:
     status: WaitStatus
     completed: tuple[Answer[Any], ...] = ()
 
+    def wakes(self, wake: Wake) -> bool:
+        """A requested answer may already be visible or have just become eligible for the next snapshot."""
+        return not wake.answers.isdisjoint(self.completed) or any(answer.done() for answer in wake.answers)
+
 
 class ExecutionRuntime(Runtime):
     """Own workers and a call limit while sharing the enclosing runtime's episode state."""
@@ -162,9 +166,6 @@ class ExecutionRuntime(Runtime):
         self._limit = max_in_flight
         self._workers = ThreadPoolExecutor(max_workers=max_in_flight, thread_name_prefix='policy-fn')
         self._closed = False
-
-    def has_ready_answers(self) -> bool:
-        return self._runtime.has_ready_answers()
 
     def submit(self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Answer[T]:
         if self._closed:
@@ -274,9 +275,6 @@ class Executor(Runtime):
     def has_pending(self) -> bool:
         """Whether any submitted call still has an unreported completion."""
         return any(not answer.completion_reported for answer in self._answers)
-
-    def has_ready_answers(self) -> bool:
-        return any(not answer.result_read and not answer.cancel_requested and answer.done() for answer in self._answers)
 
     def take_completed(self) -> tuple[Answer[Any], ...]:
         """Report each completion once, independently of resumption and result reads.

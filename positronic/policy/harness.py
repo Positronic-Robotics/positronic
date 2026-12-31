@@ -37,7 +37,7 @@ from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.eval import Embodiment, InferenceCharge, Task, only_keep_written_signals
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Capabilities, Commands, Obs, Policy, PolicyEnd, PolicyRun, Sample, Step, select
+from positronic.policy.base import Capabilities, Commands, Obs, Policy, PolicyEnd, PolicyRun, Sample, Step, Wake, select
 from positronic.policy.codecs import PolicyCommandError
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus
@@ -388,13 +388,12 @@ class _RecordWait:
         self._ns = None
 
 
-def next_wake_ns(started_at_ns: int, resume_at_ns: int) -> int:
-    """When a step that started at ``started_at_ns`` and asks to resume at ``resume_at_ns`` reads sensors again.
-
-    The period between the two is clamped to ``MIN_POLL_PERIOD_SEC`` and ``MAX_POLL_PERIOD_SEC``.
-    """
-    period_sec = min(MAX_POLL_PERIOD_SEC, max(MIN_POLL_PERIOD_SEC, (resume_at_ns - started_at_ns) / 1e9))
-    return started_at_ns + round(period_sec * 1e9)
+def next_wake(started_at_ns: int, wake: Wake) -> Wake:
+    """Clamp a requested period to the rig's polling range. Answer requests have no minimum delay."""
+    if wake.at_ns is None:
+        return wake
+    period_sec = min(MAX_POLL_PERIOD_SEC, max(MIN_POLL_PERIOD_SEC, (wake.at_ns - started_at_ns) / 1e9))
+    return Wake(started_at_ns + round(period_sec * 1e9), wake.answers)
 
 
 def policy_end(end: StopIteration) -> PolicyEnd:
@@ -461,11 +460,10 @@ class Harness(pimm.ControlSystem):
     or the return of the policy run. The caller receives the terminal payload or the error that failed the episode.
     Between episodes, manual commands pass through.
 
-    The policy sets the next wake-up time, clamped to 5 ms–1 s from the policy call's start. Without a
-    policy step, a real rig polls every 100 ms. Simulation checks deadlines and preparation on simulator
-    ticks. Every newly available answer can call the policy before its requested wake-up time.
-    Real execution polls for completions at most every 5 ms while work is pending. Uncharged simulation
-    handles completions before advancing time, including unrestricted chains of calls at one instant.
+    A policy step requests its next call by time, by answer, or both. The harness clamps a requested time to
+    5 ms–1 s from the start of the call. A real rig polls for requested answers every 5 ms and retries missing
+    observations after at most 100 ms. Simulation checks on simulator ticks. A requested answer can resume the
+    policy at the same instant, but cannot interrupt the wait to emit a decision.
 
     Recording samples observations and privileged inputs before policy calls and at ``recording_hz`` between them. Each
     pass resets the sampling deadline. The episode statics count the error messages of each privileged input under
@@ -1054,56 +1052,59 @@ class Harness(pimm.ControlSystem):
             f'{policy_keys.LOG_META}.{policy_keys.LOG_REJECTED}': log.rejected,
         }
 
-    def _wait_until(
-        self,
-        should_stop: pimm.SignalReceiver,
-        runtime: Executor,
-        until_ns: int | None,
-        *,
-        wake_on_answer: bool,
-        deadline_ns: int | None = None,
-        already_yielded: bool = False,
-    ) -> pimm.Run[pimm.Message[dict] | None]:
-        """Only the next tick can wake on an answer or verdict. With no observation, retry on the first wake."""
-        now_ns = self._now_ns()
-        sample_at_ns = now_ns + self._recording_period_ns
-        target_ns = until_ns if until_ns is not None else now_ns + round(POLL_PERIOD_SEC * 1e9)
-        if not already_yielded and target_ns <= now_ns:
-            yield pimm.Sleep(0)
-        if deadline_ns is not None:
-            target_ns = min(target_ns, deadline_ns)
-        while not should_stop.value and self._ending_fault is None:
-            if wake_on_answer:
-                if (done := pimm.read_updated(self.done)) is not None and done.data:
-                    return done
-                if now_ns >= target_ns:
-                    runtime.take_completed()
-                    return None
-                status = runtime.wait(timeout_sec=POLL_PERIOD_SEC).status
-                if status is WaitStatus.ANSWERS_READY:
-                    return None
-                if status is WaitStatus.TIMED_OUT:
-                    continue
-            elif now_ns >= target_ns:
-                self._sample(timing=self._record_wait.timing)
-                return None
+    def _sample_between_steps(self) -> None:
+        timing = self._record_wait.timing if telemetry.enabled(telemetry.Level.STEP) else self._record_io_span
+        self._sample(timing=timing)
 
-            if self._writer is not None and now_ns >= sample_at_ns:
-                self._sample(
-                    timing=self._record_wait.timing if telemetry.enabled(telemetry.Level.STEP) else self._record_io_span
-                )
-                sample_at_ns = now_ns + self._recording_period_ns
+    def _catch_up(self, should_stop: pimm.SignalReceiver, runtime: Executor, ready_ns: int) -> pimm.Run[None]:
+        """Advance to the decision's emission time, checking for a device fault before issuing commands."""
+        while (remaining_ns := ready_ns - self._now_ns()) > 0:
+            if self._writer is not None:
+                remaining_ns = min(remaining_ns, self._recording_period_ns)
+            yield pimm.Sleep(remaining_ns / 1e9)
+            if should_stop.value:
+                return
+            runtime.hold_pace()
+            self._sample_between_steps()
+            if self._ending_fault is not None:
+                return
+
+    def _wait_for_wake(
+        self, should_stop: pimm.SignalReceiver, runtime: Executor, wake: Wake | None, now_ns: int, deadline: Wake
+    ) -> pimm.Run[pimm.Message[dict] | None]:
+        """Wait for the next requested call or a verdict. With no observation, retry on the first wake."""
+        # An answer may never arrive. Check for device faults even without a recorder.
+        sample_period_ns = self._recording_period_ns if self._writer is not None else round(POLL_PERIOD_SEC * 1e9)
+        sample_at_ns = now_ns + sample_period_ns
+        request = wake if wake is not None else Wake(at_ns=now_ns + round(POLL_PERIOD_SEC * 1e9))
+        request |= deadline
+        while not should_stop.value and self._ending_fault is None:
+            if (done := pimm.read_updated(self.done)) is not None and done.data:
+                return done
+            if request.at_ns is not None and now_ns >= request.at_ns:
+                runtime.take_completed()
+                return None
+            result = runtime.wait(timeout_sec=POLL_PERIOD_SEC)
+            if result.wakes(request):
+                return None
+            if result.status is not WaitStatus.CAN_ADVANCE:
+                continue
+
+            delay_ns = request.at_ns - now_ns if request.at_ns is not None else round(POLL_PERIOD_SEC * 1e9)
+            if request.answers:
+                delay_ns = min(delay_ns, round(MIN_POLL_PERIOD_SEC * 1e9))
+            if now_ns >= sample_at_ns:
+                self._sample_between_steps()
                 if self._ending_fault is not None:
                     return None
-            wake_ns = min(target_ns, sample_at_ns) if self._writer is not None else target_ns
-            delay_ns = wake_ns - now_ns
-            if wake_on_answer and runtime.has_pending:
-                delay_ns = min(delay_ns, round(MIN_POLL_PERIOD_SEC * 1e9))
-            yield self._yield(delay_ns / 1e9) if wake_on_answer else pimm.Sleep(delay_ns / 1e9)
+                sample_at_ns = now_ns + sample_period_ns
+            if self._writer is not None:
+                delay_ns = min(delay_ns, sample_at_ns - now_ns)
+            yield self._yield(delay_ns / 1e9)
             if should_stop.value:
                 return None
             runtime.hold_pace()
-            if until_ns is None:
+            if wake is None:
                 return pimm.read_updated(self.done)
             now_ns = self._now_ns()
         return None
@@ -1120,49 +1121,47 @@ class Harness(pimm.ControlSystem):
         log: EpisodeLog | None,
     ) -> pimm.Run[dict[str, Any] | None]:
         payload = None
+        deadline = Wake(at_ns=deadline_ns)
         due_ns = None
         while not should_stop.value and self._ending_fault is None and payload is None:
             ended = None
             ready_ns = None
+            wake = None
             with ExitStack() as scope:
                 scope.enter_context(telemetry.records_to(log))
                 step_ms = scope.enter_context(self._step_span(due_ns, gc_steps))
                 obs = self._snapshot(runtime, withheld_poses, step_ms)
-                if obs is None:
-                    due_ns = None
-                else:
+                if obs is not None:
                     step, ready_ns = self._step(runtime, policy_run, obs, step_ms)
                     step_number = self._next_step_number
                     if isinstance(step, Step):
                         self._next_step_number += 1
                     if ready_ns is not None:
                         scope.close()  # Other PIMM loops must not inherit the policy's telemetry scope.
-                        yield from self._wait_until(should_stop, runtime, ready_ns, wake_on_answer=False)
+                        yield from self._catch_up(should_stop, runtime, ready_ns)
                         if should_stop.value or self._ending_fault is not None:
                             break
                     if isinstance(step, Step):
                         self._emit_step(step, step_number, stated_poses, step_ms)
-                        due_ns = next_wake_ns(obs[OBS.TIME_NS], step.resume_at_ns)
+                        wake = next_wake(obs[OBS.TIME_NS], step.wake)
                     else:
                         ended = step
 
-            if ended is None:
-                self._drain_log(log, LOG_DRAIN_BUDGET_NS)
-                done = yield from self._wait_until(
-                    should_stop,
-                    runtime,
-                    due_ns,
-                    wake_on_answer=True,
-                    deadline_ns=deadline_ns,
-                    already_yielded=ready_ns is not None,
-                )
-                now_ns = self._now_ns()
-            else:
+            if ended is not None:
                 now_ns = self._now_ns()
                 if ready_ns is None:
                     # Give the environment its turn to publish a verdict in the same iteration.
                     yield self._yield(0)
                 done = pimm.read_updated(self.done)
+            else:
+                self._drain_log(log, LOG_DRAIN_BUDGET_NS)
+                now_ns = self._now_ns()
+                due_ns = wake.at_ns if wake is not None else None
+                if ready_ns is None and due_ns is not None and now_ns >= due_ns:
+                    # An overdue decision must still give the other loops a turn.
+                    yield pimm.Sleep(0)
+                done = yield from self._wait_for_wake(should_stop, runtime, wake, now_ns, deadline)
+                now_ns = self._now_ns()
             if call := next(self.perform_task.incoming(), None):
                 call.set_exception(RuntimeError('An episode is already running'))
             pimm.read_updated(self.manual_command)

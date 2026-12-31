@@ -1174,7 +1174,7 @@ def test_remote_chunk_cadence_and_fresh_episode_state(
             assert isinstance(step, Step)
             if lead_sec:
                 assert first.commands == step.commands == {}
-                assert step.resume_at_ns == 200_000_000
+                assert step.wake.at_ns == 200_000_000
                 now[0] = 200_000_000
                 step = run.send(obs)
                 assert isinstance(step, Step) and step.commands == {'value': 0}
@@ -1240,7 +1240,7 @@ def test_periodic_jpeg_history_and_prediction_share_one_call(served, transport):
                 assert isinstance(first, Step) and isinstance(step, Step)
                 commands = [item.commands['value'] for item in (first, step) if item.commands]
                 assert commands == ([0] if index == 0 else [5] if index == 1 else [9, 20])
-                assert step.resume_at_ns == now[0] + 20_000_000
+                assert step.wake.at_ns == now[0] + 20_000_000
             observations = model.observations[episode * 3 :]
             assert [obs[policy_keys.SAMPLE_INDEX] for obs in observations] == [0, 1, 2]
             assert [obs[policy_keys.OBS_TIME_NS] for obs in observations] == [0, 100_000_000, 200_000_000]
@@ -1406,7 +1406,7 @@ def test_a_synchronous_call_logs_live_episode_times_without_advancing_the_decisi
         capabilities = Capabilities(frozenset(OBS.TIME_KEYS))
         with closing(ExecutionRuntime(executor)) as runtime, prepare(policy.run(runtime, capabilities)) as run:
             step = run.send(executor.start_resumption())
-            assert step is not None and step.resume_at_ns == 110_000_000
+            assert step is not None and step.wake.at_ns == 110_000_000
     series = _logged_series(log)
     assert _call(series, CallLog.SENT_NS) == [10_000_000]
     assert _call(series, CallLog.ANSWERED_NS) == [40_000_000]
@@ -2044,7 +2044,7 @@ def test_session_controls_its_own_capacity_and_workers(runtime, capacity):
             completed += len(result.completed)
         runtime.start_resumption()
         occupied.result()
-        while runtime.has_ready_answers():
+        for _ in range(capacity):
             run.send({policy_keys.OBS_TIME_NS: capacity * 100_000_000})
     finally:
         release.set()

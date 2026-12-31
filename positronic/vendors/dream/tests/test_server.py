@@ -695,18 +695,20 @@ def test_simulation_holds_until_dream_answers_without_another_camera_sample(star
     runtime = Executor(lambda: clock[0], simulated=True, charge=charge)
     run = start_policy(runtime, RemotePolicy(wire.NAME, address), offered=_sample(0))
     try:
-        assert not run.send(_sample(0)).commands
+        step = run.send(_sample(0))
+        assert not step.commands
         assert started.wait(5)
         assert runtime.wait(timeout_sec=0.15).status is WaitStatus.TIMED_OUT
         release.set()
-        status = runtime.wait(timeout_sec=5).status
+        result = runtime.wait(timeout_sec=5)
         if charge is InferenceCharge.SERVER:
-            assert status is WaitStatus.CAN_ADVANCE
+            assert result.status is WaitStatus.CAN_ADVANCE
             clock[0] = 100_000_000
             assert not run.send(_sample(0)).commands
             clock[0] = 1_000_000_000
         else:
-            assert status is WaitStatus.ANSWERS_READY
+            assert result.status is WaitStatus.ANSWERS_READY
+            assert result.wakes(step.wake)
         actions = run.send(_sample(0)).commands
         assert keys.arm_channel(keys.ROBOT_COMMAND, keys.LEFT_ARM) in actions
     finally:

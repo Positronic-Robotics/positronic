@@ -12,7 +12,7 @@ import pimm
 from positronic import wire
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.eval import Command, Embodiment, Task
-from positronic.policy.base import Capabilities, Policy, PolicyEnd, Step
+from positronic.policy.base import At, Capabilities, Policy, PolicyEnd, Step
 from positronic.policy.control import step_sources
 from positronic.policy.dagger import Dagger
 from positronic.policy.harness import Harness, Rollout
@@ -31,7 +31,7 @@ class Scripted(Policy):
     def run(self, runtime, capabilities: Capabilities):
         obs = yield
         for commands in self._commands:
-            obs = yield Step(commands, obs[OBS.TIME_NS] + PERIOD_NS)
+            obs = yield Step(commands, At(obs[OBS.TIME_NS] + PERIOD_NS))
         return PolicyEnd.COMPLETE
 
 

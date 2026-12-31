@@ -66,7 +66,7 @@ from positronic.eval import Embodiment, InferenceCharge, Observation, Task
 from positronic.eval import keys as eval_keys
 from positronic.offboard.client import DEFAULT_OPEN_TIMEOUT, LIVE_FRAME_TIMEOUT_S, InferenceClient
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Capabilities, Policy, PolicyEnd, PolicyGenerator, PolicyRun, Runtime, Step
+from positronic.policy.base import At, Capabilities, Policy, PolicyEnd, PolicyGenerator, PolicyRun, Runtime, Step
 from positronic.policy.codecs import EncodeImages, EncodeVideo, EndCommand
 from positronic.policy.codecs.image import opencv_jpeg
 from positronic.policy.codecs.metadata import ACTION
@@ -742,7 +742,7 @@ class _Grasp(Policy):
     def run(self, runtime, capabilities: Capabilities):
         obs = yield
         while True:
-            obs = yield Step({keys.TARGET_GRIP: self.grip}, obs[policy_keys.OBS.TIME_NS] + 10_000_000)
+            obs = yield Step({keys.TARGET_GRIP: self.grip}, At(obs[policy_keys.OBS.TIME_NS] + 10_000_000))
 
 
 @pytest.mark.parametrize('mode', [DROID_IMPEDANCE, None], ids=['impedance', 'native_law'])
@@ -852,7 +852,7 @@ class _AsksForHelp(Policy):
             if seen is not None and len(self.results) < HelpResult.model_validate_json(seen).n:
                 self.results.append(HelpResult.model_validate_json(seen))
             asked = self._requests[len(self.results) :]
-            obs = yield Step(asked[0].to_commands() if asked else {}, obs[policy_keys.OBS.TIME_NS] + 10_000_000)
+            obs = yield Step(asked[0].to_commands() if asked else {}, At(obs[policy_keys.OBS.TIME_NS] + 10_000_000))
 
 
 def _go_silent(service: TeleopService) -> None:
@@ -1326,7 +1326,7 @@ class _TwoGrips(Policy):
     def run(self, runtime, capabilities: Capabilities):
         obs = yield
         while True:
-            obs = yield Step(self.commands, obs[policy_keys.OBS.TIME_NS] + 10_000_000)
+            obs = yield Step(self.commands, At(obs[policy_keys.OBS.TIME_NS] + 10_000_000))
 
 
 @pytest.mark.parametrize('lost', [webxr.LEFT, webxr.RIGHT])
@@ -5148,7 +5148,7 @@ class _Watching(Policy):
         obs = yield
         while True:
             self.observations += 1
-            obs = yield Step({}, obs[policy_keys.OBS.TIME_NS] + 20_000_000)
+            obs = yield Step({}, At(obs[policy_keys.OBS.TIME_NS] + 20_000_000))
 
 
 def _record_one_episode(output_dir: Path, socket_path: Path, feed: bool, asked: bool) -> tuple[Episode, int]:

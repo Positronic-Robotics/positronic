@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import closing
 
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Capabilities, Policy, PolicyEnd, Step, prepare
+from positronic.policy.base import At, Capabilities, Policy, PolicyEnd, Step, prepare
 from positronic.policy.control import CONTROL_SOURCE, CONTROL_USES, CONTROL_WEIGHT
 from positronic.policy.dagger import Blend
 from positronic.policy.executor import Executor
@@ -47,14 +47,14 @@ def play(weight: float | Callable[[Step], float], base: Scripted, manager: Scrip
 
 
 def main() -> list[Step]:
-    base = Scripted(Step({'joint': 0.0}, 10), Step({'joint': 1.0}, 10), Step({'joint': 2.0}, 10))
-    manager = Scripted(Step({}, 10), Step({'joint': 2.0}, 10), Step({}, 10))
+    base = Scripted(Step({'joint': 0.0}, At(10)), Step({'joint': 1.0}, At(10)), Step({'joint': 2.0}, At(10)))
+    manager = Scripted(Step({}, At(10)), Step({'joint': 2.0}, At(10)), Step({}, At(10)))
     return play(0.5, base, manager)
 
 
 def by_confidence() -> list[Step]:
-    base = Scripted(*(Step({'joint': 1.0}, 10, {CONFIDENCE: c}) for c in (0.5, 0.75, 0.25)))
-    manager = Scripted(Step({}, 10), Step({'joint': 2.0}, 10), Step({'joint': 2.0}, 10))
+    base = Scripted(*(Step({'joint': 1.0}, At(10), {CONFIDENCE: c}) for c in (0.5, 0.75, 0.25)))
+    manager = Scripted(Step({}, At(10)), Step({'joint': 2.0}, At(10)), Step({'joint': 2.0}, At(10)))
     return play(doubt, base, manager)
 
 

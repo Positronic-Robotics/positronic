@@ -255,4 +255,4 @@ class SwitchHold(Policy):
                     if rig.cause is not None:
                         event = control.Event(kind='hold', source=rig.held_back, cause=rig.cause)
                         outputs[control.CONTROL_EVENT] = control.encode_events([event])
-                obs = yield Step(rig.commands, step.resume_at_ns, outputs=outputs)
+                obs = yield Step(rig.commands, step.wake, outputs=outputs)

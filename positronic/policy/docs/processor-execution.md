@@ -454,8 +454,8 @@ Keep changes to the public API separate from changes to measured latency.
    server identity when cleanup fails. Keep published deployment settings at the client/server boundary.
 4. **Answer snapshots, then WALL charging.** Verify visibility at resumption boundaries. In a separate change,
    charge the whole outer call. Test overlap, missed deadlines and environment termination with controlled clocks.
-5. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Replace global
-   `has_ready_answers()` checks with each child's declared interests. Test waits through delegated runs.
+5. **Waiting.** Exercise bare waits and composed conditions on a player and a selector. Test waits
+   through delegated runs.
 6. **Execution.** [Bind submission to `Async`](#how-async-finds-the-executor). Adapt ordinary functions to
    processors so the scheduler can prepare its child and see its signature across the worker boundary.
    Test ordering, admission, cancellation and draining. Keep remote requests in flight during a prediction:

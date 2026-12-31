@@ -192,8 +192,7 @@ Everything around it is asynchronous, but each resumption is synchronous:
 the run processes an observation and returns control to the framework.
 
 - Each resumption receives observations. It yields commands to execute now
-  (possibly none), together with the requested time of the next call, or it
-  returns.
+  (possibly none) and a request for the next call, or it returns.
 - The run ends the episode when it returns. It returns a `PolicyEnd`:
   `COMPLETE` when it thinks that it did the task, and `GIVE_UP` when it stops
   before that. This is a claim, not a verdict. A return after the time limit
@@ -212,14 +211,11 @@ the run processes an observation and returns control to the framework.
   of any type, structured or unstructured (a robot command, an image).
 - The episode clock never goes backwards. A completion can cause another
   call at the same time and tick, but with any newly received sensor values.
-- The requested next call time is how the policy paces itself: the instant
-  at which it wants to be called next, absolute on the episode clock.
-- The framework calls best-effort at that time: it may be earlier or later,
-  and the run reads the actual moment from `obs[OBS.TIME_NS]`.
-
-Every newly available submitted answer also schedules a call through the whole
-policy stack. Each completion prompts a call once, independently of whether
-its result has been read.
+- A run requests a call at a time, on an answer, or on whichever comes first.
+  The request is best effort. A parent may call earlier or later. Check `obs[OBS.TIME_NS]`
+  and `answer.done()` on resumption rather than assuming what woke the run.
+- Only answers in the outermost request schedule a call. Other answers can still
+  become visible at the next resumption.
 
 Playback belongs to the policy.
 For example, a scheduling processor can play an action chunk before requesting
@@ -245,8 +241,6 @@ real latency.
   between two branches cannot change `answer.done()` halfway through a decision.
   A new call can first become visible on a later resumption, even at the same time and tick.
 - Reading a result or duration before the answer is visible raises `NotAnswered`.
-  `runtime.has_ready_answers()` checks for visible, unread answers anywhere in
-  the stack, excluding cancelled calls.
 - If a call raises — for example, on a lost connection or a value that does
   not serialize — reading its result raises the failure. A call that never
   finishes can leave its handle pending indefinitely.
@@ -296,8 +290,8 @@ explicit which data reaches each component and which transformations it applies.
 - A codec is a pair of transforms — encode and decode, as in a video
   codec. Around an inference function, encode converts the arguments and decode
   converts the answer. Around a policy run, encode converts the observations
-  going down and decode converts commands coming up, leaving the requested next
-  call time untouched. An empty command mapping emits nothing.
+  going down and decode converts commands coming up, leaving the wake request
+  untouched. An empty command mapping emits nothing.
 - Codecs and processors can mix anywhere in a sequence. Context-dependent
   decoding belongs around the inference callable so it uses that call's input;
   a codec around the scheduler sees the current control input.
@@ -418,6 +412,19 @@ and should not be added to them.
 The core interfaces below are abridged from [base.py](base.py),
 [sequential.py](sequential.py), and [codecs/base.py](codecs/base.py).
 
+### Answers
+
+```python
+class Answer(ABC, Generic[T]):
+    def done(self) -> bool: ...
+
+    # Returns the result, re-raises the failure, or raises NotAnswered before done().
+    def result(self) -> T: ...
+
+    # Cancel queued work where possible; running work may finish.
+    def cancel(self) -> None: ...
+```
+
 ### The policy step
 
 ```python
@@ -426,10 +433,25 @@ Obs = Mapping[str, Any]
 Commands = Mapping[str, Any]
 
 
+@dataclass(frozen=True)
+class Wake:
+    """A run's request to resume at a given time, when an answer is available, or whichever comes first."""
+
+    at_ns: int | None = None
+    answers: frozenset[Answer[Any]] = frozenset()
+
+    def __or__(self, other: Wake) -> Wake: ...
+    def ready(self, now_ns: int) -> bool: ...
+
+
+def At(time_ns: int) -> Wake: ...
+def OnAnswer(answer: Answer[Any]) -> Wake: ...
+
+
 @dataclass
 class Step:
     commands: Commands
-    resume_at_ns: int
+    wake: Wake
     outputs: Mapping[str, Any] = field(factory=dict)
 
 
@@ -447,6 +469,12 @@ PolicyRun = ProcessorRun[Obs, Step, PolicyEnd]
 Each observation then produces a `Step` or ends the run with a `PolicyEnd`. Delegate the entire exchange
 with `return (yield from child.run(runtime, capabilities))`.
 
+`Step.wake` requests the next call by time, by [answer](#answers), or both. `At(t)` uses absolute episode nanoseconds.
+`OnAnswer(answer)` requests a call when the answer is available, even if it is already visible.
+Combine requests with `|`: `At(t) | OnAnswer(answer)` asks for whichever comes first.
+A parent can combine `left.wake | right.wake` and check `left.wake.ready(obs[OBS.TIME_NS])`
+before calling the left child. The check neither reads the result nor changes visibility.
+
 `Step.commands` carries commands for the outer processor to interpret; the outermost
 policy produces robot commands. `Step.outputs` carries auxiliary results for surrounding
 processors. The harness records each outermost output under `policy.<name>`, timestamped at the decision
@@ -455,7 +483,7 @@ For diagnostics that no processor reads, use `telemetry.append` for a timestampe
 `telemetry.set_static` for one value per episode.
 An output whose value is a mapping fails the step.
 Codecs decode commands, including empty ones, while
-preserving outputs and the requested wake-up time.
+preserving outputs and the wake request.
 
 ### Observation signatures
 
@@ -515,27 +543,6 @@ A prepared run itself is not iterable: `yield from run` cannot accidentally send
 Finish submitted work that uses the run before closing it. `prepare` closes the run on exit. A caller that
 manages cleanup separately can construct `PolicyRun(generator)` directly and must close it.
 
-### Answers
-
-```python
-class Answer(ABC, Generic[T]):
-    def done(self) -> bool: ...
-
-    # Seconds from submission to completion, including queueing.
-    @property
-    def elapsed_sec(self) -> float: ...
-
-    # Seconds from callable start to completion, excluding queueing.
-    @property
-    def execution_sec(self) -> float: ...
-
-    # Returns the result, re-raises the failure, or raises NotAnswered before done().
-    def result(self) -> T: ...
-
-    # Cancel queued work where possible; running work may finish.
-    def cancel(self) -> None: ...
-```
-
 ### The runtime
 
 The harness scopes the rollout's discard signal to the call that starts the policy. Direct callers can
@@ -553,8 +560,6 @@ class Runtime(ABC):
     def submit(
         self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs
     ) -> Answer[T]: ...
-
-    def has_ready_answers(self) -> bool: ...
 ```
 
 ### Processors and policies
@@ -581,7 +586,7 @@ compositions contain nested specs.
 A minimal policy yields no commands and asks to be called in 100 ms:
 
 ```python
-from positronic.policy.base import Capabilities, Policy, PolicyGenerator, Runtime, Signature, Step
+from positronic.policy.base import At, Capabilities, Policy, PolicyGenerator, Runtime, Signature, Step
 from positronic.policy.keys import OBS
 
 
@@ -589,7 +594,7 @@ class Hold(Policy):
     def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         obs = yield Signature(required=(OBS.TIME_NS,))
         while True:
-            obs = yield Step({}, obs[OBS.TIME_NS] + 100_000_000)
+            obs = yield Step({}, At(obs[OBS.TIME_NS] + 100_000_000))
 ```
 
 ### Composition and codecs
@@ -642,8 +647,7 @@ Each parent closes the runs it starts. External dependencies remain owned by the
 - Coordinating recovery across guards and schedulers, including pending inference
   and whether temporal history or server session state needs resetting;
   [#789](https://github.com/Positronic-Robotics/positronic/issues/789).
-- Selecting which answers may wake a policy early. The [processor execution proposal](docs/processor-execution.md)
-  covers waiting, observation snapshots, simulation charging and remote runs.
+- [Suspending a run without producing a decision](docs/processor-execution.md#a-caller-chooses-what-to-do-while-waiting).
 - The shape of the robot description, and a server's ability to refuse one.
 - The wall-time timeline across machines — the rig clock and the server
   clock differ, and the records from both must align. #528 tracks the

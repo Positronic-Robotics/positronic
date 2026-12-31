@@ -194,7 +194,7 @@ def play(chunk_rows: int) -> list[tuple[int, dict]]:
             step = run.send(rig_observation())
             if step.commands:
                 emitted.append((clock.now_ns, dict(step.commands)))
-            clock.now_ns = max(clock.now_ns, step.resume_at_ns)
+            clock.now_ns = max(clock.now_ns, step.wake.at_ns)
     finally:
         client.released.set()
         runtime.close()
