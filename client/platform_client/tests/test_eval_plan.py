@@ -1560,6 +1560,27 @@ def test_a_sample_states_its_size_as_a_count_or_a_percent(sizes: dict):
         Sample.model_validate({'seed': 7, **sizes})
 
 
+def test_a_layout_set_of_a_named_eval_survives_a_round_trip():
+    plan = a_plan(tasks=[], eval='robodojo.x', layout_set=1)
+    assert plan.model_dump(mode='json')['layout_set'] == 1
+    assert EvalPlan.model_validate_json(plan.model_dump_json()) == plan
+
+
+def test_a_plan_with_no_layout_set_leaves_it_out_of_its_dump():
+    assert 'layout_set' not in a_plan(tasks=[], eval='robodojo.x').model_dump(mode='json')
+
+
+@pytest.mark.parametrize('layout_set', [-1, True, '1', 1.5, [0, 1]])
+def test_a_plan_refuses_a_layout_set_that_is_no_set_number(layout_set: object):
+    with pytest.raises(ValidationError, match='layout_set'):
+        a_plan(tasks=[], eval='robodojo.x', layout_set=layout_set)
+
+
+def test_a_plan_that_states_its_tasks_takes_no_layout_set():
+    with pytest.raises(ValidationError, match='only a plan that names an eval takes one'):
+        a_plan(layout_set=0)
+
+
 def test_a_plan_that_states_its_tasks_takes_no_sample():
     with pytest.raises(ValidationError, match='a sample draws from the trials of the eval a plan names'):
         a_plan(sample={'count': 1})
