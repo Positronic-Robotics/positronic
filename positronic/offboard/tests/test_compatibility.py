@@ -41,12 +41,12 @@ def test_unavailability_withholds_commands_and_resumes_on_recovery(controlled_ru
     policy = spec.from_spec(PauseOnUnavailable().to_spec())
     assert isinstance(policy, PauseOnUnavailable)
     with prepare(policy.run(runtime, Capabilities(), inner)) as run:
-        obs = {keys.ROBOT_STATUS: RobotStatus.AVAILABLE, channel: status, **runtime.start_tick()}
+        obs = {keys.ROBOT_STATUS: RobotStatus.AVAILABLE, channel: status, **runtime.start_resumption()}
         assert run.send(obs) == Step({}, now[0] + 1_000_000)
         inner.send.assert_not_called()
         obs[channel] = RobotStatus.AVAILABLE
         assert run.send(obs) == Step(obs, 100_000_000)
-        value = {'value': 1, **runtime.start_tick()}
+        value = {'value': 1, **runtime.start_resumption()}
         assert run.send(value) == Step(value, 100_000_000)
 
 

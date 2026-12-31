@@ -104,10 +104,10 @@ def test_codec_work_is_inside_submit(nested):
     )
     stack = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10), conversion)
     with prepare(stack.run(runtime, Capabilities(), lambda obs: [{'value': obs['encoded']}])) as run, closing(runtime):
-        first = run.send(runtime.start_tick())
+        first = run.send(runtime.start_resumption())
         assert isinstance(first, Step)
         assert runtime.wait(timeout_sec=5).status is WaitStatus.ANSWERS_READY
-        completed = run.send(runtime.start_tick())
+        completed = run.send(runtime.start_resumption())
         assert isinstance(completed, Step)
         assert dict(first.commands) | dict(completed.commands) == {'value': 52}
         assert completed.resume_at_ns == 100_000_000
@@ -349,7 +349,7 @@ def test_a_child_can_choose_a_generated_field_before_the_first_sample():
     )
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with prepare(stack.run(runtime, offered)) as run:
-            assert run.send(runtime.start_tick()).outputs == {'sampled_at': 0}
+            assert run.send(runtime.start_resumption()).outputs == {'sampled_at': 0}
 
 
 def test_a_parent_can_decline_to_start_its_child():
@@ -410,7 +410,7 @@ def test_a_schedule_supplies_its_own_request_fields_to_the_wrapped_function():
             stack.run(runtime, Capabilities(frozenset({*policy_keys.OBS.TIME_KEYS, keys.JOINTS, keys.GRIP})), infer)
         ) as run:
             assert run.signature is not None
-            offered = {**runtime.start_tick(), keys.JOINTS: [1, 2], keys.GRIP: 0.5}
+            offered = {**runtime.start_resumption(), keys.JOINTS: [1, 2], keys.GRIP: 0.5}
             assert run.signature.resolve(offered) == offered.keys()
             assert not seen
             run.send(offered)

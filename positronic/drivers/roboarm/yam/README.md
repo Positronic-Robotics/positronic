@@ -120,14 +120,19 @@ The two drivers send each other their parts in each tick, from `pose` of each ar
 - **Each arm holds the other for 0.3 s.** The arm that goes back returns along its own path, 0.5 rad at most. It then
   waits 1 s at most for the other arm to move on, and takes its command again. The path back goes through each check of
   the arm. An arm that a check stops on the path ends the way back and waits there.
+- **A slide along the other arm that ends.** The target of the servo stands still, and so does the other arm. The arm
+  then slides along the other arm toward its target. Where the joints turn `slide_rad` (0.03 rad) and the arm comes no nearer, the
+  slide is over and the arm rests. It then takes only a free step, a step that brings it nearer to its target, or a step
+  that moves a pair nearer than its gap clearly apart. A new target or a move of the other arm ends the rest. An arm
+  that does not run on the servo does not rest this way.
 - **No new pose of the other arm for 60 ms.** The arm holds still, and goes on with the next pose. A blocking move waits
   30 s for the first pose, then fails. An arm that parked and let go says so, and its last pose stands.
 - **The park of a shutdown.** It does not wait for a silent arm. It keeps clear of the last pose of that arm.
 - **A blocking move that the other arm holds.** It gets 10 s more than a free move, then answers `BOUNDED`.
 
-The port `other_arm_bindings` of an arm counts the commands that the other arm held the arm short of. A recording keeps
-the count as `robot_state.{side}.guard.other_arm_bindings`. The arm meta carries the gaps as `arm_gap` and
-`hand_gap`.
+The port `other_arm_bindings` of an arm counts the commands that the other arm held the arm short of, and each rest
+where a slide ended. A recording keeps the count as `robot_state.{side}.guard.other_arm_bindings`. The arm meta carries
+the gaps as `arm_gap` and `hand_gap`.
 
 A gap can be smaller than its value for a short time. The pose of the other arm is one tick old or more, so the gap loses
 the speed of approach times that age. At 0.5 m/s, a pose that is 10 ms old takes the whole 5 mm.

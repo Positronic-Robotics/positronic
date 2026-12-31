@@ -165,7 +165,7 @@ class _Recording:
             if not _is_recording_only(self.ep, image):
                 obs[keys.camera_meta_of(image)] = meta
         try:
-            obs.update(runtime.start_tick())
+            obs.update(runtime.start_resumption())
             step = run.send(select(obs, run.signature))
         except StopIteration as end:
             self.say(time_ns, f'the policy ended the run: {policy_end(end)}')

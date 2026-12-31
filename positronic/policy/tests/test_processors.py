@@ -296,12 +296,13 @@ def test_overlapping_samples_preserve_data_and_deliver_trajectories_in_submissio
             assert result.status is WaitStatus.ANSWERS_READY
             completed += len(result.completed)
         commands = []
-        while runtime.has_ready_answers():
+        while True:
             step = run.send({'image': image, 'state': state})
             if step.commands:
                 commands.append(step.commands[MOTOR])
-            if runtime.has_ready_answers():
-                assert step.resume_at_ns == now[0]
+            if not runtime.has_ready_answers():
+                break
+            assert step.resume_at_ns == now[0]
         assert commands == [(0, 0), (2, 2)]
         requests.sort(key=lambda obs: obs[policy_keys.SAMPLE_INDEX])
         assert [obs['image'][0] for obs in requests] == [0, 1, 2]
@@ -467,6 +468,7 @@ def test_periodic_capacity_skips_samples_and_preserves_recovery_intent(statics: 
             result = runtime.wait(timeout_sec=2)
             assert result.status is WaitStatus.ANSWERS_READY
             completed += len(result.completed)
+        run.send({})
         while runtime.has_ready_answers():
             run.send({})
         assert len(calls) == 2
@@ -515,6 +517,7 @@ def test_schedule_retries_after_another_branch_releases_runtime_capacity(rtc):
         run.send({policy_keys.REPLAN_NOW: True})
         release.set()
         assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
+        runtime.start_resumption()
         occupied.result()
         now[0] = 100_000_000
         run.send({})

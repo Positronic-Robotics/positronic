@@ -364,6 +364,7 @@ class TestTheWire:
                 answer = cast(_UnchargedAnswer, runtime.submit(endpoint_over(client), encoded()))
                 assert len(answer.call.result(timeout=5)) == 32
             now[0] = 125_000_000
+            runtime.start_resumption()
             assert answer.done()
             assert answer.elapsed_sec == pytest.approx(0.125)
         finally:
