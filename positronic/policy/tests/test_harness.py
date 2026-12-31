@@ -1211,6 +1211,31 @@ def test_an_unread_completion_does_not_wake_again_on_later_ticks():
         assert calls == [0, 0, 10_000_000]
 
 
+def test_overdue_real_decisions_give_other_loops_a_turn(episode_harness: SimpleNamespace):
+    h = episode_harness
+    h.embodiment.simulated = False
+    seen = []
+
+    class Slow(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            obs = yield
+            while True:
+                seen.append(obs[POSITION].value)
+                now_ns = obs[OBS.TIME_NS]
+                h.world.clock.advance_to_ns(now_ns + 10_000_000)
+                obs = yield Step({}, now_ns + 5_000_000)
+
+    h.observation.emit(1)
+    h.caller(Rollout(Task('move', 0.03), Slow(), None))
+    wake = next(h.loop)
+    assert seen == [1]
+    assert isinstance(wake, pimm.Sleep) and wake.seconds > 0
+    h.world.clock.advance_to_ns(h.world.clock.now_ns() + round(wake.seconds * 1e9))
+    h.observation.emit(2)
+    next(h.loop)
+    assert seen == [1, 2]
+
+
 def test_real_completion_wakes_before_the_policy_deadline():
     release = threading.Event()
     answers = []

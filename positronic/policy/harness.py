@@ -1067,6 +1067,9 @@ class Harness(pimm.ControlSystem):
         now_ns = self._now_ns()
         sample_at_ns = now_ns + self._recording_period_ns
         target_ns = until_ns if until_ns is not None else now_ns + round(POLL_PERIOD_SEC * 1e9)
+        if not self._embodiment.simulated and target_ns <= now_ns:
+            # Even a perpetually overdue policy must give the device loops a turn.
+            yield pimm.Sleep(1e-9)
         if deadline_ns is not None:
             target_ns = min(target_ns, deadline_ns)
         while not should_stop.value and self._ending_fault is None:
