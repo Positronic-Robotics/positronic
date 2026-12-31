@@ -104,13 +104,15 @@ def zed_from_env(
     depth_every: int = 1,
     depth_step_mm: int = 1,
     right_size: tuple[int, int] | None = None,
+    scene_can_be_dark: bool = False,
     **kwargs: Any,
 ):
     """A ZED camera whose serial number is the value of the environment variable `serial_env`, run by the driver
     that `FRANKA_ZED_DRIVER_ENV` names. With the USB video driver, the variable `camera_matrix_env` can set the
     camera matrix of the image as `resolution,fx,fy,cx,cy`. Unset keeps the camera of `DEFAULT_RECTIFICATION`.
-    The depth settings and `right_size` are those of `SLCamera`. The USB video driver takes `right_size` too. It
-    computes no depth, so it takes only `none`."""
+    The depth settings, `right_size` and `scene_can_be_dark` are those of `SLCamera`. The USB video driver takes
+    `right_size` too. It computes no depth, so it takes only `none`. It has no check for near-black images, so
+    `scene_can_be_dark` changes nothing there."""
 
     def uvc_camera(
         serial: int,
@@ -171,6 +173,7 @@ def zed_from_env(
         depth_every=depth_every,
         depth_step_mm=depth_step_mm,
         right_size=right_size,
+        scene_can_be_dark=scene_can_be_dark,
         **kwargs,
     )
 
@@ -204,7 +207,10 @@ franka_right_size = cfn.Config(_franka_right_size)
 # A DROID rig has a ZED Mini on the wrist, and a ZED 2 or a ZED 2i on each side, so only the wrist config names its
 # model.
 zed_m = zed_from_env.override(
-    serial_env=FRANKA_WRIST_ZED_SERIAL_ENV, camera_matrix_env=FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV, model='zed_m'
+    serial_env=FRANKA_WRIST_ZED_SERIAL_ENV,
+    camera_matrix_env=FRANKA_WRIST_ZED_CAMERA_MATRIX_ENV,
+    model='zed_m',
+    scene_can_be_dark=True,
 )
 sideview_left = zed_from_env.override(
     serial_env=FRANKA_LEFT_ZED_SERIAL_ENV, camera_matrix_env=FRANKA_LEFT_ZED_CAMERA_MATRIX_ENV
@@ -252,14 +258,14 @@ droid_right = {
 
 # YAM station (brunello): ZED X overhead + two ZED X One wrist cameras on the ZED Link Duo.
 zed_x_top = zed.override(serial_number=48953814, model='zed_x')
-zed_x_one_left = zed.override(serial_number=309745677, mono=True, model='zed_xone_gs')
-zed_x_one_right = zed.override(serial_number=303714482, mono=True, model='zed_xone_gs')
+zed_x_one_left = zed.override(serial_number=309745677, mono=True, model='zed_xone_gs', scene_can_be_dark=True)
+zed_x_one_right = zed.override(serial_number=303714482, mono=True, model='zed_xone_gs', scene_can_be_dark=True)
 
 # YAM station (yambox): the same rig as brunello, with the cameras this station carries. Each wrist serial is
 # checked against its arm in recorded episodes: its video changes most on the frames where that arm moves alone.
 yambox_zed_x_top = zed.override(serial_number=47582904, model='zed_x')
-yambox_zed_x_one_left = zed.override(serial_number=309151692, mono=True, model='zed_xone_gs')
-yambox_zed_x_one_right = zed.override(serial_number=301008060, mono=True, model='zed_xone_gs')
+yambox_zed_x_one_left = zed.override(serial_number=309151692, mono=True, model='zed_xone_gs', scene_can_be_dark=True)
+yambox_zed_x_one_right = zed.override(serial_number=301008060, mono=True, model='zed_xone_gs', scene_can_be_dark=True)
 
 
 # A RealSense D405 shows its colour stream as a UVC device, at this link. The serial in the link is the USB serial of

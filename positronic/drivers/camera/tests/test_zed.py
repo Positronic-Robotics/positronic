@@ -1083,7 +1083,7 @@ def test_a_black_or_dark_frame_is_sent(zed_module, scene):
 
 
 # The mean levels of these images are near 6 of 255, as a failing ZED sends, near 20 with the noise of a ZED that
-# opens dark, near 52 for the dimmest real view, and near 110.
+# opens dark, near 52 for a dim real view, and near 110.
 NEAR_BLACK = _noisy_scene(0, 12)
 NOISY_DARK = _noisy_scene(0, 40)
 DIM = _noisy_scene(32, 72)
@@ -1142,6 +1142,53 @@ def test_a_camera_reopened_after_a_near_black_fault_gets_the_full_limit_again(ze
     _drive(loop, clock, until=clock.now() + NEAR_BLACK_FOR_LONG)
 
     assert len(_errors(frames)) == 2
+    assert max(_frame_times(frames)) == pytest.approx(reopened_at + zed_module.SLCamera.NEAR_BLACK_FAULT_SEC, abs=0.05)
+
+
+@pytest.mark.parametrize('scene', [NEAR_BLACK, NOISY_DARK], ids=['near-black', 'noisy-dark'])
+def test_a_camera_whose_scene_can_be_dark_sends_no_fault_when_a_lit_view_turns_dark(
+    zed_module: types.ModuleType, scene: np.ndarray
+):
+    clock, stop, frames = MockClock(), StopFlag(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, scene=LIT)
+    loop = _camera(zed_module, sdk, frames, scene_can_be_dark=True).run(stop, clock)
+    _drive(loop, clock, until=1.0)
+    sdk.scene = scene
+    _drive(loop, clock, until=clock.now() + NEAR_BLACK_FOR_LONG)
+
+    assert not _errors(frames)
+    assert _frame_times(frames) == pytest.approx(sdk.grab_times)
+
+
+def test_a_camera_whose_scene_can_be_dark_and_that_opens_dark_sends_a_camera_fault(zed_module: types.ModuleType):
+    clock, stop, frames = MockClock(), StopFlag(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=NEVER, listed_at=NEVER, scene=NOISY_DARK)
+    _drive(_camera(zed_module, sdk, frames, scene_can_be_dark=True).run(stop, clock), clock, until=NEAR_BLACK_FOR_LONG)
+
+    (error,) = _errors(frames)
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    assert 'near-black' in str(error)
+    assert max(_frame_times(frames)) == pytest.approx(zed_module.SLCamera.NEAR_BLACK_FAULT_SEC, abs=0.05)
+
+
+def test_a_camera_whose_scene_can_be_dark_sends_a_camera_fault_when_it_opens_dark_after_a_lit_open(
+    zed_module: types.ModuleType, world: pimm.World
+):
+    clock, stop, frames = MockClock(), StopFlag(), RecordingEmitter()
+    sdk = DroppingSdk(clock, lost_at=LOST_AT, listed_at=LISTED_AGAIN_AT, scene=LIT)
+    camera = _camera(zed_module, sdk, frames, scene_can_be_dark=True)
+    loop = camera.run(stop, clock)
+    _drive(loop, clock, until=LISTED_AGAIN_AT)
+    (lost,) = _errors(frames)
+
+    sdk.scene = NOISY_DARK
+    answer = _readier(world, camera)(None)
+    _drive(loop, clock, until=clock.now() + NEAR_BLACK_FOR_LONG)
+
+    assert answer.result() is None
+    reopened_at = sdk.cameras[-1].opened_at
+    first, second = _errors(frames)
+    assert first is lost and 'near-black' in str(second)
     assert max(_frame_times(frames)) == pytest.approx(reopened_at + zed_module.SLCamera.NEAR_BLACK_FAULT_SEC, abs=0.05)
 
 

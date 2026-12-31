@@ -253,6 +253,26 @@ def test_a_right_view_setting_that_is_not_0_or_1_refuses_and_names_the_setting(m
         camera.franka_right_size.instantiate()
 
 
+@pytest.mark.parametrize(
+    'cameras',
+    [
+        camera.droid,
+        camera.droid_left,
+        camera.droid_right,
+        positronic.cfg.embodiment.yam_bimanual.kwargs['cameras'],
+        positronic.cfg.embodiment.yam_bimanual_yambox.kwargs['cameras'],
+    ],
+    ids=['droid', 'droid_left', 'droid_right', 'yam', 'yambox'],
+)
+def test_only_the_scene_of_a_wrist_zed_can_be_dark(monkeypatch: pytest.MonkeyPatch, cameras: dict[str, cfn.Config]):
+    _sdk_driver(monkeypatch)
+    wrists = {keys.WRIST_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE}
+
+    can_be_dark = {name for name, cfg in cameras.items() if cfg.instantiate().get('scene_can_be_dark', False)}
+
+    assert can_be_dark == wrists & set(cameras)
+
+
 def test_each_sided_droid_declares_the_three_camera_observation_keys():
     three = {keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2}
 
