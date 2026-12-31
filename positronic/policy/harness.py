@@ -919,7 +919,7 @@ class Harness(pimm.ControlSystem):
                 step_ms[telemetry_keys.ATTR_STEP_OBSERVE_MS] = (policy_started_ns - observe_started_ns) / 1e6
                 if obs is None:
                     return None
-                obs = OverlayMapping(obs, add=runtime.start_tick())
+                obs = OverlayMapping(obs, add=runtime.start_resumption())
                 started_at_ns = obs[OBS.TIME_NS]
                 if span.is_recording():
                     self._signal_ages(obs, step_ms)

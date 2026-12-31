@@ -1148,15 +1148,19 @@ def test_completion_chains_reenter_the_stack_without_advancing_time():
                 obs = yield inner.signature
                 while True:
                     calls.append(obs)
-                    obs = yield inner.send(obs)
+                    step = inner.send(obs)
+                    assert not runtime.has_ready_answers()
+                    obs = yield step
 
     class Chain(Policy):
         def run(self, runtime, capabilities: Capabilities):
             obs = yield
             for i in range(50):
-                answer = runtime.submit(lambda value=i: (time.sleep(0.001), value)[1])
-                while not answer.done():
-                    obs = yield Step({}, obs[OBS.TIME_NS] + 1_000_000_000)
+                answer = cast(_UnchargedAnswer[int], runtime.submit(lambda value=i: value))
+                assert answer.call.result(timeout=1) == i
+                assert not answer.done()
+                obs = yield Step({}, obs[OBS.TIME_NS] + 1_000_000_000)
+                assert answer.done()
                 results.append(answer.result())
             obs = yield Step({MOTOR: len(results)}, obs[OBS.TIME_NS] + 1_000_000_000)
             while True:
@@ -1166,7 +1170,7 @@ def test_completion_chains_reenter_the_stack_without_advancing_time():
         next(loop)
         assert results == list(range(50))
         assert commands.values == [(0, 50)]
-        assert len(calls) >= 51
+        assert len(calls) == 51
         assert all(obs == calls[0] and obs[OBS.TIME_NS] == obs[OBS.TICK] == 0 for obs in calls)
         assert world.clock.now_ns() == 1_000_000
 

@@ -39,7 +39,7 @@ def play(weight: float | Callable[[Step], float], base: Scripted, manager: Scrip
     blend = Blend(base, manager, weight=weight)
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
         with prepare(blend.run(runtime, Capabilities())) as run:
-            steps = [run.send(runtime.start_tick()) for _ in range(3)]
+            steps = [run.send(runtime.start_resumption()) for _ in range(3)]
     for step in steps:
         record = [step.outputs[name] for name in (CONTROL_SOURCE, CONTROL_USES, CONTROL_WEIGHT)]
         print(*record, dict(step.commands))
