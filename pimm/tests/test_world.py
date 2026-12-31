@@ -1367,7 +1367,28 @@ class TestWorldInterleave:
         execution_order = [item for item in execution_order if not item.startswith('c_')]
         assert execution_order == original_order
 
-    def test_iterleave_loops_with_sleep_0_execute_interchangeably(self):
+    def test_sleep_zero_schedules_its_own_wake_while_yield_waits_for_a_peer(self):
+        wakes = []
+
+        def quick(stop_reader: SignalReceiver, clock: Clock) -> Iterator[Command]:
+            yield Sleep(0)
+            wakes.append(clock.now_ns())
+            yield Yield()
+            wakes.append(clock.now_ns())
+
+        def slow(stop_reader: SignalReceiver, clock: Clock) -> Iterator[Command]:
+            yield Sleep(0.1)
+
+        with World(virtual_time=True) as world:
+            for _ in world.interleave(quick, slow):
+                pass
+        assert wakes == [1, 100_000_000]
+
+    def test_sleep_rejects_negative_durations(self):
+        with pytest.raises(ValueError):
+            Sleep(-1)
+
+    def test_interleave_yielding_loops_take_turns(self):
         execution_order = []
 
         def loop_a(stop_reader, clock):

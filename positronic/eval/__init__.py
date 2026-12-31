@@ -149,11 +149,11 @@ class Embodiment:
 
 
 class InferenceCharge(StrEnum):
-    """What a model call costs a simulated episode on its clock."""
+    """What policy computation costs a simulated episode on its clock."""
 
     # The world holds still until the call answers, so the call costs no episode time.
-    NONE = 'none'
-    # The wall time the call took, with every wait on its way: the network and a queue at a shared server.
+    ZERO = 'none'
+    # The wall duration of each outer decision and each submitted call, including waits and preserving overlap.
     WALL = 'wall'
     # The time the server reports it computed for the call, without its wait for a slot that other sessions hold.
     # A call that reports no server time costs its wall time.
@@ -172,7 +172,7 @@ class Task:
     prepare_args: dict[str, Any] = field(default_factory=dict)
     # What the episode records as this trial's identity: its seed, its place in the sweep, its scene
     meta: dict[str, Any] = field(default_factory=dict)
-    # What each model call costs the trial on its clock. Only a sim reads it: a real rig pays the wall time.
+    # What policy computation costs the trial. Only a sim reads it: a real rig pays the wall time.
     inference_charge: InferenceCharge = InferenceCharge.WALL
 
 

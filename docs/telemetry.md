@@ -145,7 +145,7 @@ The span names are the contract:
 | `env.step` | `episode` | — | the client-observed env step (materialisation included) |
 | `materialize` | `env.step` | — | client-side observation assembly (shared-memory image alloc + camera copies) |
 | `record.io` | `episode` | — | the recorder's serialize + append, at a step and at the open and close of the recording. A sample between two steps records no span: the next `harness.step` carries its time as `step.record_wait_ms` |
-| `harness.step` | `episode` | `step.late_ms`, `step.observe_ms`, `step.policy_ms`, `step.emit_ms`, `step.read_ms.<signal>`, `step.convert_ms.<signal>`, `step.signal_age_ms.<field>`, `step.frame_wait_ms.<signal>`, `step.frame_driver_ms.<signal>`, `step.gc_wait_ms`, `step.gc_ms`, `step.gc_generation`, `step.record_wait_ms` | one harness step: it reads the observations, calls the policy and emits the commands |
+| `harness.step` | `episode` | `step.late_ms`, `step.observe_ms`, `step.policy_ms`, `step.emit_ms`, `step.read_ms.<signal>`, `step.convert_ms.<signal>`, `step.signal_age_ms.<field>`, `step.frame_wait_ms.<signal>`, `step.frame_driver_ms.<signal>`, `step.gc_wait_ms`, `step.gc_ms`, `step.gc_generation`, `step.record_wait_ms` | one harness step: observation, policy call and any immediate command emission |
 | `<processor>` (the class name in snake case) | `harness.step`, or the processor that calls it | — | one call of one processor in the policy stack |
 | `policy.submit` | the processor span that submits the call | `inference.sample_age_ms` for scheduled inference; `charged_ms` in a sim that charges server time | one call on a worker thread |
 | `policy.infer` | a processor span | `served.<name>` from the answer's `timing`; `wire.uplink_ms`, `wire.downlink_ms`, `wire.network_ms`; `wire.sent_alone` | one real inference round-trip, client-side image compression excluded (a scheduler replay gets none) |
@@ -194,7 +194,8 @@ A `harness.step` span holds the durations of one step in milliseconds, and one c
   hand-off stamp reads the host clock. When that clock steps back, the stamp stays above the last one until the clock
   passes it, and the driver part is wrong for that time.
 - `step.policy_ms`: the policy call. Its processor spans are the children of the step.
-- `step.emit_ms`: the time to emit the commands.
+- `step.emit_ms`: the time to emit the commands within the step span. In a `wall` simulation the
+  harness closes the span before advancing the world, so deferred emission has no `step.emit_ms`.
 - `step.gc_wait_ms`: the garbage-collection time of the process from the end of the previous step to the start of
   this step. A collection after the due time adds to `step.late_ms`. For the first step of an episode, the window
   starts at the start of the rollout, so it covers the opening of the recording.

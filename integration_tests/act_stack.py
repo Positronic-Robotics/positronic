@@ -78,7 +78,7 @@ def read_episode(output: Path, seed: int) -> Episode:
     expected = {
         eval_keys.SEED: seed,
         eval_keys.TIMEOUT: EPISODE_SECONDS,
-        eval_keys.INFERENCE_CHARGE: InferenceCharge.NONE.value,
+        eval_keys.INFERENCE_CHARGE: InferenceCharge.ZERO.value,
         eval_keys.TERMINATED: False,
         f'{policy_keys.SERVER_META}.{policy_keys.CHECKPOINT_PATH}': CHECKPOINT_PATH,
     }

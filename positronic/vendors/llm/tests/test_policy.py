@@ -108,7 +108,7 @@ class _Episode:
 @contextmanager
 def execution(policy: LLMPolicy) -> Iterator[_Episode]:
     clock = VirtualClock()
-    runtime = Executor(clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(clock.now_ns, simulated=True, charge=InferenceCharge.ZERO)
     log = EpisodeLog()
     with telemetry.records_to(log):
         offered = observation().keys() | bimanual_observation().keys() | set(policy.camera_keys)

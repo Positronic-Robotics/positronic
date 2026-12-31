@@ -375,7 +375,7 @@ def _drive(declared: dict, steps: int) -> tuple[list[dict], list[dict]]:
     """
     rng = np.random.default_rng(3)
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
     calls = []
 
     def infer(obs: dict) -> list[dict]:
@@ -666,7 +666,7 @@ class TestTransformImages:
         )
         codec = TransformImages(4, 4, mode=ResizeMode.BOUND)
         frames = {'left': self._textured(8, 8), 'right': self._textured(16, 8)}
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
         run = start_policy(runtime, Sequential(codec, ReadNamed()), offered=(*frames, 'state', 'read'))
         try:
             held = Step({'held': ['left', 'right', 'state'], 'state': 1}, 1)

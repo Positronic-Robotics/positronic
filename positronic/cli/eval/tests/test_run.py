@@ -287,7 +287,7 @@ run_module = importlib.import_module('positronic.cli.eval.run')
     [
         ({}, InferenceCharge.WALL),
         ({'inference_charge': 'server'}, InferenceCharge.SERVER),
-        ({'inference_charge': 'none'}, InferenceCharge.NONE),
+        ({'inference_charge': 'none'}, InferenceCharge.ZERO),
     ],
 )
 def test_a_local_run_stamps_its_charge_on_every_task(run_command, monkeypatch, states: dict, charged: InferenceCharge):

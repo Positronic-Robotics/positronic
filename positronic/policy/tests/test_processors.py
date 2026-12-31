@@ -103,7 +103,7 @@ class Echo(Policy):
 @pytest.fixture
 def periodic_execution():
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
     try:
         yield runtime, now
     finally:
@@ -245,7 +245,7 @@ def test_inference_age_uses_the_scheduled_sample_time_at_worker_entry(tmp_path: 
     runtime = Executor(
         lambda: 40_000_000 if threading.current_thread() is control else 43_000_000,
         simulated=True,
-        charge=InferenceCharge.NONE,
+        charge=InferenceCharge.ZERO,
     )
     time_key = 'selected_ns'
     schedule = InferenceSchedule(
@@ -444,7 +444,7 @@ def test_matching_sampling_and_request_rates_deliver_every_observation(periodic_
 
 def test_periodic_capacity_skips_samples_and_preserves_recovery_intent(statics: dict[str, Any]):
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE, max_in_flight=2)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO, max_in_flight=2)
     started, release = threading.Event(), threading.Event()
     calls = []
 
@@ -508,7 +508,7 @@ def test_periodic_stack_spec_round_trip():
 def test_schedule_retries_after_another_branch_releases_runtime_capacity(rtc):
     now = [0]
     release = threading.Event()
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE, max_in_flight=1)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO, max_in_flight=1)
     occupied = runtime.submit(release.wait, 2)
     schedule = RTCSchedule(10, call_after_sec=0.5, latency_estimate=ConstantDuration()) if rtc else ChunkedSchedule(10)
     calls = []
@@ -672,7 +672,7 @@ def test_replan_preserves_all_submitted_observations_but_discards_old_prediction
 def execution(monkeypatch):
     with pimm.World(virtual_time=True) as world:
         clock = cast(VirtualClock, world.clock)
-        runtime = Executor(clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(clock.now_ns, simulated=True, charge=InferenceCharge.ZERO)
 
         def submit(function, *args, **kwargs):
             future = Future()
@@ -979,22 +979,22 @@ def test_ordinary_polling_stays_compatible_with_version_one():
         spec.from_spec({**old, 'args': {'fps': 10, 'synchronous': True}})
 
 
-@pytest.mark.parametrize('charge', [InferenceCharge.WALL, InferenceCharge.SERVER])
-def test_charged_simulation_refuses_synchronous_polls_before_the_first_call(charge):
+def test_server_charging_refuses_synchronous_polls_before_the_first_call():
     infer = Mock(return_value=[{}])
     with (
-        closing(Executor(lambda: 0, simulated=True, charge=charge)) as runtime,
+        closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.SERVER)) as runtime,
         closing(ExecutionRuntime(runtime)) as source,
         closing(ExecutionRuntime(source)) as remote,
     ):
         for execution in (runtime, remote):
-            with pytest.raises(ValueError, match='InferenceCharge.NONE'):
+            with pytest.raises(ValueError, match='InferenceCharge.ZERO'):
                 next(HoldLatestCommands(fps=10, synchronous=True).run(execution, Capabilities(), infer))
         infer.assert_not_called()
 
 
-def test_real_time_allows_synchronous_polls_with_the_default_charge():
-    with closing(Executor(lambda: 0, simulated=False, charge=InferenceCharge.WALL)) as runtime:
+@pytest.mark.parametrize('simulated', [False, True])
+def test_wall_allows_synchronous_polls(simulated: bool):
+    with closing(Executor(lambda: 0, simulated=simulated, charge=InferenceCharge.WALL)) as runtime:
         with closing(
             start_policy(runtime, HoldLatestCommands(fps=10, synchronous=True), lambda obs: [{MOTOR: 1}])
         ) as run:
@@ -1037,7 +1037,7 @@ def logged_execution(monkeypatch):
     """An episode runtime with a log, whose ``submit`` the test sets."""
     with pimm.World(virtual_time=True) as world:
         log = EpisodeLog(lambda: Time(world=world.clock.now_ns()))
-        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.ZERO)
         with telemetry.records_to(log), closing(runtime):
             yield runtime, cast(VirtualClock, world.clock), log
 

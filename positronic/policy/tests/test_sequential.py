@@ -98,7 +98,7 @@ def test_codec_work_is_inside_submit(nested):
             threads.append(threading.get_ident())
             return {'value': data['value'] + 10}
 
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     conversion = (
         Sequential(ThreadCodec(), TransformImages(640, 640, mode=ResizeMode.BOUND)) if nested else ThreadCodec()
     )
@@ -155,7 +155,7 @@ def test_sequence_preserves_normal_processor_completion_and_its_return(with_code
     stack = (
         Sequential(TransformImages(640, 640, mode=ResizeMode.BOUND), Finite()) if with_codec else Sequential(Finite())
     )
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     with telemetry.timings_to(lambda *_: None) if timed else nullcontext():
         with prepare(stack.run(runtime, Capabilities())) as run, closing(runtime):
             assert run.send({}) == Step({'value': 1}, 123)
@@ -217,7 +217,7 @@ def test_mixed_sequence_preserves_order_step_timing_and_empty_commands(tmp_path)
 
     stack = Sequential(TraceCodec('outer', 2), Forward(), TraceCodec('inner', 3))
     assert stack.meta() == {'codec.outer': 2, 'codec.inner': 3}
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'mixed-stack'):
         with prepare(stack.run(runtime, Capabilities(), infer)) as run, closing(runtime):
             assert run.send({'value': 1}) == Step({'value': 11}, 123, outputs=outputs)
@@ -259,7 +259,7 @@ def test_generator_forwards_signature_exceptions_and_close(finish: str, timed: b
                 closed.append(True)
 
     policy = Sequential(Recover()) if wrapped else Recover()
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     with telemetry.timings_to(lambda *_: None) if timed else nullcontext():
         with prepare(policy.run(runtime, Capabilities())) as run, closing(runtime):
             assert run.signature is signature
@@ -301,7 +301,7 @@ def test_parent_offers_names_before_starting_a_child_and_owns_its_lifetime():
                 events.append('closed')
 
     stack = Sequential(Parent(), Child())
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(stack.run(runtime, Capabilities(frozenset({keys.JOINTS})), dict)) as run:
             assert events == ['parent', {keys.JOINTS, keys.GRIP}]
             assert run.signature == Signature()
@@ -321,7 +321,7 @@ def test_parallel_codec_offers_only_possible_outputs_after_renaming():
     grip = SelectObservationFields({'grip': keys.GRIP}) | RenameObservationFields({'grip': 'gripper'})
     stack = Sequential(fields & grip, Consumer())
     capabilities = Capabilities(frozenset({keys.JOINTS, keys.GRIP, keys.TASK}))
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(stack.run(runtime, capabilities)) as run:
             assert run.send({keys.JOINTS: 1, keys.GRIP: 2}).outputs == {'position': 1, 'gripper': 2}
 
@@ -347,7 +347,7 @@ def test_a_child_can_choose_a_generated_field_before_the_first_sample():
         Periodic(10, obs_time_key='sampled_at'),
         Consumer(),
     )
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(stack.run(runtime, offered)) as run:
             assert run.send(runtime.start_resumption()).outputs == {'sampled_at': 0}
 
@@ -363,7 +363,7 @@ def test_a_parent_can_decline_to_start_its_child():
             pytest.fail('A child must not start until its parent asks for it')
             yield
 
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(Sequential(Stop(), Unavailable()).run(runtime, Capabilities())) as run:
             with pytest.raises(StopIteration) as end:
                 run.send({})
@@ -383,7 +383,7 @@ def test_declared_inputs_are_translated_through_a_rename_and_an_optional_selecti
         SelectObservationFields({'view': 'renamed', 'extra': depth}, optional=('extra',)),
         Inspect(),
     )
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(stack.run(runtime, Capabilities(frozenset({keys.WRIST_IMAGE, depth})))) as run:
             assert run.signature is not None
             assert run.signature.resolve([keys.WRIST_IMAGE]) == {keys.WRIST_IMAGE}
@@ -405,7 +405,7 @@ def test_a_schedule_supplies_its_own_request_fields_to_the_wrapped_function():
         StateObservationCodec({'state': {keys.JOINTS: 2, keys.GRIP: 1}})
         & SelectObservationFields({'index': policy_keys.SAMPLE_INDEX, 'call': policy_keys.CALL_ID}),
     )
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(
             stack.run(runtime, Capabilities(frozenset({*policy_keys.OBS.TIME_KEYS, keys.JOINTS, keys.GRIP})), infer)
         ) as run:
@@ -430,7 +430,7 @@ def test_parallel_field_selectors_can_supply_different_required_inputs_of_the_sa
 
     views = SelectObservationFields({'view': keys.WRIST_IMAGE}, optional=('view',))
     state = SelectObservationFields({'state': keys.JOINTS})
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(
             Sequential(views & state, Inspect()).run(runtime, Capabilities(frozenset({keys.WRIST_IMAGE, keys.JOINTS})))
         ) as run:
@@ -449,7 +449,7 @@ def test_a_pass_through_branch_cannot_require_a_field_only_its_sibling_produces(
 
     codec = Metadata({}) & SelectObservationFields({'position': keys.JOINTS})
     offered = Capabilities(frozenset({keys.JOINTS}))
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
         with prepare(Sequential(codec, Inspect()).run(runtime, offered)) as run:
             assert run.signature == Signature(required=(keys.JOINTS,))
             assert run.send({keys.JOINTS: 7}).outputs == {'position': 7}

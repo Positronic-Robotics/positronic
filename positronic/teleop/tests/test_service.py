@@ -4320,7 +4320,7 @@ def _touch_ready(service: TeleopService) -> str:
 
 def test_a_simulated_trial_with_touch_reaches_the_first_motion_command(service: TeleopService, socket_path: Path):
     camera = keys.EXTERIOR_IMAGE
-    runtime = Executor(time.monotonic_ns, simulated=True, charge=InferenceCharge.NONE, max_real_time_factor=1.0)
+    runtime = Executor(time.monotonic_ns, simulated=True, charge=InferenceCharge.ZERO, max_real_time_factor=1.0)
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             ready = pool.submit(_touch_ready, service)

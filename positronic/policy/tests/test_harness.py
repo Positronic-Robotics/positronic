@@ -14,7 +14,7 @@ from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
@@ -68,6 +68,7 @@ from positronic.policy.base import (
     Policy,
     PolicyEnd,
     PolicyGenerator,
+    PolicyRun,
     Processor,
     Runtime,
     Sample,
@@ -78,7 +79,7 @@ from positronic.policy.base import (
 )
 from positronic.policy.codecs import ChangeEEFrame, PolicyCommandError, SelectObservationFields, UnpackSamples
 from positronic.policy.dagger import MANAGER, Dagger
-from positronic.policy.executor import Executor, _UnchargedAnswer
+from positronic.policy.executor import Executor, _WorkerAnswer
 from positronic.policy.harness import POLL_PERIOD_SEC, Harness, Rollout, _GcSteps
 from positronic.policy.keys import OBS
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
@@ -190,6 +191,19 @@ class Trace(pimm.SignalEmitter):
             self.forward._emit(data, time)
 
 
+def _first_wake(
+    world: pimm.World, harness: Harness, runtime: Executor, run: PolicyRun, stated_poses: frozenset[str] = frozenset()
+) -> pimm.Command:
+    """Run the policy until the harness first gives the world a turn."""
+    harness._clock = world.clock
+    with closing(
+        harness._rollout(
+            world.should_stop_reader(), frozenset(), stated_poses, runtime, run, None, _GcSteps(harness._gc), None
+        )
+    ) as loop:
+        return next(loop)
+
+
 @pytest.fixture
 def observed_harness():
     calls = []
@@ -222,9 +236,9 @@ def observed_harness():
             emitters[name], physical_receiver = world.local_pipe()
             receiver._bind(physical_receiver)
         harness.deadline_ns._bind(Trace(world.clock), clock=world.clock)
-        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.ZERO)
         with prepare(Observe().run(runtime, Capabilities())) as policy_run, closing(runtime):
-            step = partial(harness._step, frozenset(), frozenset(), runtime, policy_run, None, _GcSteps(harness._gc))
+            step = partial(_first_wake, world, harness, runtime, policy_run)
             yield world, harness, emitters, serializers, calls, step
 
 
@@ -232,7 +246,7 @@ def test_observations_refresh_on_signal_updates_independently_of_time(observed_h
     world, _, emitters, serializers, calls, step = observed_harness
     frame = np.array([1, 2])
     emitters[keys.WRIST_IMAGE].emit(frame)
-    assert step() is None
+    assert isinstance(step(), pimm.Yield)
     assert calls == []
 
     emitters[POSITION].emit(3)
@@ -421,8 +435,12 @@ def _episode_ports(
 ):
     """A harness whose loop the test drives, with a ready handler for each of ``devices``, and an observation of the
     same name for each of ``observed``. Each of ``cameras`` is an observation of camera images, which comes through
-    shared memory as from a camera process."""
-    with pimm.World(virtual_time=True) as world:
+    shared memory as from a camera process. Inline work costs zero unless the test advances ``wall``."""
+    wall = VirtualClock()
+    with (
+        pimm.World(virtual_time=True) as world,
+        patch.object(executor_module, 'time', SimpleNamespace(monotonic_ns=wall.now_ns)),
+    ):
         source = Passive()
         serializer = Mock(side_effect=lambda value: value)
         preparation = {name: pimm.calls.ControlSystemHandler(source) for name in (RESET, eval_keys.SCENE)}
@@ -472,6 +490,7 @@ def _episode_ports(
             privileged_emitters[name] = emitter
         ports = SimpleNamespace(
             world=world,
+            wall=wall,
             harness=harness,
             embodiment=embodiment,
             ready=readiness,
@@ -1109,7 +1128,7 @@ def test_an_e_stop_after_the_policy_run_returns_ends_the_episode(episode_harness
 
 
 @contextmanager
-def policy_world(policy, *, simulated=True, charge=InferenceCharge.NONE):
+def policy_world(policy, *, simulated=True, charge=InferenceCharge.ZERO):
     """Drive the harness and its worker threads against a deterministic one-millisecond world clock."""
     with pimm.World(virtual_time=True) as world:
         timer = Passive()
@@ -1156,7 +1175,7 @@ def test_completion_chains_reenter_the_stack_without_advancing_time():
         def run(self, runtime, capabilities: Capabilities):
             obs = yield
             for i in range(50):
-                answer = cast(_UnchargedAnswer[int], runtime.submit(lambda value=i: value))
+                answer = cast(_WorkerAnswer[int], runtime.submit(lambda value=i: value))
                 assert answer.call.result(timeout=1) == i
                 assert not answer.done()
                 obs = yield Step({}, obs[OBS.TIME_NS] + 1_000_000_000)
@@ -1192,6 +1211,31 @@ def test_an_unread_completion_does_not_wake_again_on_later_ticks():
         assert calls == [0, 0, 10_000_000]
 
 
+@pytest.mark.parametrize('simulated', [False, True])
+def test_overdue_decisions_give_other_loops_a_turn(episode_harness: SimpleNamespace, simulated: bool):
+    h = episode_harness
+    h.embodiment.simulated = simulated
+    seen = []
+
+    class Slow(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            obs = yield
+            while True:
+                seen.append(obs[POSITION].value)
+                now_ns = obs[OBS.TIME_NS]
+                h.world.clock.advance_to_ns(now_ns + 10_000_000)
+                obs = yield Step({}, now_ns + 5_000_000)
+
+    h.observation.emit(1)
+    h.caller(Rollout(Task('move', 0.03), Slow(), None))
+    wake = next(h.loop)
+    assert seen == [1]
+    assert wake == pimm.Sleep(0)
+    h.observation.emit(2)
+    next(h.loop)
+    assert seen == [1, 2]
+
+
 def test_real_completion_wakes_before_the_policy_deadline():
     release = threading.Event()
     answers = []
@@ -1214,7 +1258,7 @@ def test_real_completion_wakes_before_the_policy_deadline():
             next(loop)
             assert calls == [0]
             release.set()
-            assert cast(_UnchargedAnswer[int], answers[0]).call.result(timeout=1) == 42
+            assert cast(_WorkerAnswer[int], answers[0]).call.result(timeout=1) == 42
             while world.clock.now_ns() <= 6_000_000:
                 next(loop)
             assert calls == [0, 5_000_000]
@@ -1223,37 +1267,188 @@ def test_real_completion_wakes_before_the_policy_deadline():
             release.set()
 
 
-def test_charged_completion_waits_for_its_simulated_time(monkeypatch):
-    wall = [0]
-    monkeypatch.setattr(executor_module, 'time', SimpleNamespace(monotonic_ns=lambda: wall[0]))
-    answers = []
+@pytest.mark.parametrize('submit_ms, worker_ms, ready_ms', [(30, 50, 80), (0, 50, 50), (0, 10, 30)])
+def test_wall_charges_the_outer_call_and_overlaps_workers(
+    monkeypatch: pytest.MonkeyPatch, submit_ms: int, worker_ms: int, ready_ms: int
+):
+    control, worker = VirtualClock(), VirtualClock()
+    worker.advance_to_ns(submit_ms * 10**6)
+    caller = threading.current_thread()
+
+    def wall_ns() -> int:
+        return (control if threading.current_thread() is caller else worker).now_ns()
+
+    monkeypatch.setattr(executor_module, 'time', SimpleNamespace(monotonic_ns=wall_ns))
     calls = []
 
     def infer():
-        wall[0] = 10_000_000
+        worker.advance_to_ns((submit_ms + worker_ms) * 10**6)
         return 42
 
     class Waiting(Policy):
-        def run(self, runtime, capabilities: Capabilities):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             obs = yield
-            answer = runtime.submit(infer)
-            answers.append(answer)
             calls.append(obs[OBS.TIME_NS])
-            obs = yield Step({}, obs[OBS.TIME_NS] + 1_000_000_000)
+            control.advance_to_ns(submit_ms * 10**6)
+            answer = cast(_WorkerAnswer[int], runtime.submit(infer))
+            assert answer.call.result(timeout=1) == 42
+            control.advance_to_ns(30_000_000)
+            obs = yield Step({MOTOR: 1}, 1_000_000_000)
             calls.append(obs[OBS.TIME_NS])
-            obs = yield Step({MOTOR: answer.result()}, obs[OBS.TIME_NS] + 1_000_000_000)
+            assert answer.elapsed_sec == worker_ms / 1000
             while True:
-                obs = yield Step({}, obs[OBS.TIME_NS] + 1_000_000_000)
+                yield Step({MOTOR: answer.result()}, 1_000_000_000)
 
     with policy_world(Waiting(), charge=InferenceCharge.WALL) as (world, loop, commands):
-        next(loop)
-        assert cast(_UnchargedAnswer[int], answers[0]).call.result(timeout=1) == 42
-        while world.clock.now_ns() < 10_000_000:
+        while world.clock.now_ns() <= ready_ms * 10**6:
             next(loop)
-        assert calls == [0]
-        next(loop)
-        assert calls == [0, 10_000_000]
-        assert commands.values == [(10_000_000, 42)]
+        assert calls == [0, ready_ms * 10**6]
+        assert commands.values == [(30_000_000, 1), (ready_ms * 10**6, 42)]
+
+
+@pytest.mark.parametrize('charge', list(InferenceCharge))
+def test_inline_work_can_finish_between_simulator_updates(monkeypatch: pytest.MonkeyPatch, charge: InferenceCharge):
+    wall = [0]
+    monkeypatch.setattr(executor_module, 'time', SimpleNamespace(monotonic_ns=lambda: wall[0]))
+
+    class Move(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            yield
+            wall[0] += 50_000
+            while True:
+                yield Step({MOTOR: 1}, 1_000_000_000)
+
+    with policy_world(Move(), charge=charge) as (world, loop, commands):
+        while world.clock.now_ns() < 1_000_000:
+            next(loop)
+        assert commands.values == [(50_000 if charge is InferenceCharge.WALL else 0, 1)]
+
+
+def test_wall_keeps_the_previous_command_during_the_next_decision(monkeypatch: pytest.MonkeyPatch):
+    wall = VirtualClock()
+    monkeypatch.setattr(executor_module, 'time', SimpleNamespace(monotonic_ns=wall.now_ns))
+
+    class Move(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            yield
+            obs = yield Step({MOTOR: 1}, 5_000_000)
+            assert obs[OBS.TIME_NS] == 6_000_000
+            wall.advance_to_ns(5_000_000)
+            while True:
+                yield Step({MOTOR: 10}, 1_000_000_000)
+
+    with pimm.World(virtual_time=True) as world:
+        motion = Motion()
+        embodiment = Embodiment(
+            descriptor='motion',
+            observations={},
+            commands={MOTOR: Command(motion.command, None)},
+            prepare_handlers={},
+            static_meta={},
+            meta_source=None,
+            simulated=True,
+        )
+        harness = Harness(embodiment)
+        wire.wire_embodiment(world, harness, embodiment)
+        caller = world.pair(harness.perform_task)
+        loop = world.start([harness, motion])
+        answer = caller(Rollout(Task('move', 0.014), Move(), None))
+        try:
+            while not answer.done():
+                next(loop)
+            assert answer.result() == {eval_keys.TERMINATED: False}
+            assert dict(motion.positions)[10_000_000] == 5
+            assert dict(motion.positions)[12_000_000] == 15
+        finally:
+            world.request_stop()
+            list(loop)
+
+
+@pytest.mark.parametrize('returns', [False, True])
+@pytest.mark.parametrize('env_ends', [False, True])
+def test_wall_scores_the_episode_at_the_tick_boundary(episode_harness: SimpleNamespace, returns: bool, env_ends: bool):
+    h = episode_harness
+
+    class Slow(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            yield
+            h.wall.advance_to_ns(30_000_000)
+            if returns:
+                return PolicyEnd.COMPLETE
+            yield Step({MOTOR: 1}, 50_000_000)
+            return PolicyEnd.COMPLETE
+
+    h.observation.emit(1)
+    answer = h.caller(Rollout(Task('move', 0.02), Slow(), None))
+    assert next(h.loop) == pimm.Sleep(0.03)
+    if env_ends:
+        h.world.clock.advance_to_ns(10_000_000)
+        h.done.emit({eval_keys.SUCCESS: True})
+    h.world.clock.advance_to_ns(30_000_000)
+    next(h.loop)
+    expected = {eval_keys.SUCCESS: True, eval_keys.TERMINATED: True} if env_ends else {eval_keys.TERMINATED: False}
+    assert answer.result() == expected
+    assert h.commands.values == ([] if returns else [(30_000_000, 1)])
+
+
+def test_wall_samples_during_computation_and_resumes_an_overdue_step_at_emission(episode_harness: SimpleNamespace):
+    h = episode_harness
+    decisions = []
+
+    class Move(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            obs = yield
+            decisions.append(obs[OBS.TIME_NS])
+            h.wall.advance_to_ns(6_500_000)
+            obs = yield Step({MOTOR: 1}, 5_000_000, outputs={POSITION: 1})
+            decisions.append(obs[OBS.TIME_NS])
+            h.wall.advance_to_ns(7_500_000)
+            return PolicyEnd.COMPLETE
+
+    h.observation.emit(0)
+    answer = h.caller(Rollout(Task('move', 0.1), Move(), h.dataset))
+    for ms in range(1, 7):
+        assert next(h.loop) == pimm.Sleep(0.001)
+        h.world.clock.advance_to_ns(ms * 1_000_000)
+        h.observation.emit(ms)
+    assert next(h.loop) == pimm.Sleep(0.0005)
+    assert h.commands.values == []
+    h.world.clock.advance_to_ns(6_500_000)
+    assert next(h.loop) == pimm.Sleep(0.001)
+    assert h.commands.values == [(6_500_000, 1)]
+    assert decisions == [0, 6_500_000]
+    h.world.clock.advance_to_ns(7_500_000)
+    next(h.loop)
+    assert answer.result()[eval_keys.POLICY_END] == PolicyEnd.COMPLETE
+    records = h.dataset.episodes[0].records
+    # A reader matching the last position by step number must recover the policy's input, not a later sample.
+    positions = [(value, stamp[HARNESS_STEP]) for name, value, stamp in records if name == POSITION]
+    assert positions == [(0, 0), *((ms, 1) for ms in range(1, 7))]
+    assert [
+        (name, stamp[EMITTED_WORLD], stamp[HARNESS_STEP])
+        for name, _, stamp in records
+        if name in (MOTOR, policy_keys.OUTPUT_PREFIX + POSITION)
+    ] == [(policy_keys.OUTPUT_PREFIX + POSITION, 6_500_000, 0), (MOTOR, 6_500_000, 0)]
+
+
+def test_a_fault_during_a_wall_step_suppresses_its_command(episode_harness: SimpleNamespace):
+    h = episode_harness
+
+    class Move(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            yield
+            h.wall.advance_to_ns(1_000_000)
+            yield Step({MOTOR: 1}, 5_000_000)
+            return PolicyEnd.COMPLETE
+
+    h.observation.emit(0)
+    answer = h.caller(Rollout(Task('move', None), Move(), None))
+    assert next(h.loop) == pimm.Sleep(0.001)
+    h.observation.emit(ESTOP)
+    h.world.clock.advance_to_ns(1_000_000)
+    next(h.loop)
+    assert answer.result() == ENDED_BY_ESTOP
+    assert h.commands.values == []
 
 
 def test_uncharged_failures_reach_the_policy_at_the_same_time():
@@ -1322,7 +1517,7 @@ def test_simulated_act_cadence_and_uncharged_boundaries(delay, prepare):
         observations.emit(0)
         answer = caller(
             Rollout(
-                Task('move', 2.0, prepare_args={RESET: None} if prepare else {}, inference_charge=InferenceCharge.NONE),
+                Task('move', 2.0, prepare_args={RESET: None} if prepare else {}, inference_charge=InferenceCharge.ZERO),
                 definition,
                 None,
             )
@@ -2952,7 +3147,7 @@ def test_rollout_records_commands_and_the_state_they_produce(tmp_path, record_pr
         caller = world.pair(harness.perform_task)
         loop = world.start([harness, motion])
         answer = caller(
-            Rollout(Task('move', 0.21, inference_charge=InferenceCharge.NONE), Move(), LocalDatasetWriter(tmp_path))
+            Rollout(Task('move', 0.21, inference_charge=InferenceCharge.ZERO), Move(), LocalDatasetWriter(tmp_path))
         )
         try:
             for _ in range(1000):
@@ -3183,7 +3378,9 @@ def test_a_command_without_a_device_records_simulation_timestamps(tmp_path):
         wire.wire_embodiment(world, harness, embodiment)
         caller = world.pair(harness.perform_task)
         loop = world.start([harness, timer])
-        answer = caller(Rollout(Task('move', 0.005), Move(), LocalDatasetWriter(tmp_path)))
+        answer = caller(
+            Rollout(Task('move', 0.005, inference_charge=InferenceCharge.ZERO), Move(), LocalDatasetWriter(tmp_path))
+        )
         try:
             while not answer.done():
                 next(loop)
@@ -3191,7 +3388,9 @@ def test_a_command_without_a_device_records_simulation_timestamps(tmp_path):
         finally:
             world.request_stop()
             list(loop)
-    command = LocalDataset(tmp_path)[0][MOTOR]
+    episode = LocalDataset(tmp_path)[0]
+    assert episode.static[eval_keys.INFERENCE_CHARGE] == 'none'
+    command = episode[MOTOR]
     assert list(command.timestamps(EMITTED_WORLD)) == [0]
     assert set(command.timelines) == {EMITTED_WALL, EMITTED_WORLD, HARNESS_WALL, HARNESS_WORLD, HARNESS_STEP}
 
@@ -3220,7 +3419,7 @@ def test_policy_completion_resets_the_sampling_deadline(episode_harness):
         h.world.clock.advance_to_ns(800_000)
         h.observation.emit(1)
         release.set()
-        cast(_UnchargedAnswer, answers[0]).call.result(timeout=5)
+        cast(_WorkerAnswer, answers[0]).call.result(timeout=5)
         assert next(h.loop) == pimm.Sleep(0.001)
         assert observations == [0, 1]
 
@@ -3416,6 +3615,7 @@ def test_every_command_is_recorded_when_completions_reenter_at_one_simulated_ins
         def run(self, runtime, capabilities: Capabilities):
             obs = yield
             for value in range(5):
+                assert obs[OBS.TICK] == 0
                 answer = runtime.submit(lambda: None)
                 obs = yield Step({MOTOR: value}, obs[OBS.TIME_NS] + 100_000_000)
                 answer.result()
@@ -3424,7 +3624,7 @@ def test_every_command_is_recorded_when_completions_reenter_at_one_simulated_ins
 
     h.observation.emit(0)
     answer = h.caller(
-        Rollout(Task('move', None, inference_charge=InferenceCharge.NONE), Chain(), LocalDatasetWriter(tmp_path))
+        Rollout(Task('move', None, inference_charge=InferenceCharge.ZERO), Chain(), LocalDatasetWriter(tmp_path))
     )
     next(h.loop)
     assert h.world.clock.now_ns() == 0
@@ -4052,7 +4252,7 @@ def run_robot_rollout(policy, static_meta=None, robot_meta=None, *, arm_meta=Non
             state_out.emit(make_robot_state([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]))
             if arm_meta is not None:
                 arm_meta_out.emit(arm_meta)
-            answer = caller(Rollout(Task('move', None), policy, writer))
+            answer = caller(Rollout(Task('move', None, inference_charge=InferenceCharge.ZERO), policy, writer))
             for _ in range(ticks):
                 next(loop)
             done.emit({eval_keys.SUCCESS: True})
@@ -4119,6 +4319,13 @@ def test_a_codec_stack_that_names_the_workspace_box_gets_the_box_of_each_arm_und
 def test_a_rig_with_no_box_gives_the_policy_no_workspace_box(arm_meta):
     policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
     assert run_robot_rollout(policy, arm_meta=arm_meta).result()[eval_keys.TERMINATED] is True
+    assert roboarm_keys.WORKSPACE_BOUNDS not in policy.observations[0]
+
+
+def test_general_robot_metadata_cannot_supply_an_arm_workspace_box():
+    policy = StubPolicy(command=JointPosition(positions=np.zeros(7)))
+    robot_meta = {roboarm_keys.WORKSPACE_BOUNDS: {keys.JOINTS: BOX}}
+    assert run_robot_rollout(policy, robot_meta=robot_meta).result()[eval_keys.TERMINATED] is True
     assert roboarm_keys.WORKSPACE_BOUNDS not in policy.observations[0]
 
 
@@ -4298,7 +4505,7 @@ def run_bimanual_rollout(policy, commands):
         try:
             for out in states.values():
                 out.emit(make_robot_state([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]))
-            answer = caller(Rollout(Task('move', None), policy, None))
+            answer = caller(Rollout(Task('move', None, inference_charge=InferenceCharge.ZERO), policy, None))
             next(loop)
             done.emit({eval_keys.SUCCESS: True})
             while not answer.done():
@@ -4434,9 +4641,10 @@ def test_wake_interval_is_clamped_from_call_start(episode_harness, requested_ns,
             yield Step({}, requested_ns)
             return PolicyEnd.COMPLETE
 
-    runtime = Executor(lambda: now[0], simulated=False, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=False, charge=InferenceCharge.ZERO)
     with prepare(Slow().run(runtime, Capabilities())) as run, closing(runtime):
-        assert h.harness._step(frozenset(), frozenset(), runtime, run, None, _GcSteps(h.harness._gc)) == expected_ns
+        h.embodiment.simulated = False
+        assert _first_wake(h.world, h.harness, runtime, run) == pimm.Sleep(expected_ns / 1e9)
 
 
 def test_robot_observation_serialization_and_typed_command_emission():
@@ -4467,9 +4675,9 @@ def test_robot_observation_serialization_and_typed_command_emission():
         state = make_robot_state([0.1, 0.2, 0.3], [0.4, 0.5, 0.6])
         emitter.emit(state)
         policy = FramedPolicy(RIG_FRAMES)
-        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.ZERO)
         with prepare(policy.run(runtime, harness._capabilities())) as run, closing(runtime):
-            harness._step(frozenset(), frozenset(RIG_FRAMES), runtime, run, None, _GcSteps(harness._gc))
+            _first_wake(world, harness, runtime, run, frozenset(RIG_FRAMES))
         obs = policy.observations[0]
         np.testing.assert_allclose(obs[keys.EE_POSE][:3], state.ee_pose.translation)
         np.testing.assert_allclose(obs[keys.JOINTS], state.q)
@@ -4516,7 +4724,7 @@ def test_episode_statics_keep_only_written_viewer_signals(command, expected_pose
         try:
             state_out.emit(make_robot_state([0.1, 0.2, 0.3], [0.4, 0.5, 0.6]))
             policy = FramedPolicy(RIG_FRAMES, command=command)
-            answer = caller(Rollout(Task('move', None), policy, dataset))
+            answer = caller(Rollout(Task('move', None, inference_charge=InferenceCharge.ZERO), policy, dataset))
             next(loop)
             done.emit({eval_keys.SUCCESS: True})
             while not answer.done():

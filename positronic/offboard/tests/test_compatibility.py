@@ -75,7 +75,7 @@ def test_image_sizes_from_old_server_stacks_remain_descriptive_metadata(sizes):
 def controlled_runtime(monkeypatch):
     now = [1_000_000_000]
     calls = []
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
 
     def submit(function, obs):
         future = Future()

@@ -124,10 +124,8 @@ model and commands on the way back.
 An episode begins, and the assembled half becomes a run — the
 running instance of the policy that controls this robot for this
 episode. The framework resumes the run repeatedly, sending the sensor
-data and decision clock. A resumption yields
-commands and the time of the next call, and the framework sends the
-commands to the robot immediately. The run can also return instead of a
-yield, and the return ends the episode.
+data and decision clock. A resumption yields commands and the time of
+the next call, or returns to end the episode.
 
 The run holds the control state the episode remembers between calls. This
 state lives on the rig: a reaction that crosses a wire arrives late,
@@ -207,7 +205,9 @@ the run processes an observation and returns control to the framework.
   Later updates must not change an earlier snapshot.
 - `obs[OBS.TIME_NS]` and `obs[OBS.TICK]` give the decision's episode time and zero-based tick,
   even for an older `Periodic` sample. Neither goes to the model.
-- Returned commands are emitted towards the robot driver immediately.
+- The previous command stays in force while the policy computes. The harness emits
+  the new commands when the decision is ready. A recorded command need not have
+  reached the simulator before it reported the end of the trial.
 - Observations and commands are named channels. A channel value can be
   of any type, structured or unstructured (a robot command, an image).
 - The episode clock never goes backwards. A completion can cause another
@@ -221,7 +221,7 @@ Every newly available submitted answer also schedules a call through the whole
 policy stack. Each completion prompts a call once, independently of whether
 its result has been read.
 
-Playback belongs to the policy; the framework emits its commands immediately.
+Playback belongs to the policy.
 For example, a scheduling processor can play an action chunk before requesting
 another, a fault guard can withhold commands, and a history processor can collect
 sensor samples while inference is pending. These are composable policy choices.
@@ -259,14 +259,16 @@ real latency.
 - A remote function's inputs and outputs must be supported by its transport.
 - A run computes only during its resumption or inside a submitted function.
 
-On a real rig, a finished call is eligible at the next resumption. Charged simulation
-also requires that simulated time include the call's queueing and execution duration.
-A simulation that charges server time instead charges the compute time that a
-remote call reports through `report_server_time`, and holds the world while the
-call runs, because that time is known only at the answer. A call that reports
-none costs its duration.
-Uncharged simulation waits for completion before advancing time. An unlimited chain of
-uncharged submissions can therefore keep the simulator at one instant.
+On a real rig, a finished call is eligible at the next resumption. In simulation,
+`WALL` charges the elapsed time of the outermost `send()` before applying its
+commands or accepting a policy end. Submitted work runs concurrently from its
+point of submission, including time in the queue. A completion during a decision
+can wake the policy as soon as the decision finishes.
+
+`SERVER` charges the compute time a remote call reports through `report_server_time`.
+The world waits for the answer to learn that duration. A call that reports no time
+costs its wall duration. `ZERO` waits for completion before advancing time. An
+unlimited chain of uncharged submissions can keep the simulator at one instant.
 
 ### Composability
 
@@ -366,8 +368,9 @@ original timestamps and are not written twice. Privileged inputs stay outside po
 Inputs include receipt timestamps; commands use the emission timestamps returned by `emit()`.
 Harness adds `harness.world` and `harness.wall` to every sample, marking when it reads an input
 or emits a command. It also adds `harness.step`, the step number. A command has the number of its step. Each other
-sample, such as an input, has the count of the steps before it. So an input that a step reads has the number of that
-step. An input that the harness reads after the last step has a number that no step has. These coordinates align
+sample, such as an input, has the count of steps the policy has yielded. Inputs sampled while the simulated world
+catches up belong to the next step, not the command waiting for emission. An input that the harness reads after
+the last step has a number that no step has. These coordinates align
 training, replay, and viewing while preserving the original message timestamps. These three names are reserved for
 the harness.
 Writing is synchronous and may slow execution. An episode's answer waits for recording to close.

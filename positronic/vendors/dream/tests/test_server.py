@@ -679,7 +679,7 @@ def test_another_session_can_upload_while_a_closing_session_finishes_its_predict
     predictor.end_session.assert_any_call(first.session_id)
 
 
-@pytest.mark.parametrize('charge', [InferenceCharge.NONE, InferenceCharge.SERVER])
+@pytest.mark.parametrize('charge', [InferenceCharge.ZERO, InferenceCharge.SERVER])
 def test_simulation_holds_until_dream_answers_without_another_camera_sample(start_server, charge):
     started, release = threading.Event(), threading.Event()
 
@@ -715,7 +715,7 @@ def test_simulation_holds_until_dream_answers_without_another_camera_sample(star
         runtime.close()
 
 
-@pytest.mark.parametrize('charge', [InferenceCharge.NONE, InferenceCharge.SERVER])
+@pytest.mark.parametrize('charge', [InferenceCharge.ZERO, InferenceCharge.SERVER])
 def test_the_arm_plays_each_chunk_on_time_with_no_stop_between_chunks(charge):
     latency_ns, period_ns = 950_000_000, round(1e9 / dream.FPS)
     obs = _sample(0)

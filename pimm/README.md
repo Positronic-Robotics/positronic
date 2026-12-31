@@ -268,10 +268,10 @@ Each loop in `run`, and each helper loop that `run` calls, keeps these rules:
 - **Wait with `yield pimm.Sleep(secs)`, not with a system call such as `time.sleep`.** In the
   main-process group `interleave` advances the peers while one loop sleeps, so a blocking call there
   stalls them all.
-- **Yield on each pass.** Yield `pimm.Sleep(secs)` to wait. `pimm.Yield()` runs the loop again at the
-  next instant, which is the nearest wake of a sleeping loop. So yield it only when another loop in the
-  group sleeps to move the clock. A helper that
-  loops is a generator, and `run` yields each command that the helper yields.
+- **Yield on each pass.** Use `yield pimm.Sleep(0)` when you are ready to run again but need to give
+  other due loops a turn. It schedules its own wake, one nanosecond later in virtual time.
+  Use `yield pimm.Yield()` to run at the next wake scheduled by another loop, for example on each
+  physics step. A helper that loops is a generator, and `run` yields each command that the helper yields.
 - **Give a helper loop its stop condition as an argument, and check it on each pass.** A wait in the
   active phase stops on `should_stop`, so it ends when the world stops. A shutdown wait starts after
   `should_stop` is set, so it stops on its own deadline.

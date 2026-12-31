@@ -184,7 +184,7 @@ class _LimitedExecutor(Executor):
     """An ``Executor`` that refuses each call past the first ``calls`` with ``QueueFull``, as a full runtime does."""
 
     def __init__(self, clock: Callable[[], int], calls: int | None) -> None:
-        super().__init__(clock, simulated=True, charge=InferenceCharge.NONE)
+        super().__init__(clock, simulated=True, charge=InferenceCharge.ZERO)
         self._calls_left = calls
         self.refused = False
 
