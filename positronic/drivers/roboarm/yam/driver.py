@@ -66,6 +66,7 @@ from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
 from .kinematics import YamKinematics
 from .servo_model import yam_servo_model
 from .settle import MOVE_SETTLE, PARK_SETTLE, SettleTuning
+from .speed_feed import SpeedFeed, checked_speed_share
 from .stream import DEFAULT_STREAM, StreamTuning
 
 if TYPE_CHECKING:
@@ -534,6 +535,8 @@ class _Arm(DriverRun[command.CommandType]):
         self._obstacle_check = kinematics.obstacle_check(obstacles, base_pose, attachments) if obstacles.boxes else None
         self._follow: PoseFollow | None = None  # None while no stream of world poses runs
         self.servo_on = False  # whether a stream of world poses that starts runs on the servo
+        self.servo_speed_share = 0.0  # the share of the joint speed of the servo that the motors get
+        self._speed_feed = SpeedFeed(vendor, self._MAX_CATCH_UP_S, clock.now)
         self._out_of_reach = LogEvery(logger, clock, self._LOG_EVERY_S)
         # The stream of the steps since the last send outside it: a move, a hold and a park end it at rest
         self._joint_stream: sk.GuardedStream | None = None
@@ -765,11 +768,16 @@ class _Arm(DriverRun[command.CommandType]):
         if not self._shutting_down:
             self._force_cap_n = self._take_gripper_force_cap()
         joints = self._guard_step(joints, open_width, bounds)
+        speed_share = self.servo_speed_share if from_servo and self._speed_feed.attached else 0.0
+        if not from_servo:
+            self._speed_feed.stop()
         # The time of the send is read before the chain takes the command, as each step reads the time it covers
         sent_at = self.clock.now()
         with _chain_call():
             self.vendor.command_joint_pos(np.append(joints, open_width))
-        self._setpoint = Setpoint(np.array(joints, dtype=np.float64), aperture.flip_grip(open_width), from_servo)
+        self._setpoint = Setpoint(
+            np.array(joints, dtype=np.float64), aperture.flip_grip(open_width), from_servo, speed_share
+        )
         self._rest.sent(self._setpoint.q, sent_at)
         self._sent_at = sent_at
         if (period := self._send_rate.sent(sent_at)) is not None:
@@ -952,7 +960,8 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
         """One tick of the servo toward the arm-base pose ``goal``. The guard cuts the joint goal of the servo, and the
-        obstacle check cuts the joints sent within the acceleration cap; the servo plans on from the joints sent."""
+        obstacle check cuts the joints sent within the acceleration cap; the servo plans on from the joints sent. The
+        motors get the ``servo_speed_share`` of the speed that the servo has after those cuts."""
         servo, now = self._servo, self.clock.now()
         sent = cast(Setpoint, self._setpoint).q
         starts = not self._servo_streaming
@@ -972,8 +981,10 @@ class _Arm(DriverRun[command.CommandType]):
             bounds = self._servo_bounds(sent, speeds, out.elapsed)
             step = self._servo_kept(sent, out.q - sent, bounds, out.elapsed)
         self._command(sent + step, grip, receipt, from_servo=True, bounds=bounds)
-        taken = cast(Setpoint, self._setpoint).q
+        setpoint = cast(Setpoint, self._setpoint)
+        taken = setpoint.q
         servo.record_sent(taken, out, now)
+        self._speed_feed.feed(setpoint.speed_share * servo.speed)
         speeds = (taken - sent) / out.elapsed if out.elapsed > 0 else speeds
         self._joint_stream = self._stream_from(taken, now, speeds)
         self._sent_at = now
@@ -1850,6 +1861,9 @@ class Robot(ParkingArm):
         # Off until a message says otherwise; a stream of world poses runs on the servo where it was on as the stream
         # started (``yam/README.md``).
         self.servo_on = pimm.DefaultingReceiver[bool](self, default=False)
+        # From 0 to 1: how much of the joint speed of the servo each motor gets with its target. A new share acts at the
+        # next servo step (``yam/README.md``).
+        self.servo_speed_share = pimm.DefaultingReceiver[float](self, default=0.0)
         # The driver puts a new cap in force before its next command to the chain, also in a move. None or 0 sets no
         # cap. The park on shutdown does not read it.
         self.gripper_force_cap_n = pimm.DefaultingReceiver[float | None](self, default=self._gripper_force_cap_n)
@@ -2202,14 +2216,15 @@ class Robot(ParkingArm):
     def _take_request(
         self, arm: _Arm, fingers: Moves[float], serving: _Serving, clock: pimm.Clock
     ) -> tuple[pimm.calls.Call | command.CommandType | None, CommandReceipt | None, np.ndarray]:
-        """Read the grip, the next request, ``idle_park_on`` and ``servo_on``, and return the request with its receipt
-        and the joints. A grip, a request or ``idle_park_on`` off stops an idle park."""
+        """Read the grip, the next request, ``idle_park_on`` and the inputs of the servo, and return the request with
+        its receipt and the joints. A grip, a request or ``idle_park_on`` off stops an idle park."""
         asked = arm.moves.next_request()
         receipt = arm.moves.take()
         with self._answer_failed_setup(asked):
             grip = grip_setpoint(fingers, arm.read_grip(arm.observations()), clock.now())
             park_on = self.idle_park_on.value
             arm.servo_on = self.servo_on.value
+            arm.servo_speed_share = checked_speed_share(self.servo_speed_share.value)
             if serving.parking.stop_on_request(park_on, grip, asked, serving.idle, clock.now()) is ParkTick.STOPPED:
                 serving.goal, serving.grip_target = arm.hold_where_it_stopped()
             if grip is not None:

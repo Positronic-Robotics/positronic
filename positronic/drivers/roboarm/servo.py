@@ -180,6 +180,13 @@ class Servo:
         self._posture.set_target(q)
         self._target, self._aimed_at = None, -np.inf
 
+    @property
+    def speed(self) -> np.ndarray:
+        """The joint speed of the plan at the joints sent last, after the guards of the driver cut the step."""
+        if self._sent is None:
+            raise RuntimeError('the servo has not started')
+        return self._sent.dq
+
     def aim(self, target: geom.Transform3D, now: float) -> None:
         """Take a streamed target, in the arm-base frame."""
         self._target, self._aimed_at = target, now

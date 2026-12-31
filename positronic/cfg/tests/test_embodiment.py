@@ -113,7 +113,7 @@ def test_yam_offers_the_fields_of_a_full_state_and_the_configured_camera_views()
     guard = GuardReport(dict.fromkeys(BoxSide, 0), 0, dict.fromkeys(BoxSide, 0.0), np.zeros(6))
     temperatures = MotorTemperatures(np.zeros(7), np.zeros(7))
     state.encode(np.zeros(6), np.zeros(6), geom.Transform3D.identity, RobotStatus.AVAILABLE, guard, temperatures, 0.1)
-    setpoint = Setpoint(np.zeros(6), 0.5, True)
+    setpoint = Setpoint(np.zeros(6), 0.5, True, 0.5)
     emitted = {suffix for suffix, value in Serializers.robot_state(state).items() if value is not None}
     assert set(rig.observations[keys.ROBOT_STATE].suffixes) == emitted
     assert set(rig.observations[keys.ROBOT_SETPOINT].suffixes) == Serializers.setpoint(setpoint).keys()

@@ -226,11 +226,13 @@ class JointTargetCommands(pimm.ControlSystemReceiver[command.CommandType]):
 @dataclass(frozen=True)
 class Setpoint:
     """The joint positions and the grip that an arm's driver sent to the arm last. ``grip`` is 0 open, 1 closed.
-    ``from_servo`` says whether the servo of a stream of world poses (``roboarm.servo``) sent them."""
+    ``from_servo`` says whether the servo of a stream of world poses (``roboarm.servo``) sent them. ``speed_share`` is
+    the share of the joint speed of the servo that the motors got with them, 0 where they got no speed."""
 
     q: np.ndarray
     grip: float
     from_servo: bool
+    speed_share: float
 
 
 __all__ = [
