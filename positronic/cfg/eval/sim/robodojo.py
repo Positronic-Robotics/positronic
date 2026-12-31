@@ -1,4 +1,3 @@
-import itertools
 import logging
 import random
 from collections.abc import Iterator
@@ -6,6 +5,13 @@ from contextlib import nullcontext
 from dataclasses import replace
 
 import configuronic as cfn
+from eval_vocabulary.episode import (
+    ROBODOJO_LAYOUT,
+    ROBODOJO_LAYOUT_ATTEMPT,
+    ROBODOJO_LAYOUT_SET,
+    ROBODOJO_MAX_LAYOUT_ATTEMPTS,
+)
+from positronic_evals.robodojo import first_layouts
 
 from positronic.cfg.eval import env_server_address, number_trials, require_finite_positive, spec
 from positronic.drivers.roboarm.models import bundled_arx_x5_model
@@ -16,15 +22,6 @@ from positronic.simulator.robodojo import keys as robodojo_keys
 from positronic.simulator.robodojo.adapter import CAMERAS, RobodojoAdapter
 from positronic.simulator.robodojo.launcher import serve_robodojo
 
-# The layouts that RoboDojo finds unstable every time, by the task and the layout set.
-_UNSTABLE_LAYOUTS = {('fill_egg_holder', 0): {10, 14, 29, 48}, ('general_pickup', 0): {29}}
-
-
-def _first_layouts(task: str, layout_set: int, count: int) -> list[int]:
-    """The first ``count`` layouts of ``task`` in ``layout_set``, without the ones that are unstable every time."""
-    unstable = _UNSTABLE_LAYOUTS.get((task, layout_set), set())
-    return list(itertools.islice((layout for layout in itertools.count() if layout not in unstable), count))
-
 
 def _with_reruns(trials: list[Task], adapter: RobodojoAdapter) -> Iterator[Task]:
     """Each of ``trials``, and again while its episode ends unstable and its layout has attempts left.
@@ -34,8 +31,8 @@ def _with_reruns(trials: list[Task], adapter: RobodojoAdapter) -> Iterator[Task]
     """
     for trial in trials:
         attempt = 1
-        while attempt <= robodojo_keys.MAX_LAYOUT_ATTEMPTS:
-            scene = {**trial.prepare_args[eval_keys.SCENE], robodojo_keys.LAYOUT_ATTEMPT: attempt}
+        while attempt <= ROBODOJO_MAX_LAYOUT_ATTEMPTS:
+            scene = {**trial.prepare_args[eval_keys.SCENE], ROBODOJO_LAYOUT_ATTEMPT: attempt}
             # The episode of an earlier trial says nothing about this one.
             adapter.unstable_attempts = None
             yield replace(trial, prepare_args={**trial.prepare_args, eval_keys.SCENE: scene})
@@ -131,12 +128,12 @@ def _robodojo_eval(
                     trial,
                     {
                         **params,
-                        robodojo_keys.LAYOUT_SET: layout_set,
-                        robodojo_keys.LAYOUT: layout,
+                        ROBODOJO_LAYOUT_SET: layout_set,
+                        ROBODOJO_LAYOUT: layout,
                         eval_keys.SEED: run_seed + layout,
                     },
                 )
-                for layout in _first_layouts(params[eval_keys.TASK], layout_set, count)
+                for layout in first_layouts(params[eval_keys.TASK], layout_set, count)
             ]
         return _with_reruns(number_trials(trials), adapter)
 

@@ -1,5 +1,5 @@
-"""The keys of a RoboDojo task record, of the trial params the eval config owns, of a reset token and its draw, of the
-privileged fields of an observation, the env's camera names, and the eval config of the robot.
+"""The keys of a RoboDojo task record and of the trial params it gives, of a reset token and its draw, of the privileged
+fields of an observation, the env's camera names, and the eval config of the robot.
 
 The env server runs in RoboDojo's own interpreter and cannot import positronic, so it reads this module as a
 top-level ``keys`` from its own directory. The eval config reads it as ``positronic.simulator.robodojo.keys``.
@@ -24,13 +24,8 @@ RECORD_CONTROL_DT = 'control_dt'
 STEP_LIMIT = 'robodojo.step_limit'
 EVAL_NUMS = 'robodojo.eval_nums'
 CONTROL_DT = 'robodojo.control_dt'
-# The trial params that the eval config owns: the layout set (0, 1 or 2) and the layout in that set.
-LAYOUT_SET = 'robodojo.layout_set'
-LAYOUT = 'robodojo.layout'
-# The attempt that an episode of the trial starts with (``DRAW_ATTEMPT``).
-LAYOUT_ATTEMPT = 'robodojo.layout_attempt'
 
-# The fields of a reset token.
+# The fields of a reset token: the task, and the layout set (0, 1 or 2).
 TOKEN_TASK = 'task'
 TOKEN_LAYOUT_SET = 'layout_set'
 # The fields of a reset draw: the layout in the layout set, and the seed of RoboDojo's random choices in the episode.

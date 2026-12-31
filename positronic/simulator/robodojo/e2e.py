@@ -13,6 +13,7 @@ import time
 from typing import Any
 
 import numpy as np
+from eval_vocabulary.episode import ROBODOJO_PROCESS_SCORE_MAX
 
 import pimm
 from positronic import geom, keys
@@ -67,7 +68,7 @@ def _check_privileged(obs: dict[str, Any]) -> None:
     checks = obs[robodojo_keys.CHECKS]
     assert counters <= checks.keys(), f'the reset gives the check counters {sorted(checks)}'
     score = float(obs[robodojo_keys.PROCESS_SCORE])
-    assert 0.0 <= score <= 100.0, f'the process score is {score}, outside [0, 100]'
+    assert 0.0 <= score <= ROBODOJO_PROCESS_SCORE_MAX, f'the process score is {score}, outside [0, 100]'
     print(f'  privileged: {len(poses)} object poses, checks {dict(checks)}, process score {score}')
 
 

@@ -55,19 +55,26 @@ def _returned_lists(function: ast.FunctionDef) -> list[ast.List]:
     return lists
 
 
-def _first_template(tree: ast.Module) -> str:
-    """The first text template of the task's ``gen_instruction``.
+# A general text of each task that builds its text from the layout, and so has no text of its own before a reset. The
+# reset frame of each task carries the text of its layout as ``goal``.
+_GENERAL_TEXTS = {
+    'classify_objects_by_language': 'Put each category of objects into its basket, then reset the robot arm.',
+    'pour_by_language': 'Pour the liquid from each bottle into its bowl, in order, then reset the robot arm.',
+    'stack_blocks_by_language': 'Stack the blocks in the order of their colors, then reset the robot arm.',
+}
 
-    A task that builds its text from the layout has no text before a reset, and gets ``''``. The reset frame of each
-    task carries the text that the reset draws as ``goal``.
-    """
+
+def _text_before_reset(tree: ast.Module, file: Path) -> str:
+    """The general text of a task in ``_GENERAL_TEXTS``, else the first text template of its ``gen_instruction``."""
+    if file.stem in _GENERAL_TEXTS:
+        return _GENERAL_TEXTS[file.stem]
     for function in ast.walk(tree):
         if isinstance(function, ast.FunctionDef) and function.name == 'gen_instruction':
             for template in _returned_lists(function):
                 if template.elts and isinstance(first := template.elts[0], ast.Constant):
-                    if isinstance(first.value, str):
+                    if isinstance(first.value, str) and first.value:
                         return first.value
-    return ''
+    raise ValueError(f'{file} states no text before a reset, and the catalog has no general text for it')
 
 
 def _dimensions(inventory: Path) -> dict[str, str]:
@@ -105,7 +112,7 @@ def _records(root: Path) -> list[dict[str, Any]]:
         eval_nums = (overrides.get(name) or {}).get(keys.RECORD_EVAL_NUMS, default_eval_nums)
         records.append({
             keys.RECORD_NAME: name,
-            protocol.TASK_INSTRUCTION: _first_template(tree),
+            protocol.TASK_INSTRUCTION: _text_before_reset(tree, file),
             keys.RECORD_STEP_LIMIT: _step_limit(tree, file),
             keys.RECORD_EVAL_NUMS: int(eval_nums),
             # A ``_random`` task is in the dimension of the task that its name extends.
