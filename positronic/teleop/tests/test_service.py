@@ -855,17 +855,26 @@ class _AsksForHelp(Policy):
             obs = yield Step(asked[0].to_commands() if asked else {}, obs[policy_keys.OBS.TIME_NS] + 10_000_000)
 
 
+def _go_silent(service: TeleopService) -> None:
+    """Make the silence limit of ``service`` short, and send no sample until the service sees the silence."""
+    service.silence_limit = 0.02
+    _until_true(lambda: not service.state().tracked)
+
+
 def test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide(socket_path, runtime):
     base = _AsksForHelp(APPROVE, TAKEOVER)
-    with TeleopService(ServedUnixSocket(socket_path), ready_limit=60.0, silence_limit=0.3, hold_sec=HOLD_SEC) as served:
+    silence_limit = 60.0
+    with TeleopService(ServedUnixSocket(socket_path), 60.0, silence_limit, HOLD_SEC) as served:
         with _Headset(served) as headset:
             with _press_in_ready_wait(served, headset, b=1.0):
                 run = start_policy(runtime, Dagger(base, _policy(socket_path)), offered=OBS)
             _drive_until(run, lambda _: APPROVE.reason in served.view_text().lines)
         # The headset is lost: no answer comes, and the rig holds.
+        _go_silent(served)
         held, end = _drive(run, 1.0)
         assert end is None and not base.results and not served.state().tracked
         assert all(step.outputs[CONTROL_SOURCE] == NO_SOURCE and not step.commands for step in held)
+        served.silence_limit = silence_limit
         with _Headset(served) as headset:
             headset.press(b=1.0)
             _drive_until(run, lambda _: TAKEOVER.reason in served.view_text().lines)
@@ -876,12 +885,6 @@ def test_a_person_answers_and_helps_on_the_headset_in_the_steps_of_the_guide(soc
             _drive_until(run, lambda _: len(base.results) == 2)
         assert base.results[1] == HelpResult(request=TAKEOVER, outcome=HelpOutcome.HANDED_BACK, n=2)
         run.close()
-
-
-def _go_silent(service: TeleopService) -> None:
-    """Make the silence limit of ``service`` short, and send no sample until the service sees the silence."""
-    service.silence_limit = 0.02
-    _until_true(lambda: not service.state().tracked)
 
 
 def test_control_that_went_off_in_a_silence_stays_off_until_a_and_the_view_and_the_log_name_the_cause(
@@ -2016,10 +2019,14 @@ def _gap_in_the_samples(pedal: _Headset) -> None:
 
 
 def _silence_over_the_limit(pedal: _Headset) -> None:
+    service = pedal._service
+    silence_limit = service.silence_limit
     pedal.sending = False
-    time.sleep(pedal._service.silence_limit + 0.15)
+    _go_silent(service)
     pedal.sending = True
     pedal.hold(a=1.0)
+    # The long limit again, because a pause of a loaded host over the short limit cancels a later press.
+    service.silence_limit = silence_limit
 
 
 def _press_before_a_gap(pedal: _Headset) -> None:
@@ -2039,10 +2046,8 @@ def test_a_gap_in_the_pedal_data_between_two_frames_stops_the_arm_until_a_new_pr
     socket_path: Path,
     runtime: Executor,
     gap: Callable[[_Headset], None],
-    monkeypatch: pytest.MonkeyPatch,
 ):
     """A press before the gap does not count after it."""
-    monkeypatch.setattr(leader_service, 'silence_limit', 0.3)
     left = keys.LEFT_ARM
     leaders[left].joints = FOLLOWER_JOINTS[left]
     with _pedal(leader_service) as pedal:
@@ -2147,6 +2152,7 @@ def _a_release_of_the_clutch(pedal: _Headset) -> None:
 
 def _a_silent_client(pedal: _Headset) -> None:
     """The client sends no frame request; the pedal stays held."""
+    pedal._service.silence_limit = 0.3
 
 
 @pytest.mark.parametrize('stop', [_a_release_of_the_clutch, _a_silent_client], ids=['release', 'silent_client'])
@@ -2156,9 +2162,7 @@ def test_a_leader_stops_its_travel_with_no_frame_request_on_a_release_or_a_silen
     socket_path: Path,
     runtime: Executor,
     stop: Callable[[_Headset], None],
-    monkeypatch: pytest.MonkeyPatch,
 ):
-    monkeypatch.setattr(leader_service, 'silence_limit', 0.3)
     left = keys.LEFT_ARM
     leaders[left].arrives = False
     with _pedal(leader_service) as pedal:
@@ -2504,13 +2508,8 @@ def test_a_leader_takeover_that_ends_after_its_first_frame_leaves_no_trial_to_re
     ids=['samples', 'counted_loss', 'silence'],
 )
 def test_a_gap_in_the_pedal_data_between_two_frames_ends_a_leader_takeover(
-    leader_service: TeleopService,
-    socket_path: Path,
-    runtime: Executor,
-    gap: Callable[[_Headset], None],
-    monkeypatch: pytest.MonkeyPatch,
+    leader_service: TeleopService, socket_path: Path, runtime: Executor, gap: Callable[[_Headset], None]
 ):
-    monkeypatch.setattr(leader_service, 'silence_limit', 0.3)
     with _pedal(leader_service) as pedal:
         run = _leader_takeover_run(leader_service, pedal, socket_path, runtime)
         gap(pedal)
