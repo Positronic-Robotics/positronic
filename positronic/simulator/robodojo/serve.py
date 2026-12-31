@@ -14,6 +14,7 @@ from typing import Any
 
 import isaac_compat
 import keys
+import memory_fault
 import telemetry
 from env.camera_manager.capture.render_sync import add_zero_delay_kit_args  # pyright: ignore[reportMissingImports]
 from isaaclab.app import AppLauncher  # pyright: ignore[reportMissingImports]
@@ -43,6 +44,7 @@ args.video = args.headless
 add_zero_delay_kit_args(args)
 isaac_compat.alias_tensor_api()
 simulation_app = AppLauncher(args).app
+memory_fault.exit_on_memory_fault()
 isaac_compat.restore_app_names()
 
 
