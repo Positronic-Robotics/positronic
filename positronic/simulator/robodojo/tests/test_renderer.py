@@ -6,14 +6,13 @@ from positronic.simulator.robodojo.renderer import wait_for_renderer
 
 
 class _App:
-    """An Isaac app and its USD context. Each update takes ``update_s``, and the renderer attaches ``starts_at``
-    seconds after the start, with its default ambient light."""
+    """An Isaac app and its USD context. Each update takes 1 s, and the renderer attaches ``starts_at`` seconds after
+    the start, with its default ambient light."""
 
-    def __init__(self, starts_at: float, update_s: float = 1.0):
+    def __init__(self, starts_at: float):
         self.now = 0.0
         self.ambient_light: float | None = None
         self._starts_at = starts_at
-        self._update_s = update_s
         self._engines: list[str] = []
         self._attach()
 
@@ -22,7 +21,7 @@ class _App:
             self._engines, self.ambient_light = ['rtx'], 0.0
 
     def update(self) -> None:
-        self.now += self._update_s
+        self.now += 1.0
         self._attach()
 
     def get_attached_hydra_engine_names(self) -> list[str]:
