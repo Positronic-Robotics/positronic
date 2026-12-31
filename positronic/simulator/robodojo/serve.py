@@ -17,6 +17,7 @@ import keys
 import telemetry
 from env.camera_manager.capture.render_sync import add_zero_delay_kit_args  # pyright: ignore[reportMissingImports]
 from isaaclab.app import AppLauncher  # pyright: ignore[reportMissingImports]
+from renderer import wait_for_renderer
 from robodojo_env import RobodojoEnv
 from server import DEFAULT_JOIN_DEADLINE, EnvServer
 
@@ -69,6 +70,7 @@ _policy_client.WsModelClient = _NoPolicyClient  # pyright: ignore[reportAttribut
 sys.modules[_POLICY_CLIENT_MODULE] = _policy_client
 
 # RoboDojo's modules need the running app.
+import omni.usd  # noqa: E402  # pyright: ignore[reportMissingImports]
 from env.global_configs import (  # noqa: E402  # pyright: ignore[reportMissingImports]
     BENCHMARK,
     ENV_CONFIG_PATH,
@@ -84,6 +86,9 @@ from utils.pipeline_utils import (  # noqa: E402  # pyright: ignore[reportMissin
     process_randomization,
     resolve_random_task_num_envs,
 )
+
+# The renderer's defaults must not replace the render settings of the first env.
+wait_for_renderer(simulation_app, omni.usd.get_context())
 
 
 def _config_file(*parts: str) -> Any:
