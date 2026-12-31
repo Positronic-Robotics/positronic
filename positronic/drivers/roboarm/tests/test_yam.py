@@ -259,6 +259,7 @@ class Site(Enum):
     STATE_EMIT = ('state', '_emit')
     GRIP_EMIT = ('grip', '_emit')
     SETPOINT_EMIT = ('setpoint', '_emit')
+    SENT_SPEED_SHARE_EMIT = ('sent_speed_share', '_emit')
     COMMANDS_READ = ('commands', 'read')
     TARGET_GRIP_READ = ('target_grip', 'read')
     IDLE_PARK_READ = ('idle_park_on', 'read')
