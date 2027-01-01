@@ -490,6 +490,7 @@ class _Arm(DriverRun[command.CommandType]):
         compensation: Compensation,
         gripper_force_cap_n: float | None,
         take_gripper_force_cap: Callable[[], float | None],
+        read_servo_speed_share: Callable[[], float],
         grasp_tuning: GraspTuning | None,
         stream: StreamTuning,
         motion: Motion,
@@ -537,9 +538,11 @@ class _Arm(DriverRun[command.CommandType]):
         self._obstacle_check = kinematics.obstacle_check(obstacles, base_pose, attachments) if obstacles.boxes else None
         self._follow: PoseFollow | None = None  # None while no stream of world poses runs
         self.servo_on = False  # whether a stream of world poses that starts runs on the servo
-        self.servo_speed_share = 0.0  # the share of the joint speed of the servo that the motors get
+        # Reads the share of the joint speed of the servo that the motors are to get
+        self._read_servo_speed_share = read_servo_speed_share
         self._speed_feed = SpeedFeed(vendor, self._MAX_CATCH_UP_S, clock.now)
         self._sent_speed_share = 0.0  # the share that the motors got with the setpoint; 0 where they got no speed
+        self._reported_speed_share: float | None = None  # the share that ``sent_speed_share_out`` sent last
         self._out_of_reach = LogEvery(logger, clock, self._LOG_EVERY_S)
         # The stream of the steps since the last send outside it: a move, a hold and a park end it at rest
         self._joint_stream: sk.GuardedStream | None = None
@@ -673,8 +676,8 @@ class _Arm(DriverRun[command.CommandType]):
     def publish(self, obs: dict[str, np.ndarray], status: RobotStatus | None = None) -> None:
         """Publish the measured state: ERROR after a failed move, else AVAILABLE, the setpoint once the chain received
         a command, the count of the commands that the other arm held where the arm shares its space, and the arm meta
-        when the gripper force cap changed. Each control step of each move publishes. In shutdown a failed publish is
-        logged, not raised. A shutdown that withholds readings publishes nothing."""
+        and the sent speed share when they changed. Each control step of each move publishes. In shutdown a failed
+        publish is logged, not raised. A shutdown that withholds readings publishes nothing."""
         if self._readings_withheld:
             return
         if status is None:
@@ -692,7 +695,9 @@ class _Arm(DriverRun[command.CommandType]):
             self.grip_out.emit(self.read_grip(obs))
             if self._setpoint is not None:
                 self.setpoint_out.emit(self._setpoint)
-                self.sent_speed_share_out.emit(self._sent_speed_share)
+                if self._sent_speed_share != self._reported_speed_share:
+                    self.sent_speed_share_out.emit(self._sent_speed_share)
+                    self._reported_speed_share = self._sent_speed_share
             if self._arm_to_arm is not None:
                 self.other_arm_bindings_out.emit(self._arm_to_arm.holds)
             if self._force_cap_n != self._reported_force_cap_n:
@@ -779,7 +784,8 @@ class _Arm(DriverRun[command.CommandType]):
         if not self._shutting_down:
             self._force_cap_n = self._take_gripper_force_cap()
         joints = self._guard_step(joints, open_width, bounds, aim)
-        self._sent_speed_share = self.servo_speed_share if from_servo and self._speed_feed.attached else 0.0
+        share = self._read_servo_speed_share() if from_servo else 0.0
+        self._sent_speed_share = share if self._speed_feed.attached else 0.0
         if not from_servo:
             self._speed_feed.stop()
         # The time of the send is read before the chain takes the command, as each step reads the time it covers
@@ -1843,7 +1849,8 @@ class Robot(ParkingArm):
         # The joints and the grip that the driver sent to the chain last, with each state it publishes: the joints
         # after IK, and the grip before the gripper force cap of the chain
         self.setpoint = pimm.ControlSystemEmitter[Setpoint](self)
-        # The share of the joint speed of the servo that the motors got with ``setpoint``: 0 where they got no speed
+        # The share of the joint speed of the servo that the motors got with ``setpoint``: 0 where they got no speed. It
+        # goes out with the first setpoint after the chain opens, and then when it changes
         self.sent_speed_share = pimm.ControlSystemEmitter[float](self)
         self.robot_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
         self.arm_meta = pimm.ControlSystemEmitter[dict[str, Any]](self)
@@ -1991,6 +1998,7 @@ class Robot(ParkingArm):
                 self._compensation,
                 self._gripper_force_cap_n,
                 self._take_gripper_force_cap,
+                lambda: checked_speed_share(self.servo_speed_share.value),
                 self._grasp_tuning,
                 self._stream,
                 self._motion,
@@ -2229,15 +2237,14 @@ class Robot(ParkingArm):
     def _take_request(
         self, arm: _Arm, fingers: Moves[float], serving: _Serving, clock: pimm.Clock
     ) -> tuple[pimm.calls.Call | command.CommandType | None, CommandReceipt | None, np.ndarray]:
-        """Read the grip, the next request, ``idle_park_on`` and the inputs of the servo, and return the request with
-        its receipt and the joints. A grip, a request or ``idle_park_on`` off stops an idle park."""
+        """Read the grip, the next request, ``idle_park_on`` and ``servo_on``, and return the request with its receipt
+        and the joints. A grip, a request or ``idle_park_on`` off stops an idle park."""
         asked = arm.moves.next_request()
         receipt = arm.moves.take()
         with self._answer_failed_setup(asked):
             grip = grip_setpoint(fingers, arm.read_grip(arm.observations()), clock.now())
             park_on = self.idle_park_on.value
             arm.servo_on = self.servo_on.value
-            arm.servo_speed_share = checked_speed_share(self.servo_speed_share.value)
             if serving.parking.stop_on_request(park_on, grip, asked, serving.idle, clock.now()) is ParkTick.STOPPED:
                 serving.goal, serving.grip_target = arm.hold_where_it_stopped()
             if grip is not None:
