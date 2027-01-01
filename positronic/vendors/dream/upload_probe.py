@@ -1,6 +1,7 @@
 """Time the frame path of one Dream-1 video sample at a given upload size, on this machine.
 
-Each sample carries one H.264 frame per camera. The probe measures local processing time and payload size.
+Each sample carries one H.264 frame per camera and one JPEG of the head camera at `dream.HEAD_UPLOAD_SIZE`. The probe
+measures local processing time and payload size.
 The DreamAPI prediction also blurs and JPEG-encodes the frames in its window.
 
 Usage
@@ -17,14 +18,16 @@ from typing import Any
 
 import configuronic as cfn
 import cv2
+import numpy as np
 from positronic_model_server.serialization import deserialise, serialise
 from shared.faceblur import FaceBlurrer
 
 from positronic import keys
 from positronic.gui.video_stream import AnnexBDecoder
-from positronic.policy.codecs import EncodeVideo, ResizeMode, TransformImages
+from positronic.policy.codecs import EncodeImages, EncodeVideo, ResizeMode, TransformImages
 from positronic.vendors import dream
 from positronic.vendors.dream import codecs, server
+from positronic.vendors.dream.stream import CAMERAS
 
 
 def _median_ms(step: Callable[[], Any], runs: int) -> tuple[float, Any]:
@@ -52,10 +55,18 @@ def probe(source: str, upload_width: int, upload_height: int, camera_width: int,
         raise ValueError(f'{path} is not an image')
     height = round(image.shape[0] * camera_width / image.shape[1])
     frame = cv2.cvtColor(cv2.resize(image, (camera_width, height)), cv2.COLOR_BGR2RGB)
-    obs = dict.fromkeys((keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE), frame)
-    bound = TransformImages(upload_width, upload_height, mode=ResizeMode.BOUND)
-    encode = EncodeVideo([[key] for key in obs], bitrate=video_bitrate, fps=dream.VIDEO_FPS)
-    decoders = {key: AnnexBDecoder() for key in obs}
+    videos, head = [[key] for key in CAMERAS], [[dream.HEAD_VIEW]]
+    obs = dict.fromkeys((*CAMERAS, dream.HEAD_VIEW), frame)
+    bound = TransformImages(upload_width, upload_height, mode=ResizeMode.BOUND, paths=videos) | TransformImages(
+        *dream.HEAD_UPLOAD_SIZE, mode=ResizeMode.BOUND, paths=head
+    )
+    encode = EncodeVideo(videos, bitrate=video_bitrate, fps=dream.VIDEO_FPS) | EncodeImages(head)
+    sent_sizes = {
+        dream.HEAD_VIEW: dream.HEAD_FRAME_SIZE,
+        keys.WRIST_LEFT_IMAGE: dream.FRAME_SIZE,
+        keys.WRIST_RIGHT_IMAGE: dream.FRAME_SIZE,
+    }
+    decoders = {key: AnnexBDecoder() for key in (keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)}
     blurrer = FaceBlurrer()
 
     resize_ms, bounded = _median_ms(lambda: bound.encode(obs), runs)
@@ -64,12 +75,17 @@ def probe(source: str, upload_width: int, upload_height: int, camera_width: int,
         started = time.perf_counter()
         packed = serialise(encode.encode(bounded))
         encoded = time.perf_counter()
-        received = {key: decoders[key].decode(value) for key, value in deserialise(packed).items()}
+        uploaded = deserialise(packed)
+        received = {key: decoder.decode(uploaded[key]) for key, decoder in decoders.items()}
+        received[dream.HEAD_VIEW] = np.asarray(uploaded[dream.HEAD_VIEW])
         decode_times.append((time.perf_counter() - encoded) * 1e3)
         encode_times.append((encoded - started) * 1e3)
         sizes.append(len(packed))
     cut_ms, cut = _median_ms(
-        lambda: [codecs.prepare_frame(view, crop_to_aspect=True) for view in received.values()], runs
+        lambda: [
+            codecs.prepare_frame(view, crop_to_aspect=True, size=sent_sizes[name]) for name, view in received.items()
+        ],
+        runs,
     )
 
     def scrub_all() -> None:
@@ -78,11 +94,12 @@ def probe(source: str, upload_width: int, upload_height: int, camera_width: int,
             cv2.imencode('.jpg', blurred, [cv2.IMWRITE_JPEG_QUALITY, server.JPEG_QUALITY])
 
     scrub_ms, _ = _median_ms(scrub_all, runs)
-    sent = next(iter(bounded.values())).shape[:2]
-    print(f'Upload size {upload_width}x{upload_height}: each frame goes as {sent[1]}x{sent[0]}')
+    sent, head_sent = bounded[keys.WRIST_LEFT_IMAGE].shape, bounded[dream.HEAD_VIEW].shape
+    print(f'Upload size {upload_width}x{upload_height}: each video frame goes as {sent[1]}x{sent[0]}')
+    print(f'The head view goes as {head_sent[1]}x{head_sent[0]}')
     print(f'Median bytes per upload: {statistics.median(sizes)}')
-    print(f'Rig resize: {resize_ms:.1f} ms, rig H.264: {statistics.median(encode_times):.1f} ms')
-    print(f'Server decode: {statistics.median(decode_times):.1f} ms, cut to {dream.FRAME_SIZE}: {cut_ms:.1f} ms')
+    print(f'Rig resize: {resize_ms:.1f} ms, rig H.264 and JPEG: {statistics.median(encode_times):.1f} ms')
+    print(f'Server decode: {statistics.median(decode_times):.1f} ms, cut to the sent sizes: {cut_ms:.1f} ms')
     print(f'Server face blur and JPEG of one sample: {scrub_ms:.1f} ms')
 
 

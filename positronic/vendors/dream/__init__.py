@@ -37,9 +37,20 @@ ROWS_AHEAD = 'rows_ahead'
 START_PREDICTION = 'dream.start_prediction'
 READ_PREDICTION = 'dream.read_prediction'
 PREDICTION_SECONDS = 'dream.prediction_seconds'
+# The observation field that holds the head camera image bounded to `HEAD_UPLOAD_SIZE`. The client stack of
+# `server.pipeline` makes it, and `codecs.DreamObservationCodec` reads it.
+HEAD_VIEW = 'dream.head_view'
 
 FPS = 20.0
 VIDEO_FPS = 5
+# The policy's view of each camera. DreamAPI scales a larger frame to it.
 FRAME_SIZE = (320, 176)
+# DreamAPI also plans on the head camera frame as sent, and refuses a smaller one.
+HEAD_FRAME_SIZE = (640, 360)
+# The size of the frame that the server sends for each station camera.
+SENT_FRAME_SIZES = {TOP_CAMERA: HEAD_FRAME_SIZE, LEFT_CAMERA: FRAME_SIZE, RIGHT_CAMERA: FRAME_SIZE}
 # A 4:3 to 16:9 view bounded to this square retains the full resolution of the model's centre crop.
 UPLOAD_SIZE = (FRAME_SIZE[0], FRAME_SIZE[0])
+# A 16:10 or 16:9 view bounded to this square keeps more than `HEAD_FRAME_SIZE` after the crop to the policy's aspect,
+# so the server scales it once, down.
+HEAD_UPLOAD_SIZE = (960, 960)
