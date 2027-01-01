@@ -99,7 +99,7 @@ def test_every_package_of_the_abc_environment_installs_at_one_pinned_version(spa
     assert '-c' in install, 'the ABC environment installs with no constraints'
     pins = _pins(Path(install[install.index('-c') + 1]))
     # ABC ships no lockfile, and its contact-rich tasks score differently on another MuJoCo.
-    named = [arg for arg in install[3:] if arg != '-c' and not arg.endswith('.txt')]
+    named = [arg for arg in install[3:] if not arg.startswith('-') and not arg.endswith('.txt')]
     for requirement in named:
         name = re.split('[<>=~!]', requirement)[0]
         assert name in pins, f'{name} has no pinned version'
