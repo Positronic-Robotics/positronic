@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 from packaging.requirements import Requirement
+from packaging.specifiers import SpecifierSet
 from packaging.version import Version
 
 from positronic.drivers.roboarm.standalone import motion_guard
@@ -45,8 +46,7 @@ def _requirements(path: Path) -> list[Requirement]:
 
 
 def test_the_overrides_keep_out_evdev_on_every_platform():
-    (evdev,) = _requirements(launcher._MOLMO_OVERRIDES)
-    assert evdev.name == 'evdev'
+    (evdev,) = (override for override in _requirements(launcher._MOLMO_OVERRIDES) if override.name == 'evdev')
     assert evdev.marker is not None
     for platform in ('linux', 'darwin'):
         assert not evdev.marker.evaluate({'sys_platform': platform})
@@ -56,6 +56,14 @@ def _constrained_version(name: str) -> Version:
     (pin,) = (requirement for requirement in _requirements(launcher._MOLMO_CONSTRAINTS) if requirement.name == name)
     (exact,) = pin.specifier
     return Version(exact.version)
+
+
+def test_the_overrides_and_the_constraints_pin_one_version_of_mujoco_and_of_its_warp_backend():
+    """``mujoco-warp`` fails at import on a MuJoCo of another version."""
+    pins = {pin.name: pin.specifier for pin in _requirements(launcher._MOLMO_OVERRIDES)}
+    version = _constrained_version('mujoco')
+    assert _constrained_version('mujoco-warp') == version
+    assert pins['mujoco'] == pins['mujoco-warp'] == SpecifierSet(f'=={version}')
 
 
 def _locked_version(name: str) -> Version:
