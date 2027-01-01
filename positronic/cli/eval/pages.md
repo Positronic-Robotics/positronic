@@ -50,7 +50,8 @@ episode 2 stack-the-cubes baseline no-result https://console.example/requests/5f
 ```
 
 - The outcome is `success`, `failure`, `timeout` or `safety` where the episode judges the policy. `error` is a fault of
-  the system. `discarded` is an episode with an invalid setup or task. `unlabeled` waits for its label.
+  the system. `discarded` is an episode that is left out of every result, for example because its setup was invalid or
+  the operator ended it early. `unlabeled` waits for its label.
 - `no-result` marks an episode that did not run, or whose attempt does not count.
 - `no episodes` is the answer for a simulator run that has no list of its episodes.
 - `--json` prints the answer of the platform. It also holds the link to each public replay.

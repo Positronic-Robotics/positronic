@@ -747,9 +747,10 @@ class SubmissionEpisode(BaseModel):
     """One episode of a run. `number` is its place from 1 in its `eval`, or in the rig plan, where `eval` is None.
 
     `outcome` is `success`, `failure`, `timeout` or `safety` where the episode judges the policy, `error` for a fault of
-    the system, `discarded` where its setup or its task was invalid, and `unlabeled` while it waits for its label. It is
-    None for an episode that did not run, or whose attempt does not count. A platform can add an outcome. `replay` is
-    the page of this one episode, and `console_url` is the address of the episode on the console.
+    the system, `discarded` where the episode is left out of every result, and `unlabeled` while it waits for its label.
+    An episode is left out, for example, where its setup was invalid or the operator ended it early. `outcome` is None
+    for an episode that did not run, or whose attempt does not count. A platform can add an outcome. `replay` is the
+    page of this one episode, and `console_url` is the address of the episode on the console.
     """
 
     eval: EvalRef | None = None
