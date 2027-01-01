@@ -20,7 +20,7 @@ parameter of its own: `motion`, `stream` and `obstacles`. The configs are in
 | --- | --- | --- |
 | `speed` | π rad/s on each joint | Caps the speed of each joint on each streamed target: a joint target, a followed Cartesian target, a posture turn and the servo. A streamed step that one joint would take too fast is scaled down on all joints, so the arm keeps its line in joint space. A step that an obstacle cuts slides along the obstacle with each joint within its own speed limit. A blocking move and a park move at the speed of their settle tuning (0.35 rad/s). |
 | `accel` | none (`inf`) on each joint | Caps the acceleration of each joint on each streamed step: a joint target, a followed Cartesian target, a posture turn and the servo. With no cap, a streamed step keeps the speed limit alone. |
-| `jerk` | 1000 rad/s³ on each joint | Caps the joint jerk of the servo. |
+| `jerk` | 1000 rad/s³ on each joint | Caps the joint jerk of the servo. In the tick after a side, an obstacle or the other arm changed a step, it caps only the growth of the acceleration. |
 
 ## Stream settings
 

@@ -2,9 +2,10 @@
 
 Each tick of the loop of the arm runs one ``Servo.step``. The step clamps the newest target to the reach of the arm and
 to a lead cap from the pose of the IK state. It takes one differential IK step (a mink QP) from the IK state toward that
-target, and samples a Ruckig plan from the state sent last toward the IK state. The IK moves the joints continuously,
-so the arm keeps the posture it starts in. ``ServoTuning.hold_after_s`` after the last target the IK stops, and the arm
-comes to rest on the IK state.
+target, and samples a Ruckig plan from the state sent last toward the IK state. After a step that the driver changed,
+it steps toward the straight joint line to the IK state instead. The IK moves the joints continuously, so the arm keeps
+the posture it starts in. ``ServoTuning.hold_after_s`` after the last target the IK stops, and the arm comes to rest on
+the IK state.
 
 The driver keeps its guards: ``step`` takes a guard of the joint goal, and ``record_sent`` gets the joints that the
 guards of the driver let through.
@@ -114,12 +115,13 @@ class ServoOutput:
 
 @dataclass(frozen=True)
 class _Sent:
-    """The output state that the arm was sent last, and when."""
+    """The output state that the arm was sent last, when, and whether the driver changed the step to it."""
 
     q: np.ndarray
     dq: np.ndarray
     ddq: np.ndarray
     at: float
+    changed: bool = False
 
 
 class Servo:
@@ -128,6 +130,8 @@ class Servo:
     _SOLVER = 'daqp'
     # A joint state part below this is zero: Ruckig finds no plan for some states of residues near 1e-14
     _TINY = 1e-9
+    # The float error of a step that the driver sends unchanged, in rad
+    _SEND_ROUNDING_RAD = 1e-7
     # The usual tick is the median of this many ticks, so fewer than half of them can be slow without a longer step
     _USUAL_TICK_OF = 15
 
@@ -282,12 +286,30 @@ class Servo:
         end_q = q + dq * t + ddq * t**2 / 2 + jerk * t**3 / 6 + end_dq * (dt - t)
         return end_q, end_dq, np.where(t < dt, 0.0, ddq + jerk * t)
 
+    def _line_step(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The state ``dt`` after ``sent`` on the way to the straight joint line to rest at ``goal``. One fraction of
+        the change to the joint speeds of that line keeps the acceleration limit of each joint, and an acceleration
+        grows by the jerk limit at most."""
+        motion, turn = self.arm.motion, goal - sent.q
+        far = np.maximum(np.abs(turn), self._TINY)
+        # The speed of each joint that still stops at the goal within the acceleration limit, and within the jerk limit
+        stops = np.minimum(2 * far / (dt + np.sqrt(dt**2 + 2 * far / motion.accel)), np.cbrt(motion.jerk * far**2))
+        change = turn * np.min(np.minimum(motion.speed, stops) / far) - sent.dq
+        most = np.minimum(motion.accel, np.abs(sent.ddq) + motion.jerk * dt) * dt
+        change *= min(1.0, float(np.min(most / np.maximum(np.abs(change), self._TINY))))
+        return sent.q + (sent.dq + change / 2) * dt, sent.dq + change, change / dt
+
     def _plan(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Sample at ``dt`` a Ruckig plan from ``sent`` to rest at ``goal``, braked inside the joint range."""
+        """The state ``dt`` after ``sent`` on the way to rest at ``goal``, braked inside the joint range: a sample of a
+        Ruckig plan, or a ``_line_step`` after a step that the driver changed. Ruckig plans each joint alone. At the
+        side of a box, joints that all speed up at their limits can push the hand only into the side, and a guard that
+        takes that part off each step leaves no motion along the side."""
         dq, ddq = (np.where(np.abs(x) < self._TINY, 0.0, x) for x in (sent.dq, sent.ddq))
         goal = np.where(np.abs(goal - sent.q) < self._TINY, sent.q, goal)
         if not (np.any(goal != sent.q) or np.any(dq) or np.any(ddq)):
             return sent.q, dq, ddq
+        if sent.changed:
+            return self._range_brake(sent, *self._line_step(sent, goal, dt), dt)
         inp = self._input
         inp.current_position, inp.current_velocity = sent.q.tolist(), dq.tolist()
         inp.current_acceleration = ddq.tolist()
@@ -378,4 +400,5 @@ class Servo:
         if now > sent.at and not out.stalled:
             self._ticks.append(now - sent.at)
             self._longest_step_s = self._next_longest_step_s(dq)
-        self._sent = _Sent(q.copy(), dq, ddq, now)
+        changed = not np.allclose(q, out.q, rtol=0.0, atol=self._SEND_ROUNDING_RAD)
+        self._sent = _Sent(q.copy(), dq, ddq, now, changed)

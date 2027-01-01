@@ -49,13 +49,17 @@ SPEED, ACCEL, JERK = np.pi, 12.0, 1000.0
 
 
 def _servo(
-    reach: Reach = REACH, joint_range: tuple[int, float, float] | None = None, arm: str = ARM, **tuning
+    reach: Reach = REACH,
+    joint_range: tuple[int, float, float] | None = None,
+    arm: str = ARM,
+    accel: float = ACCEL,
+    **tuning: float,
 ) -> Servo:
     """A servo of ``arm``, with ``joint_range`` as (joint index, lower, upper) in place of the range of one joint."""
     model = mj.MjModel.from_xml_string(arm)
     if joint_range is not None:
         model.jnt_range[joint_range[0]] = joint_range[1:]
-    motion = Motion(np.full(6, SPEED), np.full(6, ACCEL), np.full(6, JERK))
+    motion = Motion(np.full(6, SPEED), np.full(6, accel), np.full(6, JERK))
     return Servo(ServoModel(model, 'tool', motion, reach, TICK_S, STALL_AFTER_S), ServoTuning(**tuning))
 
 
@@ -586,6 +590,29 @@ def test_the_steps_of_a_driver_that_slows_a_joint_within_the_acceleration_limit_
     q = np.array(sent[1:])
     assert np.max(np.abs(np.diff(q[:, 1]))) > 0.5 * SPEED * TICK_S
     assert np.max(np.abs(np.diff(q, n=2, axis=0))) <= ACCEL * TICK_S**2 * (1 + 1e-6)
+
+
+def test_after_a_step_that_the_driver_changed_all_joints_turn_their_speed_by_one_fraction_toward_the_goal():
+    servo = _servo()
+    goal = START + np.array([0.0, 0.4, 0.1, 0.2, 0.0, 0.0])
+    _sent_from(servo, START, np.zeros(6), np.zeros(6), goal)
+    first = servo.step(TICK_S)
+    servo.record_sent(START, first, TICK_S)  # the driver holds the arm
+    out = servo.step(2 * TICK_S)
+    np.testing.assert_allclose((out.q - START) / np.max(out.q - START), (goal - START) / 0.4, atol=1e-9)
+    assert np.max(np.abs(out.ddq)) <= ACCEL * (1 + 1e-9)
+
+
+def test_with_no_acceleration_limit_the_jerk_limit_caps_the_growth_of_the_acceleration_after_a_changed_step():
+    servo = _servo(accel=np.inf)
+    goal = START + np.array([0.0, 0.4, 0.1, 0.2, 0.0, 0.0])
+    _sent_from(servo, START, np.zeros(6), np.zeros(6), goal)
+    accel = np.zeros(6)
+    for i in range(1, 11):
+        out = servo.step(i * TICK_S)
+        assert np.max(np.abs(out.ddq) - np.abs(accel)) <= JERK * TICK_S * (1 + 1e-9)
+        servo.record_sent(out.q + np.array([0, 1e-5, 0, 0, 0, 0]), out, i * TICK_S)
+        accel = out.ddq
 
 
 def test_a_servo_started_at_a_speed_brakes_from_it_within_the_motion_limits():

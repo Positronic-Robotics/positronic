@@ -782,6 +782,42 @@ def test_a_servo_that_slides_a_sagging_arm_along_the_desk_keeps_the_hand_over_th
     assert 0.0 <= height < 0.005
 
 
+@pytest.mark.parametrize('lag', [0.1, 0.3])
+@pytest.mark.parametrize('forward_to', [(0.17, 0.1), (0.17, 0.0)])
+def test_a_servo_whose_target_drops_under_the_desk_and_goes_on_along_it_keeps_the_hand_beside_the_target(
+    judge_model: MenagerieYam, lag: float, forward_to: tuple[float, float]
+):
+    start = np.radians([25.0, 60.0, 37.0, -18.0, 2.0, 0.0])  # the pads are 82 mm over the desk
+    kinematics = YamKinematics()
+    hand = harness.RIGHT_MOUNT * kinematics.fk(start)
+    drop_s, along_s = 0.2, 1.0
+
+    def target(t: float) -> geom.Transform3D:
+        """The hand ``t`` s after it starts to drop: the pads go to 35 mm under the desk, then ``forward_to``."""
+        x, y = np.clip((t - drop_s) / along_s, 0.0, 1.0) * np.array(forward_to)
+        down = -0.117 * np.clip(t / drop_s, 0.0, 1.0)
+        return geom.Transform3D(hand.translation + np.array([x, y, down]), hand.rotation)
+
+    steps = (
+        harness.Step(0.0, harness.Kind.JOINTS, command.JointPosition(start), grip=0.1),
+        *(
+            harness.Step(1.5 + t, harness.Kind.POSE, command.CartesianPosition(target(t)))
+            for t in np.arange(0.0, drop_s + along_s, 0.02).tolist()
+        ),
+    )
+    duration_s = 1.5 + drop_s + along_s
+    trace = harness.run_case(
+        harness.Case(0, steps, harness.Faults(lag=lag), duration_s), servo_on=True, **SLIDING_SERVO
+    )
+    at, joints = _streamed_joints(trace)
+    hands = [harness.RIGHT_MOUNT * kinematics.fk(q) for q in joints[at >= 1.5]]
+    targets = [target(t - 1.5) for t in at[at >= 1.5]]
+    off = [np.linalg.norm((h.translation - t.translation)[:2]) for h, t in zip(hands, targets, strict=True)]
+    assert max(off) < 0.03
+    assert max((h.rotation.inv * t.rotation).angle for h, t in zip(hands, targets, strict=True)) < np.radians(5.0)
+    assert not harness.sent_passes(trace, judge_model, (harness.DESK_TOP,))
+
+
 def test_the_state_reports_the_joint_goal_where_the_servo_rests_a_sagging_arm_at_the_desk():
     with pimm.World() as world:
         run = harness._Run(
