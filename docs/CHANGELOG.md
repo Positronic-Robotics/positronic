@@ -38,6 +38,7 @@
 
 - The `ora` vendor serves Ora, the bimanual YAM policy of Amazon FAR, through Ora's own model server ([#1826](https://github.com/Positronic-Robotics/positronic/pull/1826))
 - `docker/Dockerfile.serve-ora` builds a serving image of Ora for two YAM arms, with Ora's model server, its mixed-precision checkpoint and its drafter inside, so it starts with no network. It needs a Blackwell GPU
+- A websocket session keeps the timeouts of its sends on one thread. Before, each send with a timeout started a thread and waited for its end, which takes tens of milliseconds in a process with busy threads, such as a robot console
 
 ### Telemetry
 - `Runtime.record` was removed. Use `telemetry.append(name, value)` for timestamped samples under `policy.log.<name>` and `telemetry.set_static(name, value)` for the latest value under `inference.policy.<name>`. Recording works without profiling.

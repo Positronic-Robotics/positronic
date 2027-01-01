@@ -7,6 +7,8 @@ import ipaddress
 import json
 import socket
 import ssl
+import statistics
+import sys
 import tempfile
 import threading
 import time
@@ -979,3 +981,61 @@ def test_a_send_with_no_timeout_outlasts_the_timeout_of_an_earlier_send():
         connection.send(bytes(_BUFFER_FILLING_BYTES))
     finally:
         connection.close()
+
+
+def _upgrade_then_read(conn: socket.socket) -> None:
+    _answer_the_upgrade(conn)
+    while conn.recv(1 << 20):
+        pass
+
+
+def test_a_send_with_a_timeout_waits_for_a_busy_thread_no_longer_than_one_without():
+    stopped = threading.Event()
+
+    def spin() -> None:
+        while not stopped.is_set():
+            pass
+
+    def seconds_to_send(connection: wire.ClientConnection, timeout: float | None) -> float:
+        started = time.monotonic()
+        connection.send(b'observation', timeout=timeout)
+        return time.monotonic() - started
+
+    # The time that a thread waits for the GIL while another one computes.
+    gil_wait_s = 0.02
+    default_wait_s = sys.getswitchinterval()
+    busy = threading.Thread(target=spin, daemon=True)
+    try:
+        with _tcp_session(_upgrade_then_read) as connection:
+            sys.setswitchinterval(gil_wait_s)
+            busy.start()
+            pairs = [(seconds_to_send(connection, None), seconds_to_send(connection, _LONG_CLOSE_S)) for _ in range(21)]
+            stopped.set()
+            connection.close(timeout=_SHORT_CLOSE_S)
+    finally:
+        stopped.set()
+        sys.setswitchinterval(default_wait_s)
+    without_timeout_s, with_timeout_s = (statistics.median(times) for times in zip(*pairs, strict=True))
+    # Each write lets the busy thread run or not, by chance, so one wait is no difference between the two.
+    assert with_timeout_s - without_timeout_s < 1.5 * gil_wait_s
+
+
+def test_a_send_times_out_at_its_own_timeout_after_a_send_with_a_longer_one():
+    released = threading.Event()
+    try:
+        with _tcp_session(_upgrade_then_read_nothing(released)) as connection:
+            connection.send(b'observation', timeout=10 * _LONG_CLOSE_S)
+            started = time.monotonic()
+            with pytest.raises(TimeoutError):
+                connection.send(bytes(_BUFFER_FILLING_BYTES), timeout=_SEND_LIMIT_S)
+            assert time.monotonic() - started < _SEND_LIMIT_S + _CLOSE_SLACK_S
+    finally:
+        released.set()
+
+
+def test_a_connection_that_sends_nothing_after_a_timeout_stays_open_past_it():
+    with _tcp_session(_upgrade_then_read) as connection:
+        connection.send(b'observation', timeout=_SHORT_CLOSE_S)
+        time.sleep(2 * _SHORT_CLOSE_S)
+        connection.send(b'observation', timeout=_LONG_CLOSE_S)
+        connection.close(timeout=_SHORT_CLOSE_S)
