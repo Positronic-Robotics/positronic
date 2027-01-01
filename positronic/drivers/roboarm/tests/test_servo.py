@@ -43,19 +43,23 @@ ARM = """
 """
 REACH = Reach(center=np.array([0.0, 0.0, 0.1]), radius_m=0.5, wrist_offset=np.array([0, 0, 0.1]))
 TICK_S = 0.01
-STALL_AFTER_S = 0.04  # a tick later than this is a stall; a step covers one usual tick at most
+STALL_AFTER_S = 0.08  # a tick later than this is a stall; a step covers one usual tick at most
 START = np.array([0.0, 0.3, 0.5, 0.8, 0.0, 0.0])  # the tool points down
 SPEED, ACCEL, JERK = np.pi, 12.0, 1000.0
 
 
 def _servo(
-    reach: Reach = REACH, joint_range: tuple[int, float, float] | None = None, arm: str = ARM, **tuning
+    reach: Reach = REACH,
+    joint_range: tuple[int, float, float] | None = None,
+    arm: str = ARM,
+    accel: float = ACCEL,
+    **tuning: float,
 ) -> Servo:
     """A servo of ``arm``, with ``joint_range`` as (joint index, lower, upper) in place of the range of one joint."""
     model = mj.MjModel.from_xml_string(arm)
     if joint_range is not None:
         model.jnt_range[joint_range[0]] = joint_range[1:]
-    motion = Motion(np.full(6, SPEED), np.full(6, ACCEL), np.full(6, JERK))
+    motion = Motion(np.full(6, SPEED), np.full(6, accel), np.full(6, JERK))
     return Servo(ServoModel(model, 'tool', motion, reach, TICK_S, STALL_AFTER_S), ServoTuning(**tuning))
 
 
@@ -81,8 +85,7 @@ def test_a_joint_that_cannot_stop_inside_its_range_stops_at_its_limit_and_goes_o
     np.testing.assert_allclose(q[-1], goal, atol=1e-6)
 
 
-def test_a_state_at_rest_within_float_residues_of_the_goal_plans_no_move():
-    # A state that a sim run logged, on which Ruckig raised an error in its step 2
+def test_a_state_at_rest_within_float_residues_of_the_goal_rests_at_the_goal():
     goal = np.array([
         -0.4526975138825928,
         2.469191010641394,
@@ -112,82 +115,64 @@ def test_a_state_at_rest_within_float_residues_of_the_goal_plans_no_move():
     servo = _servo()
     _sent_from(servo, sent, speed, accel, goal)
     out = servo.step(TICK_S)
-    np.testing.assert_allclose(out.q, goal, atol=1e-12)
+    np.testing.assert_array_equal(out.q, goal)
     assert not np.any(out.dq)
 
 
-@dataclasses.dataclass(frozen=True)
-class _JointState:
-    q: np.ndarray
-    dq: np.ndarray
-    ddq: np.ndarray
-    goal: np.ndarray
+def _steps_to(servo: Servo, sent: np.ndarray, goal: np.ndarray, tick_s: float, seconds: float) -> list[ServoOutput]:
+    """Step ``servo`` for ``seconds`` from rest at ``sent``, with its IK state still at ``goal``, in a loop that runs on
+    ticks of ``tick_s``."""
+    for way in (np.zeros(6), goal - sent):  # the loop runs at its usual rate before the arm moves
+        _sent_from(servo, sent, np.zeros(6), np.zeros(6), sent + way)
+        outputs = []
+        for i in range(1, max(20, round(seconds / tick_s)) + 1):
+            outputs.append(servo.step(i * tick_s))
+            servo.record_sent(outputs[-1].q, outputs[-1], i * tick_s)
+    return outputs
 
 
-def _logged_no_plan_state() -> _JointState:
-    """A state that a sim run logged, on which Ruckig raised an error in its step 1."""
-    sent = np.array([
-        1.17678017149596,
-        1.780884460010227,
-        0.3447107476171261,
-        0.2763398163033198,
-        0.2905922613057707,
-        0.6456745240426831,
-    ])
-    goal = np.array([
-        1.176896542162543,
-        1.781000815113608,
-        0.3448271034591563,
-        0.2762234532951324,
-        0.2907086222940733,
-        0.6457926131211867,
-    ])
-    speed = np.array([
-        0.03934888270465176,
-        0.03934906966928686,
-        0.03934819052988954,
-        -0.03934906966928681,
-        0.03934843014436776,
-        0.0390668967469493,
-    ])
-    accel = np.array([
-        -8.870827504453748,
-        -8.871264294068329,
-        -8.871048712849845,
-        8.871264294068318,
-        -8.870972133982336,
-        -7.226670005602415,
-    ])
-    return _JointState(sent, speed, accel, goal)
+@pytest.mark.parametrize('accel', [ACCEL, 30.0, np.inf])
+@pytest.mark.parametrize('tick_s', [0.01, 0.016, 0.025, 0.035])
+def test_joints_far_from_a_still_goal_come_to_it_within_the_motion_limits_and_do_not_pass_it(
+    accel: float, tick_s: float
+):
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        way = rng.choice([0.001, 0.03, 0.3, 1.5], 6) * rng.uniform(-1.0, 1.0, 6)
+        outputs = _steps_to(_servo(accel=accel), START, START + way, tick_s, 2.0)
+        left = (START + way - np.array([o.q for o in outputs])) * np.sign(way)
+        assert np.min(left) > -1e-9, 'a joint passed its goal'
+        np.testing.assert_allclose(outputs[-1].q, START + way, atol=1e-12)
+        ddq = np.array([np.zeros(6)] + [o.ddq for o in outputs])
+        assert np.max(np.abs([o.dq for o in outputs])) <= SPEED * (1 + 1e-9)
+        assert np.max(np.abs(ddq)) <= accel * (1 + 1e-9)
+        assert np.max(np.abs(np.diff(ddq, axis=0))) <= JERK * tick_s * (1 + 1e-6)
 
 
-def _capped_no_plan_state() -> _JointState:
-    """Joint 1 in the last jerk phase of a stop from near the acceleration limit, with a speed 3e-6 rad/s over that
-    phase, and the goal where the phase ends: Ruckig raises an error in its step 1."""
-    q = START.copy()
-    accel = np.zeros(6)
-    accel[0] = -11.99
-    speed = np.zeros(6)
-    speed[0] = accel[0] ** 2 / (2 * JERK) + 3e-6
-    t = -accel[0] / JERK
-    goal = q.copy()
-    goal[0] += speed[0] * t + accel[0] * t**2 / 2 + JERK * t**3 / 6
-    return _JointState(q, speed, accel, goal)
+def test_joints_that_start_from_rest_move_along_the_straight_joint_line_to_their_goal():
+    way = np.array([0.4, 0.1, -0.02, 1.2, 0.0, -0.3])
+    outputs = _steps_to(_servo(), START, START + way, TICK_S, 2.0)
+    done = (np.array([o.q for o in outputs]) - START) @ way / (way @ way)
+    np.testing.assert_allclose([o.q for o in outputs], START + done[:, None] * way, atol=1e-9)
 
 
-@pytest.mark.parametrize('state', [_logged_no_plan_state(), _capped_no_plan_state()], ids=['logged', 'capped'])
-def test_a_state_that_ruckig_finds_no_plan_from_keeps_the_jerk_limit_and_comes_to_rest_at_the_goal(state: _JointState):
-    tick_s = 0.002
-    servo = _servo()
-    _sent_from(servo, state.q, state.dq, state.ddq, state.goal)
-    outputs = []
-    for i in range(1, 101):
-        outputs.append(servo.step(i * tick_s))
-        servo.record_sent(outputs[-1].q, outputs[-1], i * tick_s)
-    accels = [state.ddq, *(out.ddq for out in outputs)]
-    assert np.max(np.abs(np.diff(accels, axis=0))) <= JERK * tick_s * (1 + 1e-9)
-    np.testing.assert_allclose(outputs[-1].q, state.goal, atol=1e-9)
-    assert not np.any(outputs[-1].dq)
+@pytest.mark.parametrize('frequency', [20.0, 30.0])
+@pytest.mark.parametrize('tick_s', [0.01, 0.025])
+def test_a_near_goal_is_reached_as_a_critically_damped_system_of_the_follow_frequency(tick_s: float, frequency: float):
+    way = np.array([0.0, 0.001, 0.0, 0.0, 0.0, 0.0])  # no motion limit acts on so short a way
+    outputs = _steps_to(_servo(follow_rad_s=frequency), START, START + way, tick_s, 0.3)
+    phase = frequency * tick_s * np.arange(1, len(outputs) + 1)
+    gone = np.array([(o.q - START)[1] / way[1] for o in outputs])
+    np.testing.assert_allclose(gone, 1 - (1 + phase) * np.exp(-phase), atol=0.05)
+
+
+@pytest.mark.parametrize('accel', [ACCEL, 30.0])
+def test_a_joint_at_its_goal_on_its_limit_does_not_hold_the_other_joints(accel: float):
+    servo = _servo(joint_range=(3, -3.0, START[3]), accel=accel)
+    way = np.array([0.3, 0.0, -0.2, 0.0, 0.0, 0.0])
+    outputs = _steps_to(servo, START, START + way, TICK_S, 1.0)
+    np.testing.assert_allclose(outputs[-1].q, START + way, atol=1e-6)
+    assert all(o.q[3] == START[3] for o in outputs)
 
 
 def _stream(
@@ -359,17 +344,18 @@ def test_the_target_of_an_ik_step_that_turns_the_tool_about_a_wrist_on_the_reach
     assert (pose.rotation.inv * goal.rotation).angle <= servo.tuning.lead_rad + 1e-6
 
 
-def test_a_late_tick_steps_one_tick_of_the_plan_on_at_its_speed():
+@pytest.mark.parametrize('late_s', [0.035, 0.05, 0.079])
+def test_a_late_tick_steps_one_usual_tick_on_at_the_speed_of_the_arm(late_s: float):
     servo = _servo()
     target = _moved(servo, (0.0, 0.3, 0.0))
     moving = _stream(servo, target, 0.3)[-1]
     assert np.max(np.abs(moving.dq)) > 0.5, 'the arm was not at speed'
-    late = 0.335  # the tick comes 35 ms after the last send
+    late = 0.3 + late_s
     servo.aim(target, late)
     out = servo.step(late)
     assert abs(out.elapsed - TICK_S) < 1e-12 and not out.stalled
     assert np.max(np.abs(out.q - moving.q)) <= SPEED * TICK_S + 1e-12
-    assert np.max(np.abs(out.dq - moving.dq)) <= ACCEL * TICK_S + 1e-9, 'the plan did not go on at its speed'
+    assert np.max(np.abs(out.dq - moving.dq)) <= ACCEL * TICK_S + 1e-9, 'the arm did not go on at its speed'
 
 
 def _on_ticks(servo: Servo, target: geom.Transform3D, ticks: np.ndarray) -> list[ServoOutput]:
@@ -423,12 +409,13 @@ def test_a_loop_that_slows_down_while_the_arm_moves_keeps_the_acceleration_limit
     assert outputs[-1].elapsed == pytest.approx(slow_s, rel=0.01), 'the servo does not move in real time again'
 
 
-def test_a_tick_later_than_the_stall_time_plans_one_tick_again_from_rest_at_the_joints_sent():
+@pytest.mark.parametrize('late_s', [0.081, 0.2])
+def test_a_tick_later_than_the_stall_time_steps_one_tick_from_rest_at_the_joints_sent(late_s: float):
     servo = _servo()
     target = _moved(servo, (0.0, 0.3, 0.0))
     moving = _stream(servo, target, 0.3)[-1]
     assert np.max(np.abs(moving.dq)) > 0.5, 'the arm was not at speed'
-    late = 0.5  # the loop stalls for 200 ms
+    late = 0.3 + late_s
     servo.aim(target, late)
     out = servo.step(late)
     assert abs(out.elapsed - TICK_S) < 1e-12 and out.stalled
@@ -542,7 +529,7 @@ def test_a_guard_that_cuts_the_goal_brings_the_arm_to_rest_at_the_cut():
     assert np.max(np.abs(outputs[-1].dq)) < 1e-6
 
 
-def test_a_step_that_the_driver_held_back_starts_the_next_plan_from_the_joints_it_sent():
+def test_a_step_that_the_driver_held_back_starts_the_next_step_from_the_joints_it_sent():
     servo = _servo()
     target = _moved(servo, (0.0, 0.3, 0.0))
     outputs = _stream(servo, target, 0.2)
@@ -556,7 +543,7 @@ def test_a_step_that_the_driver_held_back_starts_the_next_plan_from_the_joints_i
     assert np.max(np.abs(after.q - held)) < 0.5 * ACCEL * TICK_S**2
 
 
-def test_a_driver_that_changes_each_step_by_a_hair_brings_the_arm_to_the_target_as_fast_as_the_servo_plans():
+def test_a_driver_that_changes_each_step_by_a_hair_brings_the_arm_to_the_target_as_fast_as_the_servo_alone():
     servo = _servo()
     target = _moved(servo, (0.10, 0.08, -0.05))
 
@@ -565,9 +552,9 @@ def test_a_driver_that_changes_each_step_by_a_hair_brings_the_arm_to_the_target_
         far = [bool(np.linalg.norm(servo.fk(o.q).translation - target.translation) >= 1e-3) for o in outputs]
         return len(far) - far[::-1].index(True)
 
-    planned = _stream(_servo(), target, 1.0)
+    alone = _stream(_servo(), target, 1.0)
     moved = _stream(_servo(), target, 1.0, driver=lambda now, q: q + 1e-9)
-    assert arrival(moved) <= arrival(planned) + 1
+    assert arrival(moved) <= arrival(alone) + 1
 
 
 def test_the_steps_of_a_driver_that_slows_a_joint_within_the_acceleration_limit_and_lets_it_go_keep_the_limit():

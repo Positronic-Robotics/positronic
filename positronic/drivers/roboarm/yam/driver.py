@@ -460,8 +460,10 @@ class _Arm(DriverRun[command.CommandType]):
     # The float error of a joint step that the guard passes whole
     _GUARD_ROUNDING_RAD = 1e-9
     # A step of a blocking move covers the real time since the last joints sent, up to this, so that a late tick keeps
-    # the speed of the move. A streamed step and a servo step after a longer gap start from rest
+    # the speed of the move. A streamed step after a longer gap starts from rest
     _MAX_CATCH_UP_S = 0.04
+    # A servo step after a longer gap starts from rest
+    _SERVO_STALL_S = 0.08
     # A streamed step covers the time since the last joints sent up to this: a late tick does not catch up. A tick sends
     # at the end of its work, so a step that caught up would land just after the send of a slow tick
     _MAX_STEP_S = 1 / _CONTROL_HZ
@@ -942,7 +944,7 @@ class _Arm(DriverRun[command.CommandType]):
 
     @functools.cached_property
     def _servo(self) -> Servo:
-        model = yam_servo_model(*self._joint_range, self._motion, 1 / _CONTROL_HZ, self._MAX_CATCH_UP_S)
+        model = yam_servo_model(*self._joint_range, self._motion, 1 / _CONTROL_HZ, self._SERVO_STALL_S)
         return Servo(model, self._stream.servo)
 
     def _servo_bounds(self, sent: np.ndarray, speeds: np.ndarray, elapsed: float) -> 'sk.StepBounds':
@@ -950,12 +952,12 @@ class _Arm(DriverRun[command.CommandType]):
         its speed and its acceleration limit."""
         import shared_kinematics as sk  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
-        limiter = sk.RateLimiter(self._rate_limits(self._motion.speed, self._motion.accel, self._MAX_CATCH_UP_S))
+        limiter = sk.RateLimiter(self._rate_limits(self._motion.speed, self._motion.accel, self._SERVO_STALL_S))
         return limiter.step_bounds(sent, speeds, elapsed)
 
     def _servo_kept(self, sent: np.ndarray, step: np.ndarray, bounds: 'sk.StepBounds', elapsed: float) -> np.ndarray:
         """The servo ``step`` from ``sent``, of ``elapsed`` s, inside ``bounds`` and kept clear of the obstacles as a
-        stream step is. The plan keeps the acceleration cap at each instant, but a mean speed over a short tick after a
+        stream step is. The servo keeps the acceleration cap at each instant, but a mean speed over a short tick after a
         long one can change by more than the cap allows."""
         step = np.clip(step, bounds.least, bounds.most)
         if self._obstacle_check is None:
@@ -977,7 +979,7 @@ class _Arm(DriverRun[command.CommandType]):
 
     def _servo_step(self, goal: geom.Transform3D, grip: float, receipt: CommandReceipt | None) -> None:
         """One tick of the servo toward the arm-base pose ``goal``. The guard cuts the joint goal of the servo, and the
-        obstacle check cuts the joints sent within the acceleration cap; the servo plans on from the joints sent. The
+        obstacle check cuts the joints sent within the acceleration cap; the servo goes on from the joints sent. The
         motors get the ``servo_speed_share`` of the speed that the servo has after those cuts."""
         servo, now = self._servo, self.clock.now()
         sent = cast(Setpoint, self._setpoint).q

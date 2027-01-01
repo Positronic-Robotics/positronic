@@ -1748,7 +1748,7 @@ def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faste
         rig.loop.close()
 
 
-@pytest.mark.parametrize('late_s', [0.03, 0.038])
+@pytest.mark.parametrize('late_s', [0.03, 0.038, 0.05, 0.079])
 def test_a_servo_step_after_a_late_tick_moves_each_joint_one_tick_at_most_within_the_caps(late_s: float):
     motion = dataclasses.replace(_accel_limited(30.0), speed=np.full(len(YAM_JOINT_NAMES), 2.0))
     rig = Rig(park_after_idle_s=60.0, motion=motion)
@@ -1930,9 +1930,23 @@ def test_a_servo_move_takes_as_long_in_a_loop_of_slow_ticks_as_in_a_loop_on_time
     assert _servo_settle_s(0.016) == pytest.approx(_servo_settle_s(0.01), rel=0.1)
 
 
-@pytest.mark.parametrize('stall_s', [0.05, 0.1])
-@STREAMS
-def test_a_capped_cartesian_move_starts_again_from_rest_after_a_stall_longer_than_its_catch_up(servo_on, stall_s):
+@pytest.mark.parametrize('tick_s', [0.016, 0.05, 0.07])
+def test_a_free_arm_gets_the_joints_of_the_servo_in_a_loop_of_slow_ticks(
+    tick_s: float, monkeypatch: pytest.MonkeyPatch
+):
+    cuts, record_sent = [], Servo.record_sent
+
+    def record(servo: Servo, q: np.ndarray, out: ServoOutput, now: float) -> None:
+        cuts.append(np.max(np.abs(q - out.q)))
+        record_sent(servo, q, out, now)
+
+    monkeypatch.setattr(Servo, 'record_sent', record)
+    _servo_settle_s(tick_s)
+    assert max(cuts) < 1e-9
+
+
+@pytest.mark.parametrize(('servo_on', 'stall_s'), [(False, 0.05), (False, 0.1), (True, 0.08), (True, 0.1)], ids=str)
+def test_a_capped_cartesian_move_starts_again_from_rest_after_a_stall(servo_on: bool, stall_s: float):
     accel = 12.0
     rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel))
     rig.servo_on.push(servo_on)

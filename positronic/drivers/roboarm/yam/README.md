@@ -20,7 +20,7 @@ parameter of its own: `motion`, `stream` and `obstacles`. The configs are in
 | --- | --- | --- |
 | `speed` | π rad/s on each joint | Caps the speed of each joint on each streamed target: a joint target, a followed Cartesian target, a posture turn and the servo. A streamed step that one joint would take too fast is scaled down on all joints, so the arm keeps its line in joint space. A step that an obstacle cuts slides along the obstacle with each joint within its own speed limit. A blocking move and a park move at the speed of their settle tuning (0.35 rad/s). |
 | `accel` | none (`inf`) on each joint | Caps the acceleration of each joint on each streamed step: a joint target, a followed Cartesian target, a posture turn and the servo. With no cap, a streamed step keeps the speed limit alone. |
-| `jerk` | 1000 rad/s³ on each joint | Caps the joint jerk of the servo. |
+| `jerk` | 1000 rad/s³ on each joint | Caps the joint jerk of the servo. A step that a side, an obstacle, the other arm or the end of a joint range holds back can pass it. |
 
 ## Stream settings
 
@@ -36,6 +36,13 @@ follow and the posture turn. The stream keeps this choice until the driver sends
 move, a hold or a park. So a run can switch the input between episodes, and each stream runs on one path. Each
 setpoint of the driver says whether the servo sent its joints. So an episode records the path of each stream in the
 `from_servo` signal of the setpoint of each arm, such as `robot_setpoint.from_servo`.
+
+The servo moves an IK state toward the target. The joints that it sends follow the IK state as a critically damped
+system. So a step of the target or a late tick bends the speed of the arm less, and the arm comes to a still target
+without passing it. `ServoTuning.follow_rad_s` is the natural frequency of that system: 30 rad/s by default. A joint
+trails a target that moves at a constant speed by 2 / `follow_rad_s` s, 67 ms, where no limit acts. A lower value moves
+the arm more smoothly and later. Each motion limit slows all joints by one factor. So the hand goes on along the desk
+where a side takes a part of each step. After a tick later than 80 ms, the servo starts again from rest.
 
 The `servo_speed_share` input, from 0 to 1, sets how much of the joint speed of the servo each motor gets with its
 target. At 0, the default, each motor gets the speed 0, so its damping brakes each move, and a moving joint trails its
