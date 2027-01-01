@@ -88,8 +88,9 @@ RUN git clone https://github.com/black-forest-labs/flux-action.git . \
  && git checkout "$FLUX_ACTION_REV" \
  && uv sync --locked --no-dev --python 3.12 --extra encoders
 # The video VAE imports NATTEN at load. Its wheel is built per torch and CUDA, so the lock carries none;
-# this suffix matches the torch above.
-RUN uv pip install --python .venv/bin/python 'natten==0.21.6+torch2100cu128' -f https://whl.natten.org/
+# this file matches the torch and the Python above.
+RUN uv pip install --python .venv/bin/python \
+      'natten @ https://github.com/SHI-Labs/NATTEN/releases/download/v0.21.6/natten-0.21.6%2Btorch2100cu128-cp312-cp312-linux_x86_64.whl#sha256=333cc930134481798625a5f9e0c4935c0f06ec0c428620f04f8702ccadeb7b36'
 
 # The server reads the policy package from the environment.
 ENV HF_HOME=/opt/hf-home \
