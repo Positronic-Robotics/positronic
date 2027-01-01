@@ -2,16 +2,15 @@
 
 Each tick of the loop of the arm runs one ``Servo.step``. The step clamps the newest target to the reach of the arm and
 to a lead cap from the pose of the IK state. It takes one differential IK step (a mink QP) from the IK state toward that
-target, and samples a Ruckig plan from the state sent last toward the IK state. The IK moves the joints continuously,
-so the arm keeps the posture it starts in. ``ServoTuning.hold_after_s`` after the last target the IK stops, and the arm
-comes to rest on the IK state.
+target, and the joints sent follow the IK state with critical damping within the motion limits. The IK moves the joints
+continuously, so the arm keeps the posture it starts in. ``ServoTuning.hold_after_s`` after the last target the IK
+stops, and the arm comes to rest on the IK state.
 
 The driver keeps its guards: ``step`` takes a guard of the joint goal, and ``record_sent`` gets the joints that the
 guards of the driver let through.
 """
 
 import enum
-import logging
 import math
 from collections import deque
 from collections.abc import Callable
@@ -20,13 +19,10 @@ from dataclasses import dataclass
 import mink
 import mujoco as mj
 import numpy as np
-import ruckig
 
 from positronic import geom
 
 from .motion import Motion
-
-logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -43,7 +39,7 @@ class Reach:
 class ServoModel:
     """What an arm adapter gives the servo. ``model`` has the arm joints only, in the order of the driver, each with the
     range that the driver sends. ``tick_s`` is the shortest tick of the loop of the driver. A tick later than
-    ``stall_after_s`` is a stall: the arm held the joints sent, so the plan starts again from rest there."""
+    ``stall_after_s`` is a stall: the arm held the joints sent, so the servo starts again from rest there."""
 
     model: mj.MjModel
     site: str
@@ -70,7 +66,7 @@ class ServoTuning:
     (the z axis of the site) weighs as ``turn_cost_m_per_rad`` m, and a tilt of the tool axis by 1 rad weighs as
     ``tilt_cost_m_per_rad`` m. So the IK gives up the turn about the tool axis first, then the tilt, then the point.
     The IK state moves a joint no faster than ``ik_speed_rad_s`` and keeps each joint ``limit_margin_rad`` inside its
-    range.
+    range. The joints sent follow the IK state as a critically damped system of the natural frequency ``follow_rad_s``.
     """
 
     lead_m: float = 0.02
@@ -85,6 +81,7 @@ class ServoTuning:
     # The IK state is near a singular pose where the smallest singular value of its Jacobian, weighted as in the IK,
     # is below this
     singular_m: float = 0.015
+    follow_rad_s: float = 30.0
 
 
 class Limit(enum.Flag):
@@ -100,8 +97,8 @@ class Limit(enum.Flag):
 
 @dataclass(frozen=True)
 class ServoOutput:
-    """The joints to send, their speed and acceleration, the joint goal, the limits of this tick, the time in s of the
-    plan that the step covers, and whether the step follows a stall, so that it starts from rest."""
+    """The joints to send, their speed and acceleration, the joint goal, the limits of this tick, the time in s that
+    the step covers, and whether the step follows a stall, so that it starts from rest."""
 
     q: np.ndarray
     dq: np.ndarray
@@ -126,8 +123,14 @@ class Servo:
     """Moves one arm toward a stream of arm-base poses, one tick at a time."""
 
     _SOLVER = 'daqp'
-    # A joint state part below this is zero: Ruckig finds no plan for some states of residues near 1e-14
+    # A gap in rad and a speed in rad/s below this are zero
     _TINY = 1e-9
+    # The joints come to a far goal at the speed that these shares of the acceleration and the jerk limit stop there.
+    # The rest of each limit is for the time in which the acceleration turns
+    _STOP_SHARE = 0.5
+    _STOP_JERK_SHARE = 0.2
+    # A longer step at one acceleration can take the joints past a still goal
+    _LONGEST_PART_S = 0.035
     # The usual tick is the median of this many ticks, so fewer than half of them can be slow without a longer step
     _USUAL_TICK_OF = 15
 
@@ -153,14 +156,6 @@ class Servo:
         self._site = model.site(arm.site).id
         self._jacobian = np.empty((6, model.nv))
         self._weights = np.concatenate([np.ones(3), self._turn_weights()])[:, None]
-        self._otg = ruckig.Ruckig(self._dofs)
-        self._input = ruckig.InputParameter(self._dofs)
-        self._input.max_velocity = arm.motion.speed.tolist()
-        self._input.max_acceleration = arm.motion.accel.tolist()
-        self._input.max_jerk = arm.motion.jerk.tolist()
-        self._input.target_velocity = [0.0] * self._dofs
-        self._input.target_acceleration = [0.0] * self._dofs
-        self._trajectory = ruckig.Trajectory(self._dofs)
         self._sent: _Sent | None = None  # None until the servo starts
         self._ticks = deque([arm.tick_s] * self._USUAL_TICK_OF, maxlen=self._USUAL_TICK_OF)  # the last ticks, in s
         self._longest_step_s = arm.tick_s
@@ -180,7 +175,7 @@ class Servo:
 
     @property
     def speed(self) -> np.ndarray:
-        """The joint speed of the plan at the joints sent last, after the guards of the driver cut the step."""
+        """The joint speed of the servo at the joints sent last, after the guards of the driver cut the step."""
         if self._sent is None:
             raise RuntimeError('the servo has not started')
         return self._sent.dq
@@ -251,9 +246,11 @@ class Servo:
     def _range_brake(
         self, sent: _Sent, q: np.ndarray, dq: np.ndarray, ddq: np.ndarray, dt: float
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Brake at the acceleration limit each joint that cannot stop inside its range, and stop a joint at its limit:
-        Ruckig Community takes no position limits."""
-        accel, lower, upper = self.arm.motion.accel, self.arm.lower, self.arm.upper
+        """Brake at the acceleration limit each joint that cannot stop inside its range, and stop a joint at its
+        limit."""
+        motion, lower, upper = self.arm.motion, self.arm.lower, self.arm.upper
+        # This much stops a joint at its speed limit in one step, so an arm with no acceleration limit brakes at it
+        accel = np.minimum(motion.accel, motion.speed / dt)
         stop_up = np.sqrt(2 * accel * np.maximum(upper - q, 0.0))
         stop_down = np.sqrt(2 * accel * np.maximum(q - lower, 0.0))
         over = (dq > stop_up) | (dq < -stop_down) | (q > upper) | (q < lower)
@@ -270,48 +267,42 @@ class Servo:
         braked_ddq = np.where(at_rest, 0.0, braking)
         return np.where(over, braked_q, q), np.where(over, braked_dq, dq), np.where(over, braked_ddq, ddq)
 
-    def _toward_zero_acceleration(
-        self, q: np.ndarray, dq: np.ndarray, ddq: np.ndarray, dt: float
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """The state ``dt`` after ``q``, ``dq`` and ``ddq``, with the acceleration of each joint moved toward zero at
-        the jerk limit."""
-        limit = self.arm.motion.jerk
-        jerk = -np.sign(ddq) * limit
-        t = np.minimum(np.abs(ddq) / limit, dt)
-        end_dq = dq + ddq * t + jerk * t**2 / 2
-        end_q = q + dq * t + ddq * t**2 / 2 + jerk * t**3 / 6 + end_dq * (dt - t)
-        return end_q, end_dq, np.where(t < dt, 0.0, ddq + jerk * t)
+    def _within(self, limit: np.ndarray, values: np.ndarray) -> np.ndarray:
+        """``values`` scaled by one factor, 1 at most, so that each joint keeps its ``limit``."""
+        return values * min(1.0, float(np.min(limit / np.maximum(np.abs(values), self._TINY))))
 
-    def _plan(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Sample at ``dt`` a Ruckig plan from ``sent`` to rest at ``goal``, braked inside the joint range."""
-        dq, ddq = (np.where(np.abs(x) < self._TINY, 0.0, x) for x in (sent.dq, sent.ddq))
-        goal = np.where(np.abs(goal - sent.q) < self._TINY, sent.q, goal)
-        if not (np.any(goal != sent.q) or np.any(dq) or np.any(ddq)):
-            return sent.q, dq, ddq
-        inp = self._input
-        inp.current_position, inp.current_velocity = sent.q.tolist(), dq.tolist()
-        inp.current_acceleration = ddq.tolist()
-        inp.target_position = goal.tolist()
-        try:
-            result = self._otg.calculate(inp, self._trajectory)
-        except ruckig.RuckigError as error:
-            # Ruckig Community finds no plan from some valid states with an acceleration, near the end of a stop.
-            # The move toward zero acceleration keeps the motion limits, and the next tick plans again.
-            if not np.any(ddq):
-                raise
-            logger.error(
-                'Ruckig found no plan from the joints %s at the speed %s and the acceleration %s (%s); the '
-                'acceleration moves toward zero at the jerk limit',
-                sent.q,
-                dq,
-                ddq,
-                error,
-            )
-            return self._range_brake(sent, *self._toward_zero_acceleration(sent.q, dq, ddq, dt), dt)
-        if result not in (ruckig.Result.Working, ruckig.Result.Finished):
-            raise RuntimeError(f'Ruckig found no plan: {result}')
-        q, dq, ddq = (np.asarray(v, dtype=np.float64) for v in self._trajectory.at_time(dt))
-        return self._range_brake(sent, q, dq, ddq, dt)
+    def _follow_part(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The state ``dt`` after ``sent``, at a constant acceleration, of joints that follow ``goal`` with critical
+        damping, within the motion limits, braked inside the joint range. Each limit scales all joints by one factor, so
+        a step from rest keeps to the straight joint line to the goal, which the guard of the goal passed. The
+        speed limit goes before the jerk limit."""
+        motion, gap = self.arm.motion, goal - sent.q
+        if max(np.max(np.abs(gap)), np.max(np.abs(sent.dq))) < self._TINY:
+            return goal, np.zeros(self._dofs), np.zeros(self._dofs)
+        # With these two gains, the steps move the gap as a discrete system with a double pole at ``pole``
+        pole = math.exp(-self.tuning.follow_rad_s * dt)
+        speed_gain, accel_gain = 2 * (1 - pole) / ((3 + pole) * dt), (1 - pole) * (3 + pole) / (2 * dt)
+        # A joint at its goal gets a limit above 0 here, as a limit of 0 would stop all joints
+        far = np.maximum(np.abs(gap), self._TINY)
+        stops = np.minimum(
+            np.sqrt(2 * self._STOP_SHARE * motion.accel * far), np.cbrt(self._STOP_JERK_SHARE * motion.jerk * far**2)
+        )
+        change = self._within(np.minimum(stops, motion.speed), gap * speed_gain) - sent.dq
+        # The acceleration ends within the jerk limit as the joints reach the speed
+        ends = np.sqrt(2 * self._STOP_SHARE * motion.jerk * np.maximum(np.abs(change), self._TINY))
+        wanted = self._within(np.minimum(motion.accel, ends), change * accel_gain)
+        ddq = sent.ddq + self._within(motion.jerk * dt, wanted - sent.ddq)
+        dq = np.clip(sent.dq + ddq * dt, -motion.speed, motion.speed)
+        return self._range_brake(sent, sent.q + (sent.dq + dq) / 2 * dt, dq, (dq - sent.dq) / dt, dt)
+
+    def _follow(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The state ``dt`` after ``sent`` of joints that follow ``goal``, in equal parts of ``_LONGEST_PART_S`` at
+        most."""
+        parts = math.ceil(dt / self._LONGEST_PART_S)
+        state = sent
+        for _ in range(parts):
+            state = _Sent(*self._follow_part(state, goal, dt / parts), sent.at)
+        return state.q, state.dq, state.ddq
 
     def step(self, now: float, guard: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None) -> ServoOutput:
         """One tick: the joints to send now. ``guard`` takes the joints sent last and the joint goal, and gives the
@@ -332,7 +323,7 @@ class Servo:
             target, limits = self._clamped(self._target, self.fk(self._ik))
             limits |= self._ik_step(target, dt)
         goal = self._ik if guard is None else guard(sent.q, self._ik)
-        q, dq, ddq = self._plan(sent, goal, dt) if dt > 0 else (sent.q, sent.dq, sent.ddq)
+        q, dq, ddq = self._follow(sent, goal, dt) if dt > 0 else (sent.q, sent.dq, sent.ddq)
         return ServoOutput(q, dq, ddq, goal, limits, dt, stalled)
 
     def _state_at(
@@ -356,8 +347,8 @@ class Servo:
         """The longest step that keeps the acceleration limit after a step at the joint speeds ``dq``, up to the usual
         tick.
 
-        In ticks of ``usual`` s, a step of ``u`` s of the plan at the speed v moves the arm at the speed v * u / usual.
-        When ``u`` grows to ``u2``, that speed changes by v * (u2 - u) / usual, and by the acceleration of the plan
+        In ticks of ``usual`` s, a step of ``u`` s at the joint speed v moves the arm at the speed v * u / usual.
+        When ``u`` grows to ``u2``, that speed changes by v * (u2 - u) / usual, and by the acceleration of the joint
         times u2**2 / usual at most. The sum stays within the limit times ``usual`` for u2**2 + k * u2 <= usual**2 +
         k * u, where k is v over the acceleration limit."""
         usual = max(self.arm.tick_s, float(np.median(self._ticks)))
