@@ -1338,6 +1338,10 @@ def test_a_page_with_more_behind_it_carries_the_key_the_next_one_starts_from():
     assert SubmissionArtifactsQuery(id=SUB, after=page.next).after == EPISODE_KEY
 
 
+def test_a_page_of_a_platform_that_sends_no_complete_is_of_a_run_that_ended():
+    assert ArtifactListResponse.model_validate({'artifacts': [], 'next': None}).complete
+
+
 def test_a_submission_with_no_artifacts_reads_as_an_empty_page():
     assert ArtifactListResponse().artifacts == []
 

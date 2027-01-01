@@ -685,7 +685,9 @@ client calls it with `list_artifacts`, and `positronic eval download` downloads 
   reads it as a dataset, the same as one a local `positronic eval run` writes
   ([Evaluation](evaluation.md)). The eval's privileged ground-truth is stripped from it.
 - A finished rig plan lists here too, for the account that filed it. Its episodes are under the
-  prefix that its `artifacts.result` names ([Eval plans](../client/README.md#eval-plans)).
+  prefix that its `artifacts.result` names ([Eval plans](../client/README.md#eval-plans)). A rig plan that
+  runs lists its recordings so far with `partial=true`
+  ([usage](../positronic/cli/eval/download.md#download-a-rig-plan-that-runs)).
 
 ### The time of each call
 
