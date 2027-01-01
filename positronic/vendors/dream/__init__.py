@@ -27,8 +27,8 @@ STATION_ROBOT = {
 # The reply fields: per arm, rows of 6 joints and then the gripper opening, 0 closed to 1 open.
 CHUNKS = {keys.LEFT_ARM: 'q_l_chunk', keys.RIGHT_ARM: 'q_r_chunk'}
 
-# The fields of the request that the codec builds for `server.py`: the observation that DreamAPI reads, and the frame
-# window of each camera, oldest frame first.
+# The fields of the request that the model input builds for `server.py`: the observation that DreamAPI reads, and the
+# frame window of each camera, oldest frame first.
 OBSERVATION = 'observation'
 FRAMES = 'frames'
 # The field of that request that holds how many rows of its current chunk the client plays after the observation. The

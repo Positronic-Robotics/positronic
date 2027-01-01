@@ -30,6 +30,7 @@ from positronic.drivers.roboarm.models import (
 from positronic.offboard import server_utils
 from positronic.offboard.client import InferenceClient
 from positronic.offboard.tests.conftest import StartServer
+from positronic.offboard.tests.deployment_snapshot import check_snapshots, snapshot, textured_frame
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ACTION
 from positronic.policy.spec import from_spec
@@ -305,3 +306,28 @@ def test_a_subprocess_that_starts_slower_than_300_s_still_serves(monkeypatch):
 def test_a_subprocess_that_does_not_start_within_the_published_deadline_fails(monkeypatch):
     with pytest.raises(RuntimeError, match='did not become ready'):
         _start_ready_after(monkeypatch, WARMUP_DEADLINE_S + 10.0)
+
+
+def test_the_libero_command_and_its_session_queries_keep_the_model_input_the_commands_and_the_metadata():
+    rng = np.random.default_rng(0)
+    cameras = (keys.EXTERIOR_IMAGE, keys.EXTERIOR_IMAGE_2, keys.WRIST_IMAGE, keys.WRIST_LEFT_IMAGE)
+    obs = {
+        keys.EE_POSE: np.concatenate([rng.uniform(-1, 1, 3), geom.Rotation.from_euler([0.3, -2.0, 1.1]).as_quat]),
+        keys.GRIP: rng.uniform(),
+        keys.JOINTS: np.zeros(7),
+        **{name: textured_frame(26, 41, seed) for seed, name in enumerate(cameras)},
+        keys.TASK: 'open the drawer',
+    }
+    without_task = {name: value for name, value in obs.items() if name != keys.TASK}
+    output = [{ACTION: rng.uniform(-1, 1, 7)} for _ in range(2)]
+    pipeline = COMMANDS['libero'].kwargs['pipeline']
+    query = {'codec.obs.exterior_camera': keys.EXTERIOR_IMAGE_2, 'codec.obs.wrist_camera': keys.WRIST_LEFT_IMAGE}
+
+    check_snapshots(
+        Path(__file__).with_name('deployments.json'),
+        {
+            'libero': snapshot(pipeline.instantiate(), obs, output),
+            'no_task': snapshot(pipeline.instantiate(), without_task, output),
+            'other_cameras': snapshot(pipeline.override_data(**query).instantiate(), obs, output),
+        },
+    )

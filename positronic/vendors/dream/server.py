@@ -535,8 +535,9 @@ def pipeline(crop_to_aspect: bool, max_lead_s: float, video_bitrate: int) -> Pol
     local = Sequential(
         TrajectoryPlayer(replan_on_error=True), Periodic(dream.VIDEO_FPS), DreamStream(video_bitrate, max_lead_s)
     )
-    codec = codecs.yam_bimanual.override(crop_to_aspect=crop_to_aspect).instantiate()
-    return PolicyDeployment(local, codec, compress_images=False)
+    return PolicyDeployment(
+        local, codecs.yam_bimanual(), compress_images=False, model_input=codecs.DreamModelInput(crop_to_aspect)
+    )
 
 
 COMMANDS = {'yam_bimanual': serve.override(model=dream_model, pipeline=pipeline)}

@@ -89,7 +89,8 @@ def _error_text(error: Exception) -> str:
 
 
 class PolicyServer:
-    """Serve one model through a policy deployment: a declared client processor stack and a server codec.
+    """Serve one model through a policy deployment: a declared client processor stack, and a codec and a model
+    input that run on the server.
 
     ``build_model`` runs once, when ``serve`` starts, and its model serves every session. It returns the model
     warmed, with ``server_utils.warmup``: a client reads any keepalive answer as ready. A config-launched
@@ -250,8 +251,9 @@ class PolicyServer:
             calls = ThreadPoolExecutor(max_workers=1, thread_name_prefix=f'session-{session_id[:8]}')
             infer = partial(model, session_id=session_id)
             infer = telemetry.traced(protocol.MODEL_CALL)(infer)
-            if pipeline.codec is not None:
-                infer = pipeline.codec.wrap(infer)
+            server_codec = pipeline.server_codec
+            if server_codec is not None:
+                infer = server_codec.wrap(infer)
             try:
                 await conn.send(
                     serialise({
@@ -418,7 +420,7 @@ def serve(
     commands are configs of this.
 
     ``model`` names the one checkpoint the server loads: ``--model.checkpoints_dir=...`` for LeRobot and
-    OpenPI, ``--model.model_source=...`` for GR00T. ``pipeline`` is the rig-side stack and the server codec.
+    OpenPI, ``--model.model_source=...`` for GR00T. ``pipeline`` is the rig-side stack, the codec and the model input.
 
     Each wire carries the address it binds, and this binds what it is given::
 

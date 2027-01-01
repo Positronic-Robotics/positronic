@@ -228,7 +228,7 @@ def pipeline(crop: str, schedule: str, prompts: str, sim_prefix: bool) -> Policy
     """The views cropped by the set `crop` of `codecs.CROPS`, played by the client as `schedule` of `SCHEDULES`, with
     the prompt set `prompts` of `codecs.PROMPTS`. The sim prompts carry the sim prompt prefix when `sim_prefix`; the
     real prompts never carry it. A session sets each one in its URL query. The client shrinks each view to fit ABC's
-    view size, or twice that size for a cropped view, and the codec runs on this server."""
+    view size, or twice that size for a cropped view, and this server cuts and pads it."""
     # The session query gives strings; each becomes its enum here.
     try:
         crop_set = codecs.Crop(crop)
@@ -249,15 +249,15 @@ def pipeline(crop: str, schedule: str, prompts: str, sim_prefix: bool) -> Policy
     if not isinstance(sim_prefix, bool):
         raise ValueError(f'sim_prefix must be true or false, got {sim_prefix!r}')
     plan = SCHEDULES[schedule_name]
-    codec = codecs.multitask_200k.override(
-        crops=codecs.CROPS[crop_set],
-        prompts=codecs.PROMPTS[prompt_set],
-        prompt_prefix=codecs.SIM_PROMPT_PREFIX if sim_prefix and prompt_set is codecs.Prompts.SIM else '',
-        action_prefix=plan.action_prefix(),
-    ).instantiate()
     upload_size = CROPPED_UPLOAD_SIZE if codecs.CROPS[crop_set] else codecs.VIEW_SIZE
     return PolicyDeployment(
-        Sequential(plan.client_schedule(), TransformImages(*upload_size, mode=ResizeMode.BOUND)), codec
+        Sequential(plan.client_schedule(), TransformImages(*upload_size, mode=ResizeMode.BOUND)),
+        codecs.multitask_200k(crops=codecs.CROPS[crop_set]),
+        model_input=codecs.AbcModelInput(
+            codecs.PROMPTS[prompt_set],
+            codecs.SIM_PROMPT_PREFIX if sim_prefix and prompt_set is codecs.Prompts.SIM else '',
+            plan.action_prefix(),
+        ),
     )
 
 

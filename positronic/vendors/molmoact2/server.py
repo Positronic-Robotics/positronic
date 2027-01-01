@@ -48,6 +48,7 @@ def pipeline(codec: Codec, fps: float = 15.0, horizon_sec: float | None = None, 
         ),
         codec,
         compress_images=compress_images,
+        model_input=molmoact2_codecs.MolmoAct2ModelInput(),
     )
 
 

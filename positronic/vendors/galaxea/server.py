@@ -148,9 +148,10 @@ class GalaxeaModel(Model):
 
 
 def _warm_observation() -> dict[str, Any]:
-    """A request as ``codecs.droid`` encodes one: black views, the arm at zero, the gripper open."""
+    """A request as the deployment makes one: black views, the arm at zero, the gripper open."""
     view = np.zeros((224, 224, 3), dtype=np.uint8)
-    return codecs.droid().encode({
+    settings = codecs.DroidSettings()
+    return (codecs.droid(settings=settings) | codecs.GalaxeaModelInput(settings.fps)).encode({
         keys.EXTERIOR_IMAGE: view,
         keys.WRIST_IMAGE: view,
         keys.JOINTS: np.zeros(protocol.RIGHT_ARM_WIDTH),
@@ -190,15 +191,17 @@ def galaxea_model(
     return model
 
 
-@cfn.config(codec=cfn.Config(codecs.DroidCodec))
-def pipeline(codec: codecs.DroidCodec, execution_steps: int = 16):
+@cfn.config(codec=cfn.Config(codecs.DroidSettings))
+# rules-allow: misleading-name — the name is the public path of the session parameters `codec.*`
+def pipeline(codec: codecs.DroidSettings, execution_steps: int = 16):
     return PolicyDeployment(
         Sequential(
             TrajectoryPlayer(replan_on_error=True),
             ChunkedSchedule(codec.fps, execution_steps / codec.fps),
             TransformImages(640, 640, mode=ResizeMode.BOUND),
         ),
-        codecs.droid(codec=codec),
+        codecs.droid(settings=codec),
+        model_input=codecs.GalaxeaModelInput(codec.fps),
     )
 
 

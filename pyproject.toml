@@ -77,6 +77,7 @@ positronic-inference="positronic.inference:_internal_main"
 
 
 [project.entry-points."positronic.policy.components"]
+dream_prediction_seconds = "positronic.vendors.dream.stream:PredictionSeconds"
 dream_stream = "positronic.vendors.dream.stream:DreamStream"
 teleop_help_fields = "positronic.teleop.protocol:HelpFields"
 

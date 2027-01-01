@@ -256,8 +256,14 @@ def openpi_model(
 # ``ee_frame`` takes no default: a wrong frame does not error, it just puts the arm somewhere else, so a
 # deployment states the frame of the checkpoint it binds.
 @cfn.config(codec=codecs.ee)
-def pipeline(codec: Codec, ee_frame: EEFrame | None, fps: float = 15.0, horizon_sec: float | None = None):
-    """The OpenPI serving pipeline: rig-side chunk scheduling and the server-side codec.
+def pipeline(
+    codec: Codec,
+    ee_frame: EEFrame | None,
+    fps: float = 15.0,
+    horizon_sec: float | None = None,
+    model_input: Codec | None = None,
+):
+    """The OpenPI serving pipeline: rig-side chunk scheduling, the codec, and the format of a checkpoint that needs one.
 
     ``ee_frame`` is the frame this checkpoint's poses live in (``cfg.codecs.gripper_frame`` for a checkpoint
     trained on poses at ``GRIPPER_SITE``); ``None`` for one that speaks joints only.
@@ -270,7 +276,7 @@ def pipeline(codec: Codec, ee_frame: EEFrame | None, fps: float = 15.0, horizon_
     if ee_frame is not None:
         # Outermost, so everything downstream — the wire, the server's codec — sees poses already in ``ee_frame``.
         local = Sequential(ChangeEEFrame(ee_frame), local)
-    return PolicyDeployment(local, codec)
+    return PolicyDeployment(local, codec, model_input=model_input)
 
 
 # These bind no checkpoint, so they state no frame: whoever binds one passes ``--pipeline.ee_frame`` with it.
@@ -285,7 +291,9 @@ ee_flip_grip = pipeline.override(**{'codec.flip_grip': True})
 joints_traj = pipeline.override(codec=codecs.joints_traj, ee_frame=None)
 droid_pipe = pipeline.override(codec=codecs.droid, ee_frame=None, horizon_sec=8 / 15)
 droid_jointpos_pipe = pipeline.override(codec=codecs.droid_jointpos, ee_frame=None)
-libero_pipe = pipeline.override(codec=codecs.libero, fps=20.0, horizon_sec=0.25)
+libero_pipe = pipeline.override(
+    codec=codecs.libero, model_input=cfn.Config(codecs.LiberoModelInput), fps=20.0, horizon_sec=0.25
+)
 
 
 # Every pipeline is a subcommand, and so is every deployment — a pipeline and the checkpoint it pairs with.

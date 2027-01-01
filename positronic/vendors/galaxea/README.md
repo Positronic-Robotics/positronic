@@ -17,7 +17,9 @@ repeats nor reorders steps. The checkpoint determines the prediction length. The
 is the cadence Galaxea's own server serves per inference. GPU and real-robot
 evaluation are required to establish performance on a particular rig.
 
-The server-side [codec](codecs.py) handles all embodiment conversion:
+The codec `droid` selects the observation fields, converts the grip and makes the robot commands. The model input
+`GalaxeaModelInput` makes the G0.5 request and checks the prediction. Both are in [codecs.py](codecs.py) and run on the
+server:
 
 | Direction | Conversion |
 | --- | --- |
@@ -25,8 +27,7 @@ The server-side [codec](codecs.py) handles all embodiment conversion:
 | Gripper state | Positronic `0=open, 1=closed` → Galaxea `1=open, 0=closed`, using `FlipGrip` (`1 - grip`) |
 | Arm action | Absolute joint targets in radians → `JointPosition` with DROID impedance gains |
 | Gripper action | Galaxea `1=open, 0=closed` → Positronic `0=open, 1=closed`, using `FlipGrip` on `clip(predicted_grip, 0, 1)` |
-| Missing gripper prediction | Emit no new gripper command; the driver retains its last target |
-| Missing arm / malformed prediction | Fail the request |
+| Missing arm or gripper / malformed prediction | Fail the request |
 
 Galaxea's DROID dataset loader flips both recorded gripper state and action with
 `1 - x` before training. Its evaluation client applies the same conversion when
@@ -132,7 +133,7 @@ Unloading the policy stops the child process. Each request runs fresh inference 
 the full chunk. The warm inference can include model compilation latency; set
 `--model.infer_timeout=300` if needed.
 
-The `droid` pipeline places the vendor codec after the remote boundary, so existing
+The `droid` pipeline places the vendor codec and model input after the remote boundary, so existing
 clients use `.remote` without Galaxea dependencies. For a source installation,
 create Galaxea's `.venv` with its locked dependencies. Link or copy the complete
 downloaded checkpoint bundle to `<galaxea_root>/checkpoints`. The upstream config
@@ -190,7 +191,7 @@ uv run --locked pytest positronic/vendors/galaxea/tests positronic/tests/test_ve
 ```
 
 CPU tests cover full-chunk conversion, the live WebSocket adapter, action timing,
-gripper conventions, omitted predictions, cancellation, and subprocess ownership.
+gripper conventions, refused predictions, cancellation, and subprocess ownership.
 They do not establish GPU compatibility or robot performance.
 
 Upstream references: [DROID deployment](https://github.com/OpenGalaxea/GalaxeaVLA/tree/89f2322b4ad016e192437adc1a2c253b05bab246/experiments/droid),

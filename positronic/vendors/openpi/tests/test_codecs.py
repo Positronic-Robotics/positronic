@@ -33,7 +33,7 @@ def raw_observation() -> dict:
     }
 
 
-@pytest.mark.parametrize('name', ['ee_obs', 'ee_joints_obs', 'joints_obs', 'droid_obs', 'libero_obs'])
+@pytest.mark.parametrize('name', ['ee_obs', 'ee_joints_obs', 'joints_obs', 'droid_obs'])
 def test_warmup_observation_carries_every_field_a_codec_encodes(name, raw_observation):
     codec = getattr(codecs, name).instantiate()
     offered = codec.capabilities(Capabilities(frozenset(raw_observation)))
@@ -45,8 +45,9 @@ def test_warmup_observation_carries_every_field_a_codec_encodes(name, raw_observ
 
 def test_warmup_state_is_the_width_the_transform_that_does_not_pad_hands_over(raw_observation):
     """``LiberoInputs`` passes the state straight to the model, so this is the one width that has to be right."""
-    encoded = codecs.libero_obs.instantiate().encode(raw_observation)
+    encoded = (codecs.libero_obs.instantiate() | codecs.LiberoModelInput()).encode(raw_observation)
 
+    assert set(encoded) <= set(openpi.warm_observation())
     assert openpi.warm_observation()[openpi.STATE].shape == encoded[openpi.STATE].shape
 
 
@@ -132,7 +133,7 @@ def test_libero_local_inputs_preserve_the_encoder_with_or_without_a_task(raw_obs
             obs = yield
             yield Step({}, At(0), outputs=obs)
 
-    codec = codecs.libero_obs.instantiate()
+    codec = codecs.libero_obs.instantiate() | codecs.LiberoModelInput()
     if not task:
         del raw_observation[keys.TASK]
     with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:

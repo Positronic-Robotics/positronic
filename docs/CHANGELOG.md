@@ -29,6 +29,9 @@
 
 #### Deployment and compatibility
 
+- `PolicyDeployment` takes `model_input`, a codec that runs on the server between `codec` and the model. It holds the format of one model, and `codec` holds the conversion between the robot and generic data. A deployment without it works as before, and the wire does not change. See [`server.PolicyServer`](../positronic/offboard/README.md#serverpolicyserver).
+- The codecs of MolmoAct2, ABC-DiT, Dream-1, Galaxea and OpenPI LIBERO are each split into a codec and a model input. `MolmoAct2ObservationCodec`, `AbcObservationCodec`, `DreamObservationCodec`, `LiberoObservationCodec` and Galaxea's `DroidCodec` no longer exist. The model inputs are `MolmoAct2ModelInput`, `AbcModelInput`, `DreamModelInput`, `LiberoModelInput` and `GalaxeaModelInput`. Two override paths have new names: MolmoAct2 `codec.obs.state_keys` is `codec.obs.state_features`, a map from each field to its size, and LIBERO `codec.obs.image_size` is `model_input.image_size`. `abc_dit.codecs.multitask_200k` takes no prompts and no action prefix: `AbcModelInput` takes them.
+- The Galaxea server fails a request when a prediction of the model has no gripper. Before, it sent the arm command alone.
 - The Python signature changes preserve published `needs` and `ee_frames` entries. `Processor.meta()` still supplies deployment settings. Implement `codec.meta()` as a method; training transforms still expose `.meta` as a property.
 - Clients accept `pause_while_not_driving=False` and an empty `helpers` list in legacy metadata. They reject explicit pause requirements and named helpers.
 - `TransformImages` takes `crop`, a `CropBox` that cuts each frame before the resize. `crop` publishes version 3 of `transform_images`, so a client that predates it refuses the stack with the versions it supports. Without `crop` the codec publishes version 1 or 2, as before. `CropBox` moves from the ABC-DiT codecs to `positronic.dataset.transforms.image`.
