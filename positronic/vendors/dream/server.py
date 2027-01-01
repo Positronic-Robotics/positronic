@@ -42,7 +42,8 @@ from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Sequential
 from positronic.policy import keys as policy_keys
 from positronic.policy.base import Obs
-from positronic.policy.codecs import ACTION
+from positronic.policy.codecs import ACTION, Metadata, PackFields, ResizeMode, SelectObservationFields, TransformImages
+from positronic.policy.needs import observations_entry
 from positronic.policy.processors import Periodic, TrajectoryPlayer
 from positronic.vendors import dream
 from positronic.vendors.dream import codecs
@@ -66,7 +67,10 @@ def _canary_request() -> dict[str, Any]:
         frame[:, :, 1] = np.linspace(0, 255, height, dtype=np.uint8)[:, None]
         cv2.rectangle(frame, (40 + 4 * index, 60), (120 + 4 * index, 140), (200, 50, 50), -1)
         frames.append(frame)
-    window = np.stack(frames)
+    windows = {
+        camera: np.stack([cv2.resize(frame, size) for frame in frames])
+        for camera, size in dream.SENT_FRAME_SIZES.items()
+    }
     observation: dict[str, Any] = {dream.PROMPT: 'pick up the red block', **dream.STATION_ROBOT}
     for arm, sign in ((keys.LEFT_ARM, 1.0), (keys.RIGHT_ARM, -1.0)):
         slot = dream.ARM_SLOTS[arm]
@@ -74,8 +78,8 @@ def _canary_request() -> dict[str, Any]:
         observation[dream.GRIPPER_POS.format(slot=slot)] = [1.0]
     return {
         dream.OBSERVATION: observation,
-        dream.FRAMES: {dream.FRAME_WINDOW.format(camera=camera): window for camera in dream.CAMERAS},
-        policy_keys.SAMPLE_INDEX: len(window) - 1,
+        dream.FRAMES: {dream.FRAME_WINDOW.format(camera=camera): window for camera, window in windows.items()},
+        policy_keys.SAMPLE_INDEX: len(frames) - 1,
     }
 
 
@@ -347,10 +351,11 @@ class DreamModel(Model):
 
 def _wait_until_warm(config: dict[str, Any], deadline_s: float) -> None:
     """Send black frames until the model answers. A cold model takes up to an hour to start."""
-    width, height = dream.FRAME_SIZE
-    black = base64.b64encode(cv2.imencode('.jpg', np.zeros((height, width, 3), np.uint8))[1].tobytes()).decode()
     observation = _canary_request()[dream.OBSERVATION]
-    frames = {dream.FRAME_WINDOW.format(camera=camera): black for camera in dream.CAMERAS}
+    frames = {}
+    for camera, (width, height) in dream.SENT_FRAME_SIZES.items():
+        black = cv2.imencode('.jpg', np.zeros((height, width, 3), np.uint8))[1].tobytes()
+        frames[dream.FRAME_WINDOW.format(camera=camera)] = base64.b64encode(black).decode()
     deadline = time.monotonic() + deadline_s
     with dream_client.DreamClient() as client:
         client.policy(config)
@@ -390,7 +395,7 @@ class _VideoSession:
     """Decode one ordered camera upload at a time while a prediction uses a snapshot of the window."""
 
     def __init__(self):
-        self.decoders = {dream.FRAME_WINDOW.format(camera=camera): AnnexBDecoder() for camera in dream.CAMERAS}
+        self.decoders = {camera: AnnexBDecoder() for camera in (dream.LEFT_CAMERA, dream.RIGHT_CAMERA)}
         self.history: deque[dict[str, np.ndarray]] = deque(maxlen=codecs.WINDOW_FRAMES)
         self.last_index: int | None = None
         self.pending: Future[list[dict[str, Any]]] | None = None
@@ -409,10 +414,13 @@ class _VideoSession:
         index = obs[policy_keys.SAMPLE_INDEX]
         if self.last_index is not None and index < self.last_index:
             raise ValueError('Dream video sample indices must be nondecreasing')
-        frames = {
-            key: codecs.prepare_frame(decoder.decode(obs[dream.FRAMES][key]), obs[codecs.CROP_META])
-            for key, decoder in self.decoders.items()
-        }
+        frames = {}
+        for camera in dream.CAMERAS:
+            key = dream.FRAME_WINDOW.format(camera=camera)
+            view = obs[dream.FRAMES][key]
+            if camera in self.decoders:
+                view = self.decoders[camera].decode(view)
+            frames[key] = codecs.prepare_frame(view, obs[codecs.CROP_META], dream.SENT_FRAME_SIZES[camera])
         if self.last_index is not None:
             if index == self.last_index:
                 self.history.pop()
@@ -531,12 +539,23 @@ def dream_model(
 
 @cfn.config(crop_to_aspect=True, max_lead_s=1.6, video_bitrate=VIDEO_BITRATE)
 def pipeline(crop_to_aspect: bool, max_lead_s: float, video_bitrate: int) -> PolicyDeployment:
-    """Send one H.264 frame per camera every 0.2 s and play the returned chunks at 20 Hz."""
+    """Send one H.264 frame per camera and one JPEG `dream.HEAD_VIEW` every 0.2 s, and play the returned chunks at
+    20 Hz."""
+    # `DreamStream` scales the three cameras to the policy's view, so the head view travels as a field of its own.
+    # `PackFields()` passes every other field through.
+    head_view = (
+        Metadata(observations_entry([keys.EXTERIOR_IMAGE]))
+        | (PackFields() & SelectObservationFields({dream.HEAD_VIEW: keys.EXTERIOR_IMAGE}))
+        | TransformImages(*dream.HEAD_UPLOAD_SIZE, mode=ResizeMode.BOUND, paths=[[dream.HEAD_VIEW]])
+    )
     local = Sequential(
-        TrajectoryPlayer(replan_on_error=True), Periodic(dream.VIDEO_FPS), DreamStream(video_bitrate, max_lead_s)
+        TrajectoryPlayer(replan_on_error=True),
+        Periodic(dream.VIDEO_FPS),
+        head_view,
+        DreamStream(video_bitrate, max_lead_s),
     )
     codec = codecs.yam_bimanual.override(crop_to_aspect=crop_to_aspect).instantiate()
-    return PolicyDeployment(local, codec, compress_images=False)
+    return PolicyDeployment(local, codec)
 
 
 COMMANDS = {'yam_bimanual': serve.override(model=dream_model, pipeline=pipeline)}

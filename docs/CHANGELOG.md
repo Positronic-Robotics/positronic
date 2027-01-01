@@ -11,6 +11,7 @@
 
 ### Inference
 - [Policy steps](../positronic/policy/DESIGN.md#the-policy-step) request the next call with `Step(commands, At(time_ns))`, `Step(commands, OnAnswer(answer))` or a combination with `|`. `Step.wake` replaces `resume_at_ns`. An unrelated completion no longer requests a call. Use `answer.done()` or `step.wake.ready(now_ns)` instead of `runtime.has_ready_answers()`. Use `result, obs = yield from wait_for(answer, obs)` to yield empty command mappings until the answer is visible.
+- Dream-1 gets the head camera at 640x360. DreamAPI refuses a smaller head camera frame, so every session failed at its first call. The server asks the client for a second, larger copy of the head camera image, so a robot needs no update
 
 - **Simulation timing.** The default `WALL` charge includes inline policy work. The previous command stays active until the decision finishes. The harness checks the trial verdict after emission. Submitted work overlaps with inline work from the point of submission. Synchronous `HoldLatestCommands` now supports `WALL`. See [evaluation](evaluation.md).
 

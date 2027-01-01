@@ -21,11 +21,13 @@ from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ACTION, EncodeVideo
 from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.needs import stated_needs
 from positronic.policy.remote import RemotePolicy
 from positronic.policy.tests.fakes import start_policy
 from positronic.vendors import dream
 from positronic.vendors.dream import codecs, server
 from positronic.vendors.dream.limits import ChunkLimits, YamChunkLimiter
+from positronic.vendors.dream.stream import CAMERAS
 
 from .fake_gateway import ROWS, FakeGateway, hold
 
@@ -67,17 +69,17 @@ def model(gateway, blurrer, tmp_path):
     built.close()
 
 
-def _request(frames: int = 3, view: np.ndarray | None = None, replan: bool = False, ahead: int = 0) -> dict:
-    if view is None:
-        view = np.full((176, 320, 3), 120, np.uint8)
+def _request(frames: int = 3, replan: bool = False, ahead: int = 0) -> dict:
     observation = {dream.PROMPT: 'fold the towel', **dream.STATION_ROBOT}
     for slot in dream.ARM_SLOTS.values():
         observation[dream.JOINT_POS.format(slot=slot)] = POSE
         observation[dream.GRIPPER_POS.format(slot=slot)] = [1.0]
-    window = np.stack([view] * frames)
     return {
         dream.OBSERVATION: observation,
-        dream.FRAMES: {dream.FRAME_WINDOW.format(camera=camera): window for camera in dream.CAMERAS},
+        dream.FRAMES: {
+            dream.FRAME_WINDOW.format(camera=camera): np.full((frames, height, width, 3), 120, np.uint8)
+            for camera, (width, height) in dream.SENT_FRAME_SIZES.items()
+        },
         policy_keys.SAMPLE_INDEX: frames - 1,
         policy_keys.REPLAN_NOW: replan,
         dream.ROWS_AHEAD: ahead,
@@ -380,15 +382,18 @@ def test_a_replan_starts_the_ramp_again(gateway, model, tmp_path):
 
 
 def test_every_face_is_blurred_before_a_frame_leaves_the_server(model, gateway):
-    face = cv2.cvtColor(_self_check_frame(), cv2.COLOR_BGR2RGB)
+    # The detector finds the drawn face only at its own size.
+    original = cv2.copyMakeBorder(_self_check_frame(), 0, 0, 120, 120, cv2.BORDER_REPLICATE)
+    request = _request(frames=1)
+    window = dream.FRAME_WINDOW.format(camera=dream.TOP_CAMERA)
+    request[dream.FRAMES][window] = np.stack([cv2.cvtColor(original, cv2.COLOR_BGR2RGB)])
 
-    model(_request(frames=1, view=face), session_id='a')
+    model(request, session_id='a')
 
-    sent = gateway.calls[-1]['body']['observation']['image_window.top'][0]
+    sent = gateway.calls[-1]['body']['observation'][window][0]
     received = cv2.imdecode(np.frombuffer(base64.b64decode(sent), np.uint8), cv2.IMREAD_COLOR)
-    original = _self_check_frame()
-    # The eyes at (168, 170) and (232, 170) are dark pupils in the original, and blurred in what was sent.
-    assert np.abs(received.astype(int) - original.astype(int))[150:190, 150:250].mean() > 20
+    # The eyes at (288, 170) and (352, 170) are dark pupils in the original, and blurred in what was sent.
+    assert np.abs(received.astype(int) - original.astype(int))[150:190, 270:370].mean() > 20
 
 
 def test_warm_up_asks_again_until_the_model_answers(gateway):
@@ -463,9 +468,10 @@ def test_a_sessions_dir_under_the_home_directory_is_expanded(gateway, tmp_path, 
 
 def test_the_pipeline_streams_at_five_hz_and_replans_on_error():
     deployment = server.pipeline.instantiate()
-    layers = {layer['name']: layer['args'] for layer in deployment.local.to_spec()['seq']}
+    layers = {layer['name']: layer['args'] for layer in deployment.local.to_spec()['seq'] if 'name' in layer}
     assert layers['periodic']['fps'] == 5
-    assert deployment.compress_images is False
+    assert deployment.compress_images is True
+    assert set(stated_needs(deployment.meta()).observations) == set(CAMERAS)
     assert layers['trajectory_player']['replan_on_error'] is True
 
 
@@ -577,7 +583,7 @@ def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(
         frames = [
             cv2.imdecode(np.frombuffer(base64.b64decode(jpeg), np.uint8), cv2.IMREAD_COLOR) for jpeg in second[field]
         ]
-        assert all(frame.shape == (*reversed(dream.FRAME_SIZE), 3) for frame in frames)
+        assert all(frame.shape == (*reversed(dream.SENT_FRAME_SIZES[name]), 3) for frame in frames)
         np.testing.assert_allclose([frame.mean() for frame in frames], expected, atol=3)
     for arm in keys.BIMANUAL_ARMS:
         joints = commands[0][keys.arm_channel(keys.ROBOT_COMMAND, arm)]
@@ -640,6 +646,42 @@ def test_video_keeps_arriving_while_dream_predicts_and_a_replan_discards_the_sta
     predictor.end_session.assert_called_once_with(session_id)
 
 
+def test_the_head_camera_reaches_dream_with_the_detail_of_the_size_that_it_plans_on(start_server):
+    uploads = []
+
+    class Uploads(server.DreamVideoModel):
+        def __call__(self, obs, *, session_id):
+            if not obs.get(dream.READ_PREDICTION):
+                uploads.append(obs[dream.FRAMES])
+            return super().__call__(obs, session_id=session_id)
+
+    predictor = Mock(spec=server.Model, return_value=[])
+    predictor.meta.return_value = {}
+    wire, address = start_server(Uploads(predictor), server.pipeline).ws()
+    sample = _sample(0)
+    stripes = np.zeros((600, 960, 3), np.uint8)
+    stripes[:, np.arange(960) // 3 % 2 == 1] = 255
+    sample.update(dict.fromkeys(CAMERAS, stripes))
+    runtime = Executor(lambda: 0, simulated=False, charge=InferenceCharge.WALL)
+    run = start_policy(runtime, RemotePolicy(wire.NAME, address), offered=sample)
+    try:
+        deadline = time.monotonic() + 5
+        while not uploads:
+            assert time.monotonic() < deadline
+            run.send(sample)
+            time.sleep(0.01)
+    finally:
+        run.close()
+        runtime.close()
+
+    head = uploads[0][dream.FRAME_WINDOW.format(camera=dream.TOP_CAMERA)]
+    sent = codecs.prepare_frame(head, crop_to_aspect=True, size=dream.HEAD_FRAME_SIZE)
+    original = codecs.prepare_frame(stripes, crop_to_aspect=True, size=dream.HEAD_FRAME_SIZE)
+    # Stripes of 3 pixels of a 960-pixel view are gone from a 320-pixel copy.
+    assert np.ptp(original[180].astype(int), axis=0).min() > 100
+    assert np.abs(sent.astype(int) - original.astype(int)).mean() < 20
+
+
 def test_another_session_can_upload_while_a_closing_session_finishes_its_prediction(start_server, monkeypatch):
     predicting, closing, release = threading.Event(), threading.Event(), threading.Event()
 
@@ -662,7 +704,9 @@ def test_another_session_can_upload_while_a_closing_session_finishes_its_predict
     client = InferenceClient(*served.ws(), infer_timeout=5)
     first, other = client.new_session(), client.new_session()
     paths = [[key] for key in (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)]
-    sample = EncodeVideo(paths, bitrate=500_000, fps=5).encode({**_sample(0), policy_keys.SAMPLE_INDEX: 0})
+    view = _sample(0)
+    view.update({policy_keys.SAMPLE_INDEX: 0, dream.HEAD_VIEW: view[keys.EXTERIOR_IMAGE]})
+    sample = EncodeVideo(paths, bitrate=500_000, fps=5).encode(view)
 
     with ThreadPoolExecutor(max_workers=1) as worker:
         try:

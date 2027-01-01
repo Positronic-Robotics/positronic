@@ -17,6 +17,9 @@ runs only behind DreamAPI. Dream Labs does not release the weights. Each call se
 - The robot sends one H.264 frame per camera every 0.2 s, bounded to 320 pixels wide. The video bitrate per camera
   is configurable with `--pipeline.video_bitrate`. The adapter keeps the latest nine samples for each session.
   Missing sample times carry forward the preceding frame. At startup the window contains only available history.
+- DreamAPI plans on the head camera frame as sent, and refuses one below 640x360. So each sample also carries a JPEG
+  of the head camera, bounded to 960 pixels wide, and the server sends Dream-1 that view at 640x360. It sends each
+  wrist view at 320x176.
 - The client marks the camera sample that starts a prediction and keeps its model call open until it retrieves
   the actions. Frame uploads and checks for the result share one connection. A live robot keeps sending samples
   during prediction. A simulation with `inference_charge=none` waits at the same instant for the actions.

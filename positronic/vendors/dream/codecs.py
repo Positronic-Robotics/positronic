@@ -24,8 +24,8 @@ FRAME_PERIOD_S = 1 / dream.VIDEO_FPS
 CROP_META = 'dream.crop_to_aspect'
 
 
-def prepare_frame(frame: np.ndarray, crop_to_aspect: bool) -> np.ndarray:
-    """Fit a decoded RGB frame to Dream's view, optionally taking the centred crop first."""
+def prepare_frame(frame: np.ndarray, crop_to_aspect: bool, size: tuple[int, int]) -> np.ndarray:
+    """Scale a decoded RGB frame to `size`, optionally taking the centred crop at the policy's aspect ratio first."""
     if crop_to_aspect:
         height, width = frame.shape[:2]
         aspect = dream.FRAME_SIZE[0] / dream.FRAME_SIZE[1]
@@ -37,22 +37,22 @@ def prepare_frame(frame: np.ndarray, crop_to_aspect: bool) -> np.ndarray:
             cut = round(width / aspect)
             top = (height - cut) // 2
             frame = frame[top : top + cut]
-    return image.transform_frame(frame, *dream.FRAME_SIZE, mode=image.ResizeMode.STRETCH)
+    return image.transform_frame(frame, *size, mode=image.ResizeMode.STRETCH)
 
 
 class DreamObservationCodec(Codec):
     """Encodes a bimanual YAM observation as the YAM station observation of DreamAPI.
 
-    Each camera contributes one H.264 access unit to its station view. The grip of each arm must
-    be the gripper opening (1 = open), so `FlipGrip(arms=...)` composes to the left. `policy_keys.REPLAN_NOW` passes
-    through. `dream.ROWS_AHEAD` counts the remaining rows at the sampled observation. ``meta`` states the cameras as
-    needs.
+    The top view is the RGB image in `dream.HEAD_VIEW`. Each wrist camera contributes one H.264 access unit to its
+    view. The grip of each arm must be the gripper opening (1 = open), so `FlipGrip(arms=...)` composes to the left.
+    `policy_keys.REPLAN_NOW` passes through. `dream.ROWS_AHEAD` counts the remaining rows at the sampled observation.
+    ``meta`` states the wrist cameras as needs.
     """
 
     def __init__(
         self,
         crop_to_aspect: bool = True,
-        top_camera: str = keys.EXTERIOR_IMAGE,
+        top_camera: str = dream.HEAD_VIEW,
         left_camera: str = keys.WRIST_LEFT_IMAGE,
         right_camera: str = keys.WRIST_RIGHT_IMAGE,
     ):
@@ -98,7 +98,9 @@ class DreamObservationCodec(Codec):
         return {dream.PREDICTION_SECONDS: data[dream.PREDICTION_SECONDS]} if dream.PREDICTION_SECONDS in data else {}
 
     def meta(self) -> dict[str, Any]:
-        return {CROP_META: self._crop_to_aspect, **observations_entry(self._cameras.values())}
+        # A run gives no `dream.HEAD_VIEW`. The client layer that makes it states its source camera as a need.
+        cameras = [name for name in self._cameras.values() if name != dream.HEAD_VIEW]
+        return {CROP_META: self._crop_to_aspect, **observations_entry(cameras)}
 
 
 @cfn.config(training_fps=dream.FPS, crop_to_aspect=True)

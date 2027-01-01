@@ -4,7 +4,7 @@ from positronic import keys
 from positronic.drivers.roboarm import command
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ACTION
-from positronic.policy.codecs.tests.stated_cameras import check_presets
+from positronic.policy.needs import stated_needs
 from positronic.vendors import dream
 from positronic.vendors.dream import codecs
 
@@ -24,7 +24,7 @@ def _obs(**changes) -> dict:
         keys.arm_channel(keys.ROBOT_STATE, keys.RIGHT_ARM) + keys.JOINTS_SUFFIX: np.arange(6, 12, dtype=np.float64),
         keys.arm_channel(keys.GRIP, keys.LEFT_ARM): 0.0,
         keys.arm_channel(keys.GRIP, keys.RIGHT_ARM): 0.75,
-        keys.EXTERIOR_IMAGE: _view(10),
+        dream.HEAD_VIEW: _view(10),
         keys.WRIST_LEFT_IMAGE: _view(20),
         keys.WRIST_RIGHT_IMAGE: _view(30),
         keys.TASK: TASK,
@@ -63,8 +63,8 @@ def test_the_prediction_request_carries_the_remaining_rows():
     assert _encode(_obs())[dream.ROWS_AHEAD] == 0
 
 
-def test_each_video_packet_reaches_its_station_view_with_the_sample_index():
-    obs = _obs(**{keys.EXTERIOR_IMAGE: b'top', keys.WRIST_LEFT_IMAGE: b'left', keys.WRIST_RIGHT_IMAGE: b'right'})
+def test_each_camera_reaches_its_station_view_with_the_sample_index():
+    obs = _obs(**{dream.HEAD_VIEW: b'top', keys.WRIST_LEFT_IMAGE: b'left', keys.WRIST_RIGHT_IMAGE: b'right'})
     obs[policy_keys.SAMPLE_INDEX] = 12
     encoded = _encode(obs)
     assert encoded[policy_keys.SAMPLE_INDEX] == 12
@@ -80,8 +80,8 @@ def test_a_frame_is_cut_to_dreams_aspect_ratio_before_it_is_scaled():
     view[:15] = 0  # 416x260 cuts to 416x229: 15 rows go above and 16 below
     view[-16:] = 0
 
-    cut = codecs.prepare_frame(view, crop_to_aspect=True)
-    stretched = codecs.prepare_frame(view, crop_to_aspect=False)
+    cut = codecs.prepare_frame(view, crop_to_aspect=True, size=dream.FRAME_SIZE)
+    stretched = codecs.prepare_frame(view, crop_to_aspect=False, size=dream.FRAME_SIZE)
 
     assert cut.all()
     assert not stretched[:8].any()
@@ -103,5 +103,7 @@ def test_a_row_decodes_to_a_joint_command_and_a_closed_fraction_per_arm():
     assert decoded[keys.arm_channel(keys.TARGET_GRIP, keys.RIGHT_ARM)] == 0.0
 
 
-def test_each_preset_states_each_camera_that_its_encoding_reads():
-    check_presets(codecs)
+def test_the_codec_states_the_cameras_that_it_reads_from_the_robot_as_needs():
+    codec = codecs.yam_bimanual.instantiate()
+
+    assert stated_needs(codec.meta()).observations == (keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)

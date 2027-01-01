@@ -1,5 +1,6 @@
 """A stand-in for DreamAPI on loopback: it answers `/v1/get_action` from a queue, and records every request."""
 
+import base64
 import json
 import threading
 from collections import deque
@@ -7,10 +8,13 @@ from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
+import cv2
 import numpy as np
 
 GET_ACTION = '/v1/get_action'
 ROWS = 48
+HEAD_WINDOW = 'image_window.top'
+LEAST_HEAD_FRAME = (640, 360)
 # The name of each status code, as the envelope of DreamAPI derives it (`shared/contracts/envelope.py`).
 NAMES = {
     'DA-0000': 'OK',
@@ -32,7 +36,8 @@ def hold(observation: dict[str, Any]) -> dict[str, Any]:
 
 
 class FakeGateway:
-    """Each `/v1/get_action` takes the next status from `statuses`, and an OK status answers `chunk(observation)`."""
+    """Each `/v1/get_action` takes the next status from `statuses`, and an OK status answers `chunk(observation)`.
+    It refuses a head camera frame below `LEAST_HEAD_FRAME`."""
 
     def __init__(self, chunk: Callable[[dict[str, Any]], dict[str, Any]] = hold):
         self.chunk = chunk
@@ -76,12 +81,22 @@ class FakeGateway:
             return True
         return status['code'] == 'DA-2000' and status.get('reason') != 'max_serves'
 
+    @staticmethod
+    def _has_small_head_frame(observation: dict[str, Any]) -> bool:
+        for jpeg in observation[HEAD_WINDOW]:
+            frame = cv2.imdecode(np.frombuffer(base64.b64decode(jpeg), np.uint8), cv2.IMREAD_COLOR)
+            if frame.shape[1] < LEAST_HEAD_FRAME[0] or frame.shape[0] < LEAST_HEAD_FRAME[1]:
+                return True
+        return False
+
     def _answer(self, path: str, body: dict[str, Any], headers: dict[str, str]) -> dict[str, Any]:
         trace = f'trace-{len(self.requests) + 1}'
         self.requests.append({'path': path, 'body': body, 'headers': headers, 'trace_id': trace})
         if path != GET_ACTION:
             return {'status': {'code': 'DA-0000', 'trace_id': trace}}
         status = self.statuses.popleft() if self.statuses else {'code': 'DA-0000'}
+        if self._has_small_head_frame(body['observation']):
+            status = {'code': 'DA-4000', 'reason': 'malformed'}
         session = body['session_id']
         if session is None or status['code'] == 'DA-0001':
             self._sessions += 1
