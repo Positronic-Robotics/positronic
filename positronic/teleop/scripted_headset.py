@@ -80,7 +80,8 @@ class _Hand:
         self._hold_sec = max(min_hold_sec, 2 * self._period_sec, 2 / view_fps)
         self._radius = radius
         self._circle_sec = circle_sec
-        self._signal = _Signal(ControllerButtons(_buttons(), (0,) * len(_buttons())))
+        up = _buttons()
+        self._signal = _Signal(ControllerButtons(up, (0,) * len(up), press_views=(None,) * len(up)))
         # Start and duration of the current circle. A delayed poll must not prolong the movement.
         self.motion: tuple[float, float] | None = None
         self._sample_sec = max(self._period_sec, 1 / view_fps)

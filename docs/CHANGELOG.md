@@ -8,6 +8,7 @@
 - For leader-arm trials, keep the whole station prompt in view before pressing a pedal. A hidden prompt cannot start alignment. Press Space again to cancel a key hold. Resuming then needs a fresh pedal press.
 - Keep the full headset panel in view. The controls require a prompt that fits on screen and matches a live frame. If a prompt is missing, you can still press A to pause a moving arm or hold the stick to give up.
 - In phone pose mode, keep the question in view on the station to answer an approval request.
+- The headset panel and the phone view ask you to reload a page that is too old for the service. Before, the service ignored its button presses and showed nothing.
 
 ### Inference
 - [Policy steps](../positronic/policy/DESIGN.md#the-policy-step) request the next call with `Step(commands, At(time_ns))`, `Step(commands, OnAnswer(answer))` or a combination with `|`. `Step.wake` replaces `resume_at_ns`. An unrelated completion no longer requests a call. Use `answer.done()` or `step.wake.ready(now_ns)` instead of `runtime.has_ready_answers()`. Use `result, obs = yield from wait_for(answer, obs)` to yield empty command mappings until the answer is visible.

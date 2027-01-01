@@ -98,7 +98,8 @@ class ControllerButtons:
     presses: tuple[int, ...]
     losses: int = 0
     touch: Touch | None = None
-    # None for a device with no display. A page sends one entry per button, null for an unknown view.
+    # The view shown at the last press of each button, None for an unknown view. The page of a sample with no tuple is
+    # too old to send the views.
     press_views: tuple[int | None, ...] | None = None
     # The confirmed hold while down, or the upper bound on its duration after release, in milliseconds.
     held_ms: tuple[int, ...] | None = None

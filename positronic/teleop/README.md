@@ -151,7 +151,8 @@ You need a live prompt to resume. You can always hold the stick to give up.
 The headset shows who controls the arm. The rig can hold a command at a switch.
 During a pause, the manager keeps sending the fixed target and records `policy.log.manager.hold` as true.
 The DAgger reader skips those steps when it extracts corrections. Use the same build for the service,
-the console and the scripted headset. Reload the page after an update. Services without pause support
+the console and the scripted headset. Reload the page after an update. The panel shows
+**This page is old. Exit and reload it.** while the service gets samples from a page that is too old for it. Services without pause support
 return control to the model on **A**. Rig clients through 0.4.20 drop the hold mark.
 Use a client and a recording reader that preserve the mark (0.4.21 or later). Check a paused recording
 before collecting training data.
