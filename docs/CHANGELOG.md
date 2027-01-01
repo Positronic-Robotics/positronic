@@ -33,6 +33,7 @@
 - Clients accept `pause_while_not_driving=False` and an empty `helpers` list in legacy metadata. They reject explicit pause requirements and named helpers.
 - `TransformImages` takes `crop`, a `CropBox` that cuts each frame before the resize. `crop` publishes version 3 of `transform_images`, so a client that predates it refuses the stack with the versions it supports. Without `crop` the codec publishes version 1 or 2, as before. `CropBox` moves from the ABC-DiT codecs to `positronic.dataset.transforms.image`.
 - `SelectObservationFields` takes `optional`, a list of output fields from `mapping`. The codec leaves out an optional field when its source is absent from the observation, and sends it when the source is present. Every other field is required, and an absent source raises `KeyError`. `optional` publishes version 2 of `select_observation_fields`, so a client that predates it refuses the stack with the versions it supports. Without `optional` the codec publishes version 1.
+- An episode records `policy.log.call.id` also when the server's stack packs `call_id` with leading dimensions (`unsqueeze_dims` of `pack_fields`). It records the number without those dimensions. Before, the policy log rejected each packed value, so the episode had no such series, and the log of the run got one error line.
 
 #### Serving Ora
 
