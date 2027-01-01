@@ -246,8 +246,9 @@ When the left controller is not tracked for 0.5 s, control of the left arm goes 
 the right controller. The headset video shows the control state of each arm on its own line, for example
 `Left on (X: off)` and `Right off (A: on)`. When no controller data comes in the silence limit, the line gives the
 cause, for example `Control off: connection lost (A: on)`. Control stays off when the data comes again, until a press of
-A or X. The service logs each change of the phase and of control, with its cause. The window and the phone page show
-"Control on" while control of at least one arm is on.
+A or X. The service logs each change of the phase and of control, with its cause. While a trial waits for Ready or
+runs, it also logs each button press that the prompt allows but the service ignores, with the reason
+(`Press of A ignored: ...`). The window and the phone page show "Control on" while control of at least one arm is on.
 
 A phone drives one arm with pose tracking or [touch controls](#touch-controls-on-a-phone).
 In a pose-tracking takeover the screen shows **Take over**, **Pause** or **Resume**. Use **Tap for model** to hand back,
