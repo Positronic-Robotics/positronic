@@ -103,5 +103,3 @@ for each arm — the transform from `gripper` to what the env uses for that arm 
 
 An arm mounted away from the world origin reports poses in its own base frame, and the model carries no base
 pose, so nothing downstream can reconcile the two. Keep the report and the URDF in the same frame.
-
-# TODO: Describe what else is needed to add new robot's driver
