@@ -204,6 +204,10 @@ export class FrameCounts {
   }
 }
 
+// The field of a message on `/ws` that says whether the page is a viewer, whose controllers do nothing (`VIEWER_FIELD`
+// of `positronic/drivers/webxr.py`)
+const VIEWER = 'viewer';
+
 // `onMessage(session, message)` gets each message of the service while the immersive session runs. The page sends its
 // controller messages on `controllerChannel` (a `ControllerChannel`) while it is open, else on `/ws`, so the control
 // works with no video
@@ -323,13 +327,20 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, readRendered, onMess
   // A page that is not paired connects again only with a new key: the key of a new fragment, or a key that another
   // page stored. A retry with the same key fails again, and the server logs each refusal. A paired page keeps its key.
   let notPaired = false;
+  // Whether the page is a viewer, from the last message of the server about it on this socket
+  let isViewer = false;
 
   function connectWebSocket() {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     websocket = new WebSocket(`${protocol}//${window.location.host}${withPairingKey('/ws')}`);
     signaling.attach(websocket);
+    isViewer = false;
     websocket.addEventListener('open', () => showNotPaired(false));
-    websocket.addEventListener('message', (event) => takeMessage(JSON.parse(event.data)));
+    websocket.addEventListener('message', (event) => {
+      const message = JSON.parse(event.data);
+      isViewer = message[VIEWER] ?? isViewer;
+      takeMessage(message);
+    });
     websocket.onclose = (event) => {
       if (event.code === PHONE_BUSY_CODE) {
         const notice = document.querySelector('header');
@@ -377,6 +388,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, readRendered, onMess
     get scene() { return scene; },
     get camera() { return camera; },
     get renderer() { return renderer; },
+    get isViewer() { return isViewer; },
     // The server answers the socket while it is open, and after it refused the key of the socket
     get serverAnswers() { return notPaired || websocket.readyState === WebSocket.OPEN; },
   };

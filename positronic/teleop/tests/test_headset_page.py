@@ -1690,6 +1690,46 @@ def test_the_server_answers_the_headset_page_while_its_socket_is_open_or_after_i
     assert _server_answers_of_the_headset_page([1008]) == [False, True]
 
 
+@needs_node
+def test_the_headset_page_knows_that_another_page_has_control_until_the_service_says_otherwise_or_the_socket_closes():
+    script = (
+        _CORE_JS_STAND_INS
+        + """
+    let onMessage, socket;
+    globalThis.WebSocket = class {
+      constructor() { socket = this; }
+      addEventListener(type, listener) { if (type === 'message') onMessage = listener; }
+    };
+    globalThis.window = { location: { protocol: 'http:', host: 'page', hash: '' }, addEventListener() {} };
+    globalThis.document = { getElementById: () => null, createElement: () => ({}), querySelector: () => null };
+    const storage = { getItem: () => null, setItem() {} };
+    Object.defineProperty(globalThis, 'localStorage', { value: storage, configurable: true });
+    Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true });
+    // The page connects again at once
+    globalThis.setTimeout = connect => connect();
+    // `core.js` logs each close
+    const print = console.log;
+    console.log = () => {};
+
+    let input = '';
+    for await (const chunk of process.stdin) input += chunk;
+    const { startXRApp } = await import(coreUrl);
+    const app = startXRApp({});
+    const seen = [app.isViewer];
+    for (const message of JSON.parse(input)) {
+      if (message === null) socket.onclose({ code: 1006 });
+      else onMessage({ data: JSON.stringify(message) });
+      seen.push(app.isViewer);
+    }
+    print(JSON.stringify(seen));
+    """
+    )
+    viewer, free = {webxr.VIEWER_FIELD: True}, {webxr.VIEWER_FIELD: False}
+    # None is a close of the socket
+    messages = [viewer, {webxr.BUZZ_FIELD: [webxr.RIGHT]}, free, viewer, None]
+    assert _run_page_module('core.js', script, messages) == [False, True, True, False, True, False]
+
+
 def _video_streams_at_each_close() -> list[str | None]:
     """The stream that the video element of the headset page holds when the page closes each of its video connections.
     The page gets the track of its first connection and then connects again, as it does when the video is lost."""

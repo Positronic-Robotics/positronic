@@ -63,6 +63,9 @@ FRAMES_FIELD, LATE_FRAMES, POSELESS_FRAMES = 'frames', 'late', 'poseless'
 SIGNAL_FIELD = 'webrtc'
 # The field of a message on ``/ws`` to the page that names the hands whose controllers buzz, as a list.
 BUZZ_FIELD = 'buzz'
+# The field of a message on ``/ws`` to the headset page that says whether the page is a viewer, whose controller
+# messages do nothing, as true or false.
+VIEWER_FIELD = 'viewer'
 # The field of a reply on ``CONTROLLER_CHANNEL`` with the count of the buzzes of each hand. A reply can be lost, so
 # each one has all the counts and the page buzzes a hand whose count grew.
 BUZZ_COUNTS_FIELD = 'buzz_counts'
@@ -92,12 +95,14 @@ class Touch:
 
 @dataclass(frozen=True)
 class ControllerButtons:
-    """The value and the press count of each button of a controller, and its count of losses of tracking."""
+    """The value and the press count of each button of a controller, and its count of losses of tracking. ``holder`` is
+    the number of the page in control that sent them: it grows each time that a page takes control."""
 
     values: tuple[float, ...]
     presses: tuple[int, ...]
     losses: int = 0
     touch: Touch | None = None
+    holder: int = 0
     # None for a device with no display. A page sends one entry per button, null for an unknown view.
     press_views: tuple[int | None, ...] | None = None
     # The confirmed hold while down, or the upper bound on its duration after release, in milliseconds.
@@ -525,20 +530,75 @@ class _ControllerArrivals:
         return f'{median:.0f}/{p95:.0f}/{max(values_ms):.0f} ms (median/95th/max)'
 
 
+class _PageControl:
+    """Which connection on ``/ws`` has control, so that only one page commands the arms of ``webxr``. A connection has
+    control until ``release``, or until another one takes it after no message for ``silence_limit`` seconds on
+    ``clock``. While ``webxr.keeps_viewers`` is true, only a page that connected after the last message of the holder
+    takes its control, as the holder does when it connects again. A release is a loss of tracking of both
+    controllers."""
+
+    def __init__(self, webxr: 'WebXR', silence_limit: float, clock: Callable[[], float] = time.monotonic) -> None:
+        self._webxr = webxr
+        self._silence_limit = silence_limit
+        self.clock = clock
+        self._holder: _ControllerStream | None = None
+        self._holder_number = 0
+        # The time of the last message of the last holder
+        self._heard_at = -math.inf
+
+    def refuses(self, page: '_ControllerStream') -> bool:
+        """Whether ``page`` has no control and cannot take it now."""
+        if self._holder is page:
+            return False
+        if self._holder is not None and self.clock() - self._heard_at <= self._silence_limit:
+            return True
+        keeps_viewers = self._webxr.keeps_viewers.read()
+        return keeps_viewers is not None and keeps_viewers.data and page.connected_at < self._heard_at
+
+    def take(self, page: '_ControllerStream') -> int | None:
+        """Give control to ``page``, or let it keep control. Return its number as the holder, or None when control
+        refuses it."""
+        if self.refuses(page):
+            return None
+        if self._holder is not page:
+            if self._holder is not None:
+                self.release(self._holder)
+            self._holder = page
+            self._holder_number += 1
+            logger.info('Page %d took control', self._holder_number)
+        self._heard_at = self.clock()
+        return self._holder_number
+
+    def release(self, page: '_ControllerStream') -> None:
+        """End the control of ``page``, if it has control."""
+        if self._holder is not page:
+            return
+        self._holder = None
+        logger.info('Page %d released control', self._holder_number)
+        # A receiver may see the next holder before it reads the empty sample, so the loss counts too.
+        for side in (LEFT, RIGHT):
+            self._webxr.tracking_losses[side] += 1
+        self._webxr.controller_positions.emit({LEFT: None, RIGHT: None})
+        self._webxr.buttons.emit({LEFT: None, RIGHT: None})
+
+
 class _ControllerStream:
     """The controller messages of the page of one connection on ``/ws``, from the socket or from ``CONTROLLER_CHANNEL``
-    of its video peer. ``webxr`` emits the poses and the buttons of each message, and gives the buzz counts. The stream
-    logs how the messages came each ``_ARRIVALS_LOG_SEC`` on ``clock``, in monotonic seconds."""
+    of its video peer. While the page has ``control``, ``webxr`` emits the poses and the buttons of each message. The
+    stream gives the buzz counts of ``webxr``. It logs how the messages came each ``_ARRIVALS_LOG_SEC`` on the clock of
+    ``control``, in monotonic seconds."""
 
     def _buzz_counts(self) -> dict[str, int]:
         """The last count of the buzzes of each hand, or no hand before the first count."""
         message = self._webxr.buzz.read()
         return {} if message is None else dict(message.data)
 
-    def __init__(self, webxr: 'WebXR', clock: Callable[[], float] = time.monotonic) -> None:
+    def __init__(self, webxr: 'WebXR', control: _PageControl) -> None:
         self._webxr = webxr
-        self._clock = clock
-        self._presses = _ConnectionPresses(webxr.stale_limit)
+        self._control = control
+        self.connected_at = control.clock()
+        # The number of the page as the holder of ``control``, or None before it first has control
+        self._holder: int | None = None
         # A buzz from before the connection does not reach the page
         self._buzzed = self._buzz_counts()
         # The page sends on the socket until the channel opens. The channel can reorder its messages, so a message of
@@ -546,10 +606,15 @@ class _ControllerStream:
         # messages, so a message of the socket that is not newer than each message of the channel does nothing.
         self._newest_ms = -math.inf
         self._newest_channel_ms = -math.inf
-        # The last loss count of each controller on this connection
+        self._arrivals = _ControllerArrivals(self.connected_at * 1000)
+        self._count_from_next_message()
+
+    def _count_from_next_message(self) -> None:
+        """Make the counts of the next message the base, so that the presses and the losses before it do nothing."""
+        self._presses = _ConnectionPresses(self._webxr.stale_limit)
+        # The last loss count of each controller since the page took control
         self._losses: dict[str, int] = {}
         self._stale_touch = False
-        self._arrivals = _ControllerArrivals(clock() * 1000)
 
     def buzzed_hands(self) -> list[str]:
         """The hands whose buzz count grew since the last call."""
@@ -559,7 +624,7 @@ class _ControllerStream:
         return hands
 
     def take_from_socket(self, data: Mapping[str, Any]) -> None:
-        received_ms = self._clock() * 1000
+        received_ms = self._control.clock() * 1000
         if (sent_ms := float(data[_TIMESTAMP])) > self._newest_channel_ms:
             self._take(data, sent_ms, received_ms)
         self._arrivals.came(_MessagePath.SOCKET, received_ms)
@@ -567,9 +632,16 @@ class _ControllerStream:
     def _take(self, data: Mapping[str, Any], sent_ms: float, received_ms: float) -> None:
         self._newest_ms = max(self._newest_ms, sent_ms)
         controller_positions, buttons = parse_controller_message(data)
+        holder = self._control.take(self)
+        if holder is None:
+            return
+        if holder != self._holder:
+            self._holder = holder
+            self._count_from_next_message()
         buttons, stale = self._presses.counted(buttons, sent_ms, received_ms)
         buttons = {
-            side: None if state is None else self._with_total_losses(side, state) for side, state in buttons.items()
+            side: None if state is None else replace(self._with_total_losses(side, state), holder=holder)
+            for side, state in buttons.items()
         }
         right = buttons[RIGHT]
         stale_touch = stale and right is not None and right.touch is not None
@@ -591,7 +663,7 @@ class _ControllerStream:
 
     def _with_total_losses(self, side: str, buttons: ControllerButtons) -> ControllerButtons:
         """``buttons`` with the losses of ``side`` across all connections. The first message of a
-        controller on this connection sets its base, so a loss from before the connection does nothing. A stale message
+        controller since the page took control sets its base, so a loss from before it does nothing. A stale message
         keeps its losses."""
         last = self._losses.get(side, buttons.losses)
         self._losses[side] = buttons.losses
@@ -601,7 +673,7 @@ class _ControllerStream:
     def take_from_channel(self, message: str | bytes) -> str | None:
         """Take a message of ``CONTROLLER_CHANNEL``, and give the reply with the buzz counts, or None before the first
         count."""
-        received_ms = self._clock() * 1000
+        received_ms = self._control.clock() * 1000
         try:
             data = json.loads(message)
             if (sent_ms := float(data[_TIMESTAMP])) > self._newest_ms:
@@ -619,9 +691,9 @@ class _ControllerStream:
 class WebXR(pimm.ControlSystem):
     """WebXR server for a headset or a phone AR controller.
 
-    Serves one frontend at a time. The headset and touch pages get ``frame`` as a WebRTC video track. They send
-    controller messages on ``CONTROLLER_CHANNEL`` of that connection while the channel is open, else on ``/ws``.
-    Phone pose tracking sends its messages on ``/ws`` without video.
+    Serves one frontend at a time, and one page at a time has control. The headset and touch pages get ``frame`` as a
+    WebRTC video track. They send controller messages on ``CONTROLLER_CHANNEL`` of that connection while the channel is
+    open, else on ``/ws``. Phone pose tracking sends its messages on ``/ws`` without video.
 
     Important for iPhone
     - For pose tracking, use a WebXR-capable browser. Touch controls need WebRTC and video frame callbacks.
@@ -643,6 +715,15 @@ class WebXR(pimm.ControlSystem):
                             message. ``CONTROLLER_CHANNEL`` of the video connection of the socket also takes the
                             controller messages, and a message from it that is not newer than each message before it
                             does nothing.
+                            Only the messages of the page in control emit samples. The first headset page that sends a
+                            controller message takes control. It keeps control until its socket closes, or until
+                            another page sends a controller message after ``holder_silence_limit`` with none from the
+                            page in control. While ``keeps_viewers`` is true, only a page that connected after the last
+                            controller message of the page in control takes its control. Each other headset page is a
+                            viewer: it gets the video, and a message with a ``viewer`` field tells it each change. A
+                            phone takes control when it connects and keeps it until its socket closes. Until then, the
+                            server closes each other phone with ``PHONE_BUSY_CODE``. The end of the control of a page
+                            emits a sample that tracks no controller.
                             After a controller message, a message with a ``buzz`` field on the socket names the
                             controllers whose ``buzz`` count grew since the last controller message. It names a
                             controller once, also when its count grew by more than one. A reply on the channel has
@@ -664,6 +745,9 @@ class WebXR(pimm.ControlSystem):
     - use_https: enable HTTPS; set False for iPhone dev.
     - stale_limit: how many seconds later than the delay base of its connection a controller message may come and
       still count its presses. A later message presses nothing. A stale touch sample also loses tracking.
+    - holder_silence_limit: how many seconds a headset page keeps control with no controller message while another page
+      sends them. The socket of a headset that sleeps, or that lost its network, can stay open, and then only this
+      limit lets its next connection take control. A phone has no such limit.
     - video_fps: the frame rate of the frames that ``frame`` receives.
     - pairing_key: the key that a client of `/ws` and `/input` sends. Each client that sends it is paired. With None,
       the server reads the key from a file in the temporary directory when it starts, and makes the file when it is
@@ -692,6 +776,7 @@ class WebXR(pimm.ControlSystem):
         use_https: bool = True,
         sensitivity: float = 1.0,
         stale_limit: float = 0.5,
+        holder_silence_limit: float = 3.0,
         video_fps: int = 30,
         pairing_key: str | None = None,
         ice_servers_file: str | None = None,
@@ -703,6 +788,7 @@ class WebXR(pimm.ControlSystem):
     ):
         utils.check_positive_int(video_fps, 'video_fps')
         utils.check_finite_positive(stale_limit, 'stale_limit')
+        utils.check_finite_positive(holder_silence_limit, 'holder_silence_limit')
         if session_mode is SessionMode.VR and frontend is not Frontend.HEADSET:
             raise ValueError(f'session_mode VR needs the headset frontend, got {frontend!r}')
         if '' in (ssl_keyfile, ssl_certfile) or (ssl_keyfile is None) != (ssl_certfile is None):
@@ -727,13 +813,17 @@ class WebXR(pimm.ControlSystem):
         self.page_input = pimm.ControlSystemEmitter(self)
         # The count of the buzzes of each hand since the start, as a dict. ``/ws`` sends the hands whose count grew.
         self.buzz = pimm.ControlSystemReceiver(self)
+        # Whether a page that is open stays a viewer when the page in control goes, as true or false. It is false while
+        # nothing sends it.
+        self.keeps_viewers = pimm.ControlSystemReceiver(self)
         self.controller_positions = pimm.ControlSystemEmitter(self)
         # The buttons of each controller. Their loss count is the count of ``tracking_losses``.
         self.buttons = pimm.ControlSystemEmitter(self)
-        # The total losses across connections, including phone disconnects and periods of stale touch input.
+        # The total losses across connections, including each release of control and periods of stale touch input.
         self.tracking_losses = {LEFT: 0, RIGHT: 0}
         self.sensitivity = sensitivity
         self.stale_limit = stale_limit
+        self.holder_silence_limit = holder_silence_limit
         self.video_fps = video_fps
         if pairing_key == '':
             raise ValueError('pairing_key must not be empty. Give a key, or None for the key file')
@@ -829,9 +919,9 @@ class WebXR(pimm.ControlSystem):
         """``/ws``: the controller stream from the page, and the setup messages of its video with ``ice_servers``. The
         video peer of a socket closes with the socket."""
 
-        # A phone that sees another phone's Control must not lend it a pose. Both paths for controller
-        # messages belong to the one accepted socket. Headsets still allow additional viewers.
-        phone_connected = False
+        # A phone that sees another phone's Control must not lend it a pose, so a silent phone keeps control.
+        is_phone = self.frontend is Frontend.PHONE
+        control = _PageControl(self, math.inf if is_phone else self.holder_silence_limit)
 
         @app.websocket(CONTROLLER_PATH)
         async def websocket_endpoint(websocket: WebSocket):
@@ -842,12 +932,11 @@ class WebXR(pimm.ControlSystem):
                 logger.warning('WebSocket connection refused: no pairing key or a wrong one')
                 await websocket.close(code=NOT_PAIRED_CODE, reason='not paired')
                 return
-            nonlocal phone_connected
-            if phone_connected:
+            controllers = _ControllerStream(self, control)
+            if is_phone and control.take(controllers) is None:
                 await websocket.close(code=PHONE_BUSY_CODE, reason='another phone is connected')
                 return
             logger.info('WebSocket connection accepted')
-            controllers = _ControllerStream(self)
 
             async def send_signal(message: dict[str, Any]) -> None:
                 await websocket.send_json({SIGNAL_FIELD: message})
@@ -860,10 +949,13 @@ class WebXR(pimm.ControlSystem):
                 self.video_h264,
             )
 
-            phone_connected = self.frontend is Frontend.PHONE
+            told_viewer = False
             try:
                 while not should_stop.value:
                     try:
+                        if (viewer := control.refuses(controllers)) != told_viewer:
+                            await websocket.send_json({VIEWER_FIELD: viewer})
+                            told_viewer = viewer
                         # Use asyncio.wait_for with timeout to avoid blocking indefinitely
                         data = await asyncio.wait_for(websocket.receive_json(), timeout=1)
                         if SIGNAL_FIELD in data:
@@ -884,12 +976,7 @@ class WebXR(pimm.ControlSystem):
                 try:
                     await peer.close()
                 finally:
-                    if phone_connected:
-                        # A receiver may see the new phone before it reads the release. Count that loss too.
-                        self.tracking_losses[RIGHT] += 1
-                        self.controller_positions.emit({LEFT: None, RIGHT: None})
-                        self.buttons.emit({LEFT: None, RIGHT: None})
-                        phone_connected = False
+                    control.release(controllers)
 
     def _server(self, app: FastAPI) -> uvicorn.Server:
         files = None

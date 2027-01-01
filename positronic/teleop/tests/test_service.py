@@ -1,6 +1,7 @@
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -160,7 +161,7 @@ def _buttons(
     presses: dict[Button, int] | None = None,
     losses: int = 0,
 ) -> ControllerButtons:
-    """The buttons that the headset page sends for a controller, with ``losses`` of tracking. With no ``presses``, each
+    """The buttons of a controller of the first page in control, with ``losses`` of tracking. With no ``presses``, each
     button that is down has a press count of 1 and the others of 0. So a sample with a button down after a sample with
     it up is one press."""
     values = [0.0] * (max(Button) + 1)
@@ -169,7 +170,7 @@ def _buttons(
     counts = [int(value >= 0.5) for value in values] if presses is None else [0] * len(values)
     for button, count in (presses or {}).items():
         counts[button] = count
-    return ControllerButtons(tuple(values), tuple(counts), losses)
+    return ControllerButtons(tuple(values), tuple(counts), losses, holder=1)
 
 
 def _controls(*down: Control, presses: dict[Control, int] | None = None, restarted: bool = False) -> ControlSample:
@@ -469,9 +470,9 @@ def _pressed_after(previous: ControllerButtons, buttons: ControllerButtons, view
         for count, value, before in zip(previous.presses, buttons.values, previous.values, strict=True)
     )
     views = previous.press_views or (None,) * len(counts)
-    return ControllerButtons(
-        buttons.values,
-        counts,
+    return replace(
+        buttons,
+        presses=counts,
         press_views=tuple(
             view if new > old else shown for old, new, shown in zip(previous.presses, counts, views, strict=True)
         ),
@@ -580,15 +581,15 @@ class _Headset:
 
     def lose_right_in_a_dropped_sample(self) -> None:
         """Count one more loss of the right controller, as after a sample without it that did not arrive."""
-        buttons = self._buttons
-        self._buttons = ControllerButtons(buttons.values, buttons.presses, buttons.losses + 1)
+        self._buttons = replace(self._buttons, losses=self._buttons.losses + 1)
         self._samples(3)
 
     def press_a_twice_in_one_sample(self) -> None:
         """Count two more presses of A on the right controller in one sample, as a quick double press does."""
         counts = list(self._buttons.presses)
         counts[Button.A] += 2
-        self._buttons = _with_current_view(self._service, ControllerButtons(self._buttons.values, tuple(counts)))
+        views = (self._service.state().button_view,) * len(counts)
+        self._buttons = replace(self._buttons, presses=tuple(counts), press_views=views)
         self._samples(3)
 
     def press_left(self, trigger=0.0, stick=0.0, a=0.0, b=0.0) -> None:
@@ -4594,7 +4595,7 @@ def test_a_stale_touch_sample_ends_the_trial_even_if_a_fresh_sample_follows(
     served.controller_positions._bind(positions, clock=SystemClock())
     served.buttons._bind(buttons, clock=SystemClock())
     now = 0.0
-    stream = webxr._ControllerStream(served, lambda: now)
+    stream = webxr._ControllerStream(served, webxr._PageControl(served, math.inf, lambda: now))
 
     def sample(sent_ms: int, presses: int, trigger: float, *, read: bool = True) -> None:
         nonlocal now
