@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - avrana/main-red-fixture
   pull_request:
     branches:
       - main
