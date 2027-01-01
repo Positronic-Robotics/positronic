@@ -246,7 +246,9 @@ class Servo:
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Brake at the acceleration limit each joint that cannot stop inside its range, and stop a joint at its
         limit."""
-        accel, lower, upper = self.arm.motion.accel, self.arm.lower, self.arm.upper
+        motion, lower, upper = self.arm.motion, self.arm.lower, self.arm.upper
+        # This much stops a joint at its speed limit in one step, so an arm with no acceleration limit brakes at it
+        accel = np.minimum(motion.accel, motion.speed / dt)
         stop_up = np.sqrt(2 * accel * np.maximum(upper - q, 0.0))
         stop_down = np.sqrt(2 * accel * np.maximum(q - lower, 0.0))
         over = (dq > stop_up) | (dq < -stop_down) | (q > upper) | (q < lower)

@@ -166,7 +166,8 @@ def test_a_near_goal_is_reached_as_a_critically_damped_system_of_the_follow_freq
     np.testing.assert_allclose(gone, 1 - (1 + phase) * np.exp(-phase), atol=0.05)
 
 
-@pytest.mark.parametrize('accel', [ACCEL, 30.0])
+@pytest.mark.filterwarnings('error')
+@pytest.mark.parametrize('accel', [ACCEL, 30.0, np.inf])
 def test_a_joint_at_its_goal_on_its_limit_does_not_hold_the_other_joints(accel: float):
     servo = _servo(joint_range=(3, -3.0, START[3]), accel=accel)
     way = np.array([0.3, 0.0, -0.2, 0.0, 0.0, 0.0])
