@@ -264,9 +264,9 @@ def advice(payload: dict) -> str | None:
     if targets := pull_request_targets(payload):
         texts = [text for target in dict.fromkeys(targets) if (text := pull_request_advice(target))]
         return '\n\n'.join(texts) or None
-    if hook_payload.tool_name(payload) not in EDIT_TOOLS or not hook_payload.target_path(payload):
+    if hook_payload.tool_name(payload) not in EDIT_TOOLS or (target := hook_payload.target_path(payload)) is None:
         return None
-    return edit_advice(payload, (hook_payload.cwd(payload) / hook_payload.target_path(payload)).resolve())
+    return edit_advice(payload, (hook_payload.cwd(payload) / target).resolve())
 
 
 def main() -> int:

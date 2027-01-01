@@ -48,10 +48,11 @@ def cwd(payload: dict) -> Path:
     return Path(payload.get(CWD) or Path.cwd())
 
 
-def target_path(payload: dict) -> str:
-    """The file a write-shaped tool call targets, or '' when it names none."""
+def target_path(payload: dict) -> Path | None:
+    """The file a write-shaped tool call targets, or None when it names none."""
     arguments = payload.get(TOOL_INPUT) or {}
-    return str(arguments.get(FILE_PATH) or arguments.get(NOTEBOOK_PATH) or '')
+    path = arguments.get(FILE_PATH) or arguments.get(NOTEBOOK_PATH)
+    return Path(path) if path else None
 
 
 def additional_context(text: str, event: str) -> dict:

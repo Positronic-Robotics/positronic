@@ -14,14 +14,14 @@ def test_it_reads_the_command_a_bash_call_runs():
 
 
 def test_it_reads_the_file_a_write_targets_under_either_name():
-    assert hook_payload.target_path({'tool_input': {'file_path': '/w/x.py'}}) == '/w/x.py'
-    assert hook_payload.target_path({'tool_input': {'notebook_path': '/w/x.ipynb'}}) == '/w/x.ipynb'
+    assert hook_payload.target_path({'tool_input': {'file_path': '/w/x.py'}}) == Path('/w/x.py')
+    assert hook_payload.target_path({'tool_input': {'notebook_path': '/w/x.ipynb'}}) == Path('/w/x.ipynb')
 
 
-def test_a_payload_carrying_neither_reads_empty():
+def test_a_payload_carrying_neither_reads_empty_or_none():
     for payload in ({}, {'tool_input': {}}, {'tool_input': None}):
         assert hook_payload.command(payload) == ''
-        assert hook_payload.target_path(payload) == ''
+        assert hook_payload.target_path(payload) is None
 
 
 def test_the_reply_carries_the_text_where_the_harness_reads_it_for_the_event_it_answers():
