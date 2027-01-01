@@ -109,6 +109,7 @@
 ### Simulation
 - An env-server reset has a `draw` beside its `token`. The token is a function of the scene only. The draw is what one trial alone draws in that scene: the seed of an ABC or LIBERO trial, and the episode index and the seed of a MolmoSpaces trial. All slots of a batch still send one token, and each slot sends its own draw, so an env server with several slots can run trials with different seeds in one batch. RoboLab has no draw, and its messages do not change ([the reset](../positronic/simulator/README.md#the-token-and-the-draw-of-a-reset))
 - An env server or an adapter of your own must change. `EnvProtocol.reset` takes `(token, draws, slots)`, and `reset_slot` takes `(token, draw, slot)`. `EnvAdapter` has a new abstract method, `reset_draw`. `EnvConnection.reset` takes the draw as its second argument and `batch_size` by keyword only
+- A RoboLab or RoboDojo env server ends when its native code takes a memory fault, so each client loses its connection at once. Before, the process stayed alive and answered no client. The fault itself still ends the episodes of the server
 - Update a MolmoSpaces eval and the env server that it dials together. A server of the other version refuses the reset with an error
 
 ### Teleop

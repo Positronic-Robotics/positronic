@@ -39,6 +39,7 @@ import arm_fault
 import cv2  # noqa: F401 -- robolab requires cv2 imported before isaaclab
 import keys
 import link_pose
+import memory_fault
 import numpy as np
 import protocol  # pyright: ignore[reportMissingImports]
 import reset_credit
@@ -73,6 +74,7 @@ AppLauncher.add_app_launcher_args(parser)
 args, _ = parser.parse_known_args()
 args.enable_cameras = True  # not a CLI flag: every robolab runner forces it (the image obs need rendering)
 simulation_app = AppLauncher(args).app
+memory_fault.exit_on_memory_fault()
 
 import omni.kit.app  # noqa: E402
 import omni.timeline  # noqa: E402
