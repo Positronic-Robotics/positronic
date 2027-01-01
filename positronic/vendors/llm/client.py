@@ -140,6 +140,9 @@ def _anthropic_key_pool() -> list[str] | None:
 class Endpoint:
     """Model configuration and recorded generation settings.
 
+    ``timeout`` limits a whole call, with the retries of the SDK. ``attempt_timeout`` limits the wait of each network
+    attempt for an answer. ``None`` gives each attempt the whole ``timeout``, so an attempt that stalls has no retry.
+
     ``cache_breakpoints`` sends each cache point to an OpenAI Responses model as a ``prompt_cache_breakpoint``. Only
     the GPT-5.6 family and later accept it; an earlier model answers a request that carries it with HTTP 400.
     """
@@ -149,10 +152,15 @@ class Endpoint:
         model: str | Model,
         *,
         timeout: float = 120.0,
+        attempt_timeout: float | None = None,
         settings: ModelSettings | None = None,
         cache_breakpoints: bool = False,
     ):
         check_finite_positive(timeout, 'timeout')
+        if attempt_timeout is not None:
+            check_finite_positive(attempt_timeout, 'attempt_timeout')
+            if attempt_timeout > timeout:
+                raise ValueError(f'attempt_timeout {attempt_timeout} s is longer than the timeout {timeout} s')
         # An `OpenAIResponsesModel` exists only after its module loads the SDK of the optional `llm-openai` extra.
         if cache_breakpoints and isinstance(model, Model) and 'pydantic_ai.models.openai' in sys.modules:
             from pydantic_ai.models.openai import OpenAIResponsesModel  # noqa: PLC0415
@@ -164,6 +172,7 @@ class Endpoint:
         # TODO: Represent custom providers without retaining preconstructed SDK models.
         self.model = model
         self.timeout = timeout
+        self.attempt_timeout = attempt_timeout
         self.cache_breakpoints = cache_breakpoints
         defaults = model.settings if isinstance(model, Model) else None
         self.settings: ModelSettings = {**(defaults or {}), **(settings or {})}
@@ -216,11 +225,12 @@ class Endpoint:
                 runner.run(model.__aexit__(None, None, None))
 
     async def _request(self, model: Model, messages: list[ModelMessage], tools: list[ToolDefinition]) -> ModelResponse:
+        attempt_timeout = self.timeout if self.attempt_timeout is None else self.attempt_timeout
         return await asyncio.wait_for(
             model_request(
                 model,
                 messages,
-                model_settings={**self.settings, 'timeout': self.timeout},
+                model_settings={**self.settings, 'timeout': attempt_timeout},
                 model_request_parameters=ModelRequestParameters(function_tools=tools, allow_text_output=False),
             ),
             timeout=self.timeout,

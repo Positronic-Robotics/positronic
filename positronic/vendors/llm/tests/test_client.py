@@ -6,6 +6,7 @@ import pickle
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from contextvars import ContextVar, copy_context
 from copy import copy
 from multiprocessing.reduction import ForkingPickler
@@ -562,6 +563,52 @@ def test_endpoint_deadline_cancels_the_model_request():
     with endpoint.open() as request, pytest.raises(TimeoutError):
         request([ModelRequest.user_text_prompt('stop')], [])
     assert cancelled
+
+
+def stall(requests: list[httpx.Request]) -> Callable:
+    """A reply that never comes: the newest of ``requests`` waits for its own read limit and fails on it."""
+
+    async def reply():
+        limit = requests[-1].extensions['timeout']['read']
+        await asyncio.sleep(limit)
+        raise httpx.ReadTimeout(f'No answer in {limit} s')
+
+    return reply
+
+
+@pytest.mark.parametrize(
+    'model, reply',
+    [
+        pytest.param('openai-responses:test-model', responses_reply, marks=pytest.mark.extra('llm-openai')),
+        pytest.param('anthropic:test-model', anthropic_reply, marks=pytest.mark.extra('llm-anthropic')),
+    ],
+)
+def test_a_stalled_attempt_ends_at_its_own_limit_and_the_call_tries_again(monkeypatch, model, reply):
+    monkeypatch.setenv('OPENAI_API_KEY', 'test')
+    monkeypatch.setenv('ANTHROPIC_API_KEY', 'test')
+    monkeypatch.delenv(ANTHROPIC_API_KEYS_ENV, raising=False)
+    replies = []
+    requests = serve(monkeypatch, replies)
+    replies += [stall(requests), reply('done', FINISHED)]
+    with Endpoint(model, timeout=10.0, attempt_timeout=0.1).open() as request:
+        response = request([ModelRequest.user_text_prompt('stop')], [])
+    assert [call.tool_name for call in response.tool_calls] == ['done']
+    assert len(requests) == 2
+
+
+@pytest.mark.extra('llm-openai')
+def test_an_attempt_without_its_own_limit_can_use_the_whole_timeout(monkeypatch):
+    monkeypatch.setenv('OPENAI_API_KEY', 'test')
+    requests = serve(monkeypatch, [responses_reply('done', FINISHED)])
+    with Endpoint('openai-responses:test-model', timeout=10.0).open() as request:
+        request([ModelRequest.user_text_prompt('stop')], [])
+    assert requests[0].extensions['timeout']['read'] == 10.0
+
+
+@pytest.mark.parametrize('attempt_timeout', [0.0, float('nan'), 10.1])
+def test_endpoint_refuses_an_attempt_limit_that_is_not_in_the_timeout(attempt_timeout):
+    with pytest.raises(ValueError, match='attempt_timeout'):
+        Endpoint('test', timeout=10.0, attempt_timeout=attempt_timeout)
 
 
 def test_endpoint_propagates_model_errors():

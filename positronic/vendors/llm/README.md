@@ -76,7 +76,7 @@ Only the task instruction, the measured hand pose and gripper, the configured ca
 | `done` | `reason` and `hindsight`; end the episode with `PolicyEnd.COMPLETE` |
 | `reveal_frames` | `cameras` and `note`; reveal selected frames in `images=on_demand` mode |
 
-The model must return exactly one tool call. Malformed arguments, unavailable tools, and multiple calls receive explicit correction feedback. Oversized segments are clamped and accepted with the bounded waypoints in the tool result. A path with more than `motion.max_waypoints` waypoints receives correction feedback. Three consecutive invalid replies raise an error. SDK retry defaults apply, and terminal API errors propagate. The overall timeout covers the invocation and its retry waits. The episode has a budget of 100 model invocations, including pictures and corrections; individual network attempts within an invocation do not consume additional budget. Exhaustion ends the episode with `PolicyEnd.GIVE_UP`. The budget is a stop on cost, and the prompt does not state it: a model that knows a call limit can end an episode early to stay inside it.
+The model must return exactly one tool call. Malformed arguments, unavailable tools, and multiple calls receive explicit correction feedback. Oversized segments are clamped and accepted with the bounded waypoints in the tool result. A path with more than `motion.max_waypoints` waypoints receives correction feedback. Three consecutive invalid replies raise an error. SDK retry defaults apply, and terminal API errors propagate. The overall timeout covers the invocation and its retry waits. With `attempt_timeout`, a network attempt that gets no answer in that time fails, and an SDK that retries on a timeout, such as the OpenAI and Anthropic SDKs, sends the request again. Set it longer than the slowest usual answer: a normal answer that takes longer is lost and paid for. The episode has a budget of 100 model invocations, including pictures and corrections; individual network attempts within an invocation do not consume additional budget. Exhaustion ends the episode with `PolicyEnd.GIVE_UP`. The budget is a stop on cost, and the prompt does not state it: a model that knows a call limit can end an episode early to stay inside it.
 
 After `done` or call-budget exhaustion, the run returns its `PolicyEnd`, and the harness ends the episode at once. The episode records `eval.ended_by = policy` and `eval.policy_end`. The `PolicyEnd` is the claim of the model, not a verdict. Each new episode gets a fresh conversation.
 
@@ -96,6 +96,7 @@ Defaults are experimental bounds for supervised testing:
 | `motion.grip_hold` | 0.5 s still at a waypoint that changes the gripper |
 | `motion.max_waypoints` | 5 per path |
 | `timeout` | 120 seconds per model invocation, including retries |
+| `attempt_timeout` | none: each network attempt can use the whole `timeout` |
 | `max_calls` / `max_invalid` | 100 / 3 |
 | `camera_keys` | `image.wrist`, `image.exterior` |
 | `camera_mounts` | none |
