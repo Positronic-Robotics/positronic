@@ -170,6 +170,43 @@ def test_the_gripper_and_the_arm_reach_the_bus_as_one_setpoint():
     np.testing.assert_allclose(bus.targets[-1][:-1], MIDDLE[:-1])
 
 
+# TODO: The bus counts 1 as open and positronic counts 1 as closed, and the driver does not convert between them. Expect
+# ``1 - level`` here once it does.
+def test_the_gripper_target_follows_a_streamed_grip_in_proportion():
+    bus = FakeBus()
+    driver, _, loop = _driven(bus)
+    grip = ManualCommandReceiver()
+    driver.target_grip._bind(grip)
+    levels = [0.0, 0.25, 0.5, 0.75, 1.0]
+
+    for level in levels:
+        grip.push(level)
+        next(loop)
+
+    np.testing.assert_allclose([target[-1] for target in bus.targets], levels)
+
+
+@pytest.mark.parametrize('refused', [np.nan, np.inf, -np.inf])
+def test_the_fingers_keep_their_last_grip_on_a_grip_that_is_not_finite(refused: float):
+    bus = FakeBus()
+    driver, _, loop = _driven(bus)
+    grip, commands = ManualCommandReceiver(), ManualCommandReceiver()
+    driver.target_grip._bind(grip)
+    driver.commands._bind(commands)
+    grip.push(0.25)
+    next(loop)
+
+    grip.push(refused)
+    next(loop)
+    commands.push(command.JointPosition(JOGGED))  # a write of the arm carries the grip that is held
+    next(loop)
+    grip.push(0.75)
+    next(loop)
+
+    assert np.all(np.isfinite(bus.targets))
+    assert [target[-1] for target in bus.targets] == pytest.approx([0.25, 0.25, 0.75])
+
+
 def test_a_streamed_joint_command_reaches_the_bus():
     bus = FakeBus()
     driver, _, loop = _driven(bus)
