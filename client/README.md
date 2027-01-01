@@ -399,7 +399,7 @@ hi@phail.ai.
 ### Choose the station
 
 Two stations of one `rig_shape` can differ, for example in the images that their cameras send. A plan that states its
-own tasks can name one station. Then only that station runs the plan:
+own tasks can name one station, also a plan of your personal organization. Then only that station runs the plan:
 
 ```yaml
 rig_shape: franka
@@ -414,13 +414,12 @@ Each entry of `catalog.embodiments` lists the `stations` of that robot that a pl
 - `images` and `images_at`: the camera images in the newest recording of the station, and the time of that recording.
   The next episode can have other images
 
-`stations` is empty where the key can choose no station. `stations` is null or absent where the platform does not list
-them. `paused`, `images` and `images_at` are null or absent where the platform does not give them. A new station needs
-no new client: `StationName` is a `str` that takes each name.
+`stations` is empty where a plan can name no station of the robot. `stations` is null or absent where the platform does
+not list them. `paused`, `images` and `images_at` are null or absent where the platform does not give them. A new
+station needs no new client: `StationName` is a `str` that takes each name.
 
-The platform decides which organizations can choose a station, and refuses the others with `forbidden`. It refuses a
-station that the plan cannot name with `bad_request`, and `PlatformError.stations` holds the names that the plan can
-state. A platform that does not know the field `station` refuses the plan.
+The platform refuses a station that the plan cannot name with `bad_request`, and `PlatformError.stations` holds the
+names that the plan can state. A platform that does not know the field `station` refuses the plan.
 
 `submissions.get` answers `station`, the station that the plan is set to. It is null where the plan is set to no one
 station. The account that filed a plan can change its station until the plan ends:
