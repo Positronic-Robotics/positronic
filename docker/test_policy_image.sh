@@ -8,7 +8,8 @@
 #
 # Each arg after the image goes to the image's start command.
 #
-# The container gets the token `test` in AUTH_TOKEN, no capabilities, and a Docker network with no egress.
+# The container gets the token `test` in AUTH_TOKEN, no capabilities, 1 GiB of shared memory, and a Docker network
+# with no egress.
 # Every 5 s, the script sends POST /api/v1/keepalive to port 8000 from outside the container, as the
 # platform does. It prints one result line and the end of the log, and exits with 0 only when the server
 # answers 200 with the keepalive answer.
@@ -25,11 +26,13 @@ if [ "${1:-}" = --gpu ]; then
 fi
 image="${1:?usage: $0 [--gpu] <image> [arg...]}"
 shift
-# The policy contract, as positronic names it: `policy_container.POLICY_PORT` and `AUTH_TOKEN_ENV`,
-# `positronic_model_server.protocol.AUTH_HEADER` and `bearer`, `positronic_wire.wire.KEEPALIVE_PATH` and
-# `ALIVE_SECONDS`, and `positronic_wire.websocket` `_MAX_KEEPALIVE_BODY_BYTES`.
+# The policy contract, as positronic names it: `policy_container.POLICY_PORT`, `AUTH_TOKEN_ENV` and
+# `SHARED_MEMORY_BYTES`, `positronic_model_server.protocol.AUTH_HEADER` and `bearer`,
+# `positronic_wire.wire.KEEPALIVE_PATH` and `ALIVE_SECONDS`, and `positronic_wire.websocket`
+# `_MAX_KEEPALIVE_BODY_BYTES`.
 port=8000
 token_env=AUTH_TOKEN
+shared_memory_bytes=1073741824
 auth_header=Authorization
 keepalive_path=/api/v1/keepalive
 alive_key=alive_seconds
@@ -67,6 +70,7 @@ cleanup() {
 docker network create --internal "$network" >/dev/null
 trap 'cleanup "$body" "$curl_errors" "$network" "$cid"' EXIT
 cid=$(docker run -d --pull=always --network "$network" --cap-drop ALL --security-opt no-new-privileges \
+  --shm-size "$shared_memory_bytes" \
   "${gpu_flags[@]}" -e "$token_env=$token" "$image" "$@")
 ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$network\").IPAddress}}" "$cid")
 

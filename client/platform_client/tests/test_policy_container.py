@@ -68,9 +68,17 @@ def test_the_flags_carry_the_published_limits():
     assert _value_of(flags, '--cap-drop') == 'ALL'
     assert _value_of(flags, '--security-opt') == 'no-new-privileges'
     assert _value_of(flags, '--memory') == str(policy_container.MEMORY_BYTES)
+    assert _value_of(flags, '--shm-size') == str(policy_container.SHARED_MEMORY_BYTES)
     assert _value_of(flags, '--cpus') == str(policy_container.CPUS)
     assert _value_of(flags, '--pids-limit') == str(policy_container.PIDS)
     assert _value_of(flags, '--log-opt') == f'max-size={policy_container.LOG_BYTES}'
+
+
+def test_the_image_test_script_gives_the_published_shared_memory():
+    script = (_DOC.parents[1] / 'docker' / 'test_policy_image.sh').read_text()
+    stated = re.findall(r'^shared_memory_bytes=(\d+)$', script, re.MULTILINE)
+    assert stated == [str(policy_container.SHARED_MEMORY_BYTES)]
+    assert re.findall(r'--shm-size (\S+)', script) == ['"$shared_memory_bytes"']
 
 
 def test_the_container_gets_no_swap():
