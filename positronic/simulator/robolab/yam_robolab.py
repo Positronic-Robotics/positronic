@@ -4,6 +4,7 @@ Import it only after the Isaac app starts. It runs in RoboLab's interpreter and 
 """
 
 import copy
+from dataclasses import MISSING
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +13,7 @@ from typing import Any
 import carb  # pyright: ignore[reportMissingImports]
 import isaaclab.envs.mdp as mdp  # pyright: ignore[reportMissingImports]
 import isaaclab.sim as sim_utils  # pyright: ignore[reportMissingImports]
+import torch  # pyright: ignore[reportMissingImports]
 import yam_spec as spec
 from isaaclab.actuators import ImplicitActuatorCfg  # pyright: ignore[reportMissingImports]
 from isaaclab.assets import ArticulationCfg, AssetBaseCfg  # pyright: ignore[reportMissingImports]
@@ -356,23 +358,58 @@ YamProprioceptionObservationCfg = configclass(
 )
 
 
-def _action_term(joints: tuple[str, ...]) -> Any:
-    """The joint targets of ``joints``. A grip in [0, 1] maps linearly from the open finger to the closed finger."""
+class RampedJointPositionAction(mdp.JointPositionAction):
+    """Joint targets that move to the action at the speeds of ``cfg.ramp``, one step per physics step.
+
+    After a reset, the target of an env starts from its measured joints.
+    """
+
+    def __init__(self, cfg: Any, env: Any) -> None:
+        super().__init__(cfg, env)
+        self._physics_dt = env.physics_dt
+        self._target = self.processed_actions
+        self._from_measured = torch.ones(self.num_envs, 1, dtype=torch.bool, device=self.device)
+
+    def reset(self, env_ids: Any = None) -> None:
+        super().reset(env_ids)
+        self._from_measured[slice(None) if env_ids is None else env_ids] = True
+
+    def apply_actions(self) -> None:
+        measured = as_torch(self._asset.data.joint_pos)[:, self._joint_ids]
+        start = torch.where(self._from_measured, measured, self._target)
+        self._target = self.cfg.ramp.step(start, self.processed_actions, self._physics_dt)
+        self._from_measured[:] = False
+        self._asset.set_joint_position_target(self._target, joint_ids=self._joint_ids)
+
+
+@configclass
+class RampedJointPositionActionCfg(mdp.JointPositionActionCfg):
+    class_type: type = RampedJointPositionAction
+    ramp: spec.GripRamp = MISSING  # pyright: ignore[reportAssignmentType]
+
+
+def _action_term(joints: tuple[str, ...], ramp: spec.GripRamp | None) -> Any:
+    """The joint targets of ``joints``. A grip in [0, 1] maps linearly from the open finger to the closed finger, and
+    its target moves at ``ramp`` when there is one."""
     grip = joints[0].endswith(spec.FINGER_JOINT)
-    return mdp.JointPositionActionCfg(
-        asset_name='robot',
-        joint_names=list(joints),
-        preserve_order=True,
-        use_default_offset=False,
-        scale=spec.FINGER_CLOSED - spec.FINGER_OPEN if grip else 1.0,
-        offset=spec.FINGER_OPEN if grip else 0.0,
-    )
+    fields = {
+        'asset_name': 'robot',
+        'joint_names': list(joints),
+        'preserve_order': True,
+        'use_default_offset': False,
+        'scale': spec.FINGER_CLOSED - spec.FINGER_OPEN if grip else 1.0,
+        'offset': spec.FINGER_OPEN if grip else 0.0,
+    }
+    if grip and ramp is not None:
+        return RampedJointPositionActionCfg(**fields, ramp=ramp)
+    return mdp.JointPositionActionCfg(**fields)
 
 
-# The 14 action values, one term per ``yam_spec.ACTION_TERMS`` entry, in its order.
-YamJointPositionActionCfg = configclass(
-    type('YamJointPositionActionCfg', (), {name: _action_term(joints) for name, joints in spec.ACTION_TERMS})
-)
+def actions_cfg(station: spec.Station) -> type:
+    """The cfg class of the 14 action values at ``station``: one term per ``yam_spec.ACTION_TERMS`` entry, in its
+    order."""
+    terms = {name: _action_term(joints, station.fingers.ramp) for name, joints in spec.ACTION_TERMS}
+    return configclass(type('YamJointPositionActionCfg', (), terms))
 
 
 def _camera_names_cfg(station: spec.Station) -> type:
@@ -416,7 +453,7 @@ def register_envs(task: list[str], robot_usd: Path, stand_usd: Path, station: sp
         pattern='*.py',
         env_postfix='YamJointPosition',
         observations_cfg=observation_cfg(),
-        actions_cfg=YamJointPositionActionCfg(),
+        actions_cfg=actions_cfg(station)(),
         robot_cfg=_robot_cfg(robot_usd, stand_usd, station),
         # The robot cfg spawns the three cameras. Listing them here spawns them before the robot.
         camera_cfg=[EgocentricMirroredWideAngleHighCameraCfg],

@@ -81,7 +81,7 @@ def test_every_body_link_collides_and_the_gripper_link_does_not(urdf):
         if name.endswith(f'_{spec.GRIPPER_SITE}'):
             assert not collisions
         elif name.endswith(spec.FINGER_LINKS):
-            assert [c.find('geometry')[0].tag for c in collisions] == ['box', 'box']
+            assert [c.find('geometry')[0].tag for c in collisions] == ['mesh', 'mesh']
         else:
             assert len(collisions) == 1, name
     names = [c.attrib['name'] for c in urdf.iter('collision')]
@@ -114,21 +114,55 @@ def test_the_gripper_link_is_the_gripper_site_of_the_single_arm_model(model):
             assert data.xmat[body] == pytest.approx(single_data.site_xmat[site], abs=1e-7)
 
 
+def _geom_in_wrist(model: mujoco.MjModel, data: mujoco.MjData, side: str, geom: int) -> np.ndarray:
+    """The vertices of a mesh geom in the wrist link of ``side``."""
+    mesh = model.geom_dataid[geom]
+    start = model.mesh_vertadr[mesh]
+    vertices = model.mesh_vert[start : start + model.mesh_vertnum[mesh]]
+    in_world = vertices @ data.geom_xmat[geom].reshape(3, 3).T + data.geom_xpos[geom]
+    wrist = model.body(f'{side}_{spec.WRIST_LINK}').id
+    return (in_world - data.xpos[wrist]) @ data.xmat[wrist].reshape(3, 3)
+
+
 @pytest.mark.parametrize('side', spec.SIDES)
 def test_the_pads_meet_on_the_wrist_axis_when_closed_and_open_95_mm(model, side):
     data = mujoco.MjData(model)
-    wrist = model.body(f'{side}_{spec.WRIST_LINK}').id
     for travel, gap in ((spec.FINGER_CLOSED, 0.0), (spec.FINGER_OPEN, 0.095)):
         _set_joints(model, data, side, {spec.FINGER_JOINT: travel, spec.FINGER_MIMIC_JOINT: travel})
-        rot, pos = data.xmat[wrist].reshape(3, 3), data.xpos[wrist]
-        faces = []
-        for finger, inner in (('tip_left', 1), ('tip_right', -1)):
-            geom = model.geom(f'{side}_{finger}_pad').id
-            center = (data.geom_xpos[geom] - pos) @ rot
-            half = np.abs(rot.T @ data.geom_xmat[geom].reshape(3, 3)) @ model.geom_size[geom]
-            faces.append(center[1] + inner * half[1])
-        assert faces[1] - faces[0] == pytest.approx(gap, abs=1e-6)
-        assert faces[0] + faces[1] == pytest.approx(0.0, abs=1e-6)
+        left, right = (
+            _geom_in_wrist(model, data, side, model.geom(f'{side}_{finger}_pad').id) for finger in spec.FINGER_LINKS
+        )
+        assert right[:, 1].min() - left[:, 1].max() == pytest.approx(gap, abs=1e-6)
+        assert right[:, 1].min() + left[:, 1].max() == pytest.approx(0.0, abs=1e-6)
+
+
+@pytest.mark.parametrize('side', spec.SIDES)
+@pytest.mark.parametrize('finger', spec.FINGER_LINKS)
+def test_the_finger_colliders_follow_the_outline_of_the_i2rt_tip(model: mujoco.MjModel, side: str, finger: str):
+    data = mujoco.MjData(model)
+    mujoco.mj_kinematics(model, data)
+    (visual,) = [
+        geom
+        for geom in range(model.ngeom)
+        if model.geom_bodyid[geom] == model.body(f'{side}_{finger}').id and model.geom_contype[geom] == 0
+    ]
+    tip = _geom_in_wrist(model, data, side, visual)
+    pad, carriage = (
+        _geom_in_wrist(model, data, side, model.geom(f'{side}_{finger}_{part}').id)
+        for part in (spec.PAD_BOX, spec.CARRIAGE_BOX)
+    )
+    assert pad[:, 2].min() == pytest.approx(tip[:, 2].min(), abs=1e-4)
+    assert carriage[:, 2].min() == pytest.approx(pad[:, 2].max(), abs=1e-6)
+    box = spec.FINGER_BOXES[spec.CARRIAGE_BOX]
+    assert carriage[:, 2].max() == pytest.approx(box['center'][2] + box['size'][2] / 2, abs=1e-6)
+    # The levels where the i2rt tip has vertices all around: the ends of the pad and the widest part of the carriage.
+    for part, z in ((pad, pad[:, 2].min()), (pad, pad[:, 2].max()), (carriage, -0.0757)):
+        ring, slab = part[np.isclose(part[:, 2], z, atol=1e-6)], tip[np.abs(tip[:, 2] - z) < 2e-3]
+        assert np.ptp(ring[:, 0]) == pytest.approx(np.ptp(slab[:, 0]), abs=2.5e-3)
+        assert np.abs(ring[:, 1]).max() == pytest.approx(np.abs(slab[:, 1]).max(), abs=1e-3)
+    # The inner face of the carriage recedes from the pad plane, as the tip does.
+    recess = [np.abs(carriage[np.isclose(carriage[:, 2], z, atol=1e-6)][:, 1]).min() for z in (-0.1162, -0.0757)]
+    assert recess == pytest.approx([0.2e-3, 2.62e-3], abs=1e-6)
 
 
 def test_the_robolab_labels_name_links_and_joints_of_the_urdf(urdf):
@@ -463,6 +497,26 @@ def test_the_abc_fingers_take_the_finger_drive_and_pad_friction_of_abc():
     rig = spec.YAMBOX.fingers
     assert (rig.stiffness, rig.damping, rig.effort, rig.velocity) == (10000.0, 50.0, 40.0, 0.2)
     assert (rig.armature, rig.pad_friction, rig.carriage_friction) == (None, None, None)
+
+
+def test_the_abc_fingers_keep_the_boxes_and_jump_to_the_grip():
+    assert spec.ABC.fingers.ramp is None
+    colliders = [c for c in ET.fromstring(spec.bimanual_urdf(spec.ABC)).iter('collision') if 'tip' in c.attrib['name']]
+    assert len(colliders) == 2 * len(spec.SIDES) * len(spec.FINGER_LINKS)
+    assert all(collider.find('geometry/box') is not None for collider in colliders)
+
+
+def test_the_box_station_closes_at_the_speed_of_the_rig_and_opens_at_the_drive_limit():
+    ramp = spec.YAMBOX.fingers.ramp
+    assert ramp is not None
+    assert (ramp.close, ramp.open) == (0.0875, spec.YAMBOX.fingers.velocity)
+
+
+def test_a_grip_ramp_moves_at_its_speeds_and_stops_at_the_goal():
+    ramp = spec.GripRamp(close=0.1, open=0.2)
+    target = np.array([0.04, 0.04, 0.04, 0.04])
+    goal = np.array([0.0, 0.0395, 0.06, 0.0405])
+    np.testing.assert_allclose(ramp.step(target, goal, dt=0.01), [0.039, 0.0395, 0.042, 0.0405], atol=1e-12)
 
 
 def test_finger_box_tells_the_pad_from_the_carriage_by_size_in_any_order():

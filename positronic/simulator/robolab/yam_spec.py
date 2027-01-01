@@ -238,32 +238,65 @@ AMBIENT_COLOR = (0.1, 0.1, 0.1)  # RTX's default, kept so that ``ambient`` keeps
 
 
 @dataclass(frozen=True)
-class Fingers:
-    """The drive of each finger joint and the friction of the finger colliders.
+class GripRamp:
+    """The speeds, in m/s, at which a finger target moves to the commanded grip."""
 
-    ``effort`` caps the grasp force of each finger. ``armature`` None keeps the value of the URDF import. A friction of
-    None leaves those colliders on the scene's default material.
+    close: float
+    open: float
+
+    def step(self, target: Any, goal: Any, dt: float) -> Any:
+        """``target`` moved toward ``goal`` for ``dt`` seconds. Both are finger travels, as numpy or torch arrays."""
+        return target + (goal - target).clip(-self.close * dt, self.open * dt)
+
+
+@dataclass(frozen=True)
+class Fingers:
+    """The drive of each finger joint, and the shape and the friction of the finger colliders.
+
+    ``effort`` caps the grasp force of each finger. ``velocity`` is the PhysX speed limit, which also lowers the force
+    of a stalled finger. ``ramp`` None sets the finger target to the commanded grip at once. ``armature`` None keeps the
+    value of the URDF import. ``tip_meshes`` takes the outline of the i2rt tip in place of ``FINGER_BOXES``. A friction
+    of None leaves those colliders on the scene's default material.
     """
 
     stiffness: float  # N/m
     damping: float  # N s/m
     effort: float  # N
     velocity: float  # m/s
+    ramp: GripRamp | None
     armature: float | None  # kg
+    tip_meshes: bool
     pad_friction: float | None
     carriage_friction: float | None
 
 
-# Assumed values: no measured grasp force of the linear_4310 gripper is available.
+# The drive values are assumed: no measured grasp force of the linear_4310 gripper is available. The closing speed is
+# measured on the YAM rig.
 YAMBOX_FINGERS = Fingers(
-    stiffness=10000.0, damping=50.0, effort=40.0, velocity=0.2, armature=None, pad_friction=None, carriage_friction=None
+    stiffness=10000.0,
+    damping=50.0,
+    effort=40.0,
+    velocity=0.2,
+    ramp=GripRamp(close=0.0875, open=0.2),
+    armature=None,
+    tip_meshes=True,
+    pad_friction=None,
+    carriage_friction=None,
 )
 # The ``finger`` class of ABC's YAM model: a position actuator of kp 400 and kv 14 with no force range, armature 0.1.
 # ABC caps neither the force nor the speed; kp 400 over the 0.0475 m travel gives at most 19 N, so these caps never
 # bind. The pads are ABC's pad boxes, friction 4.0 at priority 2; the carriage is ABC's finger capsules, friction 2.0.
 # The joint frictionloss of 0.1 N stays out: PhysX's joint friction is a coefficient, not a force.
 ABC_FINGERS = Fingers(
-    stiffness=400.0, damping=14.0, effort=100.0, velocity=10.0, armature=0.1, pad_friction=4.0, carriage_friction=2.0
+    stiffness=400.0,
+    damping=14.0,
+    effort=100.0,
+    velocity=10.0,
+    ramp=None,
+    armature=0.1,
+    tip_meshes=False,
+    pad_friction=4.0,
+    carriage_friction=2.0,
 )
 
 
@@ -452,15 +485,25 @@ def _matrix_rpy(r: np.ndarray) -> tuple[float, float, float]:
     return float(roll), float(pitch), float(yaw)
 
 
-def _finger_collisions(link: ET.Element, side: str, finger: str, joint_in_wrist: np.ndarray) -> None:
-    """The pad and carriage boxes of ``finger`` in its link frame, at finger travel 0."""
+def _finger_collisions(
+    link: ET.Element, side: str, finger: str, joint_in_wrist: np.ndarray, mesh_dir: Path | None
+) -> None:
+    """The pad and the carriage of ``finger`` in its link frame, at finger travel 0: the convex meshes
+    ``<finger>_<part>.stl`` of ``mesh_dir``, or ``FINGER_BOXES`` when it is None."""
     mirror = 1.0 if finger == 'tip_left' else -1.0
     wrist_in_tip = np.linalg.inv(joint_in_wrist)
-    for name, box in FINGER_BOXES.items():
-        cx, cy, cz = box['center']
-        center = wrist_in_tip @ np.array([cx, mirror * cy, cz, 1.0])
-        rpy = _matrix_rpy(wrist_in_tip[:3, :3])
-        _box(link, 'collision', center[:3], rpy, box['size'], name=f'{side}_{finger}_{name}')
+    rpy = _matrix_rpy(wrist_in_tip[:3, :3])
+    for part, box in FINGER_BOXES.items():
+        name = f'{side}_{finger}_{part}'
+        if mesh_dir is None:
+            cx, cy, cz = box['center']
+            center = wrist_in_tip @ np.array([cx, mirror * cy, cz, 1.0])
+            _box(link, 'collision', center[:3], rpy, box['size'], name=name)
+        else:
+            collision = ET.SubElement(link, 'collision', name=name)
+            _origin(collision, wrist_in_tip[:3, 3], rpy)
+            geometry = ET.SubElement(collision, 'geometry')
+            ET.SubElement(geometry, 'mesh', filename=str(mesh_dir / f'{finger}_{part}.stl'))
 
 
 # The links that collide with their visual mesh. The USD import makes each mesh a convex hull.
@@ -504,7 +547,7 @@ def _prefixed_arm(source: ET.Element, mesh_dir: Path, side: str, fingers: Finger
             collision.extend(copy.deepcopy(child) for child in visual if child.tag in ('origin', 'geometry'))
         elif name in FINGER_LINKS:
             joint = FINGER_JOINT if name == 'tip_left' else FINGER_MIMIC_JOINT
-            _finger_collisions(new, side, name, _joint_frame(joints[joint]))
+            _finger_collisions(new, side, name, _joint_frame(joints[joint]), mesh_dir if fingers.tip_meshes else None)
         out.append(new)
     for name, joint in joints.items():
         new = _prefixed(joint, side)
