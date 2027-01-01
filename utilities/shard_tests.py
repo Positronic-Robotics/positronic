@@ -1,7 +1,9 @@
-"""Split pytest test files across CI shards using greedy file-size balancing.
+"""Split pytest test files across CI shards so that each shard takes about the same time.
 
 Reads ``testpaths``, ``python_files``, and ``--ignore=`` entries from ``pyproject.toml`` so the union of all shards
 matches the default ``pytest`` file discovery, minus any extra ``--ignore`` paths passed on the command line.
+
+``[tool.shard_tests]`` gives the test time of each slow file. The size of any other file gives an estimate.
 """
 
 from __future__ import annotations
@@ -12,7 +14,7 @@ import shlex
 import subprocess
 import sys
 import tomllib
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,19 +62,26 @@ def discover_test_files(root: Path = ROOT, extra_ignores: Sequence[Path] = ()) -
     return sorted(found)
 
 
-def shard_files(files: Sequence[Path], shards: int, shard: int, root: Path = ROOT) -> list[Path]:
-    """Partition ``files`` into ``shards`` balanced buckets by file size and return bucket ``shard``."""
+def estimate_seconds(files: Sequence[Path], root: Path = ROOT) -> dict[Path, float]:
+    """Return the expected test time of each file, from ``[tool.shard_tests]`` in ``pyproject.toml``."""
+    table = tomllib.loads((root / 'pyproject.toml').read_text())['tool']['shard_tests']
+    measured: dict[str, float] = table['file_seconds']
+    seconds_per_byte = table['seconds_per_kilobyte'] / 1000
+    return {path: measured.get(path.as_posix(), (root / path).stat().st_size * seconds_per_byte) for path in files}
+
+
+def shard_files(seconds: Mapping[Path, float], shards: int, shard: int) -> list[Path]:
+    """Partition the files of ``seconds`` into ``shards`` buckets of about equal time and return bucket ``shard``."""
     if shards < 1:
         raise ValueError(f'shards must be >= 1, got {shards}')
     if not 0 <= shard < shards:
         raise ValueError(f'shard must be in [0, {shards}), got {shard}')
-    weighted = sorted(files, key=lambda p: (-(root / p).stat().st_size, p.as_posix()))
-    loads = [0] * shards
+    loads = [0.0] * shards
     buckets: list[list[Path]] = [[] for _ in range(shards)]
-    for path in weighted:
+    for path in sorted(seconds, key=lambda p: (-seconds[p], p.as_posix())):
         idx = min(range(shards), key=lambda i: (loads[i], i))
         buckets[idx].append(path)
-        loads[idx] += (root / path).stat().st_size
+        loads[idx] += seconds[path]
     return sorted(buckets[shard])
 
 
@@ -88,7 +97,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     files = discover_test_files(ROOT, args.ignore)
-    selected = shard_files(files, args.shards, args.shard, ROOT)
+    selected = shard_files(estimate_seconds(files, ROOT), args.shards, args.shard)
     if args.list:
         for path in selected:
             print(path.as_posix())
