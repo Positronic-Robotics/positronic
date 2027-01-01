@@ -1,0 +1,12 @@
+This adapter serves Optimist (https://github.com/MaxSobolMark/Optimist). This repository holds no Optimist code and no
+Optimist weights.
+
+The Optimist code is under the Apache License 2.0. The Optimist weights are under the LTX-2.x Community License
+Agreement of Lightricks, which the model card states. Optimist's policy server and its checker model run in Optimist's
+own environment, from an Optimist checkout that the user supplies.
+
+The request format, the camera crops and the composite in codecs.py and episode.py, the gripper axes, the task graph
+format and the checker prompt in task_graph.py are facts that Optimist's code states, at commit
+2cb8a0e5218f596976bb534ec1f05a34437a6fd2.
+
+Positronic wrote this adapter. It is not an official product of the Optimist authors.
