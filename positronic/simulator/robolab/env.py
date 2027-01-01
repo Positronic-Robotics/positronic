@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 import arm_fault
+import contact_pairs
 import cv2  # noqa: F401 -- robolab requires cv2 imported before isaaclab
 import keys
 import link_pose
@@ -214,20 +215,20 @@ class RobolabEnv(EnvProtocol):
             self._register(task, cameras)
             self._registered[task] = cameras
         env_name = get_envs(task=task)[0]
-        scene: Any = env_name
+        # ``create_env`` parses a named scene with these arguments and builds its registered entry point,
+        # ``RobolabEnv``, from the cfg; a parsed cfg goes to the same class.
+        scene = parse_env_cfg(
+            env_name,
+            device=args.device,
+            seed=0,
+            num_envs=self._num_envs,
+            env_spacing=None,
+            eye=None,
+            lookat=None,
+            use_fabric=True,
+        )
+        contact_pairs.remove_unread(scene)
         if episode_length_s is not None:
-            # ``create_env`` parses a named scene with these arguments and builds its registered entry point,
-            # ``RobolabEnv``, from the cfg; a parsed cfg goes to the same class, with the episode length replaced.
-            scene = parse_env_cfg(
-                env_name,
-                device=args.device,
-                seed=0,
-                num_envs=self._num_envs,
-                env_spacing=None,
-                eye=None,
-                lookat=None,
-                use_fabric=True,
-            )
             scene.episode_length_s = episode_length_s
             # RoboLab takes a time-out within two control steps for a physics artifact and resets the clone in
             # place, so such an episode never ends.
