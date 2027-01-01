@@ -184,6 +184,23 @@ def test_a_closed_grip_reaches_the_arm_as_the_joint_at_its_lower_limit():
     assert arm.gripper_goals[-1] == pytest.approx(0.0)
 
 
+def test_the_finger_goal_follows_a_streamed_grip_in_proportion():
+    arm = FakeArm()
+    driver, _, loop = _driven(arm)
+    grip = ManualCommandReceiver()
+    driver.target_grip._bind(grip)
+    _homed(loop)
+    levels = np.array([0.0, 0.25, 0.5, 0.75, 1.0])
+
+    goals = []
+    for level in levels:
+        grip.push(float(level))
+        _settle(loop, 100)  # the fingers are paced by their own velocity limit
+        goals.append(arm.gripper_goals[-1])
+
+    np.testing.assert_allclose(goals, (1.0 - levels) * GRIP_OPEN_M, rtol=0, atol=1e-6)
+
+
 def test_the_fingers_are_never_asked_for_more_than_they_may_travel_in_a_tick():
     """A trigger let go of asks for the whole range at once, which is metres a second past the joint's own
     limit -- and a joint past its limit faults the controller."""

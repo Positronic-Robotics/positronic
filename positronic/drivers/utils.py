@@ -361,15 +361,20 @@ _GRIP_TIMEOUT_S = 3.0  # fingers stopped by what they are holding never reach th
 _GRIP_TOL = 0.05  # the fingers report width, so arrival is judged from the reading
 
 
+def finite_grip(grip: float) -> float:
+    """``grip`` as a float; raises what is no width at all."""
+    grip = float(grip)
+    if not math.isfinite(grip):
+        raise ValueError(f'{grip} is not a grip width')
+    return grip
+
+
 def _clamped(grip: float) -> float:
     """``grip`` saturated to the range the fingers report back; raises what is no width at all.
 
     ``min``/``max`` order NaN by whichever side it lands on, so saturating it silently yields a width.
     """
-    grip = float(grip)
-    if not math.isfinite(grip):
-        raise ValueError(f'{grip} is not a grip width')
-    return max(0.0, min(1.0, grip))
+    return max(0.0, min(1.0, finite_grip(grip)))
 
 
 def grip_setpoint(moves: Moves[float], grip: float, now: float) -> float | None:

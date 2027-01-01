@@ -404,6 +404,25 @@ def test_the_gripper_actuator_follows_a_streamed_grip_in_proportion():
     np.testing.assert_allclose(commanded, closed + (1.0 - sweep) * (opened - closed), rtol=0, atol=1e-6)
 
 
+@pytest.mark.parametrize('grip', [float('nan'), float('inf'), float('-inf')])
+def test_the_gripper_actuator_keeps_its_last_grip_on_a_grip_that_is_not_finite(grip: float):
+    sim = MujocoSim(MODEL, loaders=())
+    actuator = sim._gripper_actuator
+    closed, opened = sim.model.actuator(actuator).ctrlrange
+
+    with pimm.World(virtual_time=True) as world:
+        target_grip = world.pair(sim.target_grip)
+        scheduler = world.start([sim])
+        commanded = []
+        for sent in (0.25, grip, 0.75):
+            target_grip.emit(sent)
+            drive_scheduler(scheduler, steps=5)
+            commanded.append(sim.data.actuator(actuator).ctrl.item())
+
+    openings = np.array([0.75, 0.75, 0.25])
+    np.testing.assert_allclose(commanded, closed + openings * (opened - closed), rtol=0, atol=1e-6)
+
+
 # The return into reach after targets out of reach
 TIMING = reach_return.Timing()
 # The grip point at rest, turned about the base axis by these angles, with the grip as at rest. The base sits at the

@@ -12,7 +12,7 @@ from positronic.drivers.roboarm import command as roboarm_command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.kinematics import Kinematics
 from positronic.drivers.roboarm.models import GRIPPER_SITE, attach_frame
-from positronic.drivers.utils import CommandReceipt, DriverRun, MoveStatus, log_failure
+from positronic.drivers.utils import CommandReceipt, DriverRun, MoveStatus, finite_grip, log_failure
 
 
 class SO101State(State, pimm.shared_memory.NumpySMAdapter):
@@ -146,8 +146,8 @@ class _Arm(DriverRun[roboarm_command.CommandType]):
             self._qpos, self._qpos_receipt, self._unsent = np.asarray(self.q_norm[:-1]), None, True
 
     def hold_grip(self, grip: float) -> None:
-        """Hold the fingers at ``grip``."""
-        self._grip, self._unsent = grip, True
+        """Hold the fingers at ``grip``; raises what is no width at all."""
+        self._grip, self._unsent = finite_grip(grip), True
 
     def track(self, cmd: roboarm_command.CommandType, receipt: CommandReceipt | None) -> None:
         """Hold the arm at the setpoint ``cmd`` asks for, with nobody waiting on the arrival. ``receipt`` is of
@@ -237,7 +237,8 @@ class Robot(pimm.ControlSystem):
             while not should_stop.value:
                 arm.read()
                 if (grip := pimm.value_updated(self.target_grip)) is not None:
-                    arm.hold_grip(grip)
+                    with log_failure(grip):
+                        arm.hold_grip(grip)
                 arm.settle()
                 asked = arm.moves.next_request()
                 receipt = arm.moves.take()
