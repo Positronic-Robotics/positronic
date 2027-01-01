@@ -62,7 +62,8 @@ def starts_with_zero_fill(raw_bgra: np.ndarray) -> bool:
     return bool(np.all(raw_bgra[0, :, :3] == ZERO_FILL_BGR))
 
 
-# A ZED can keep sending images near 6 or 20 of 255 with no error from the SDK. The dimmest real view reads near 50.
+# A ZED can keep sending images near 6 or 20 of 255 with no error from the SDK. A dim real view reads near 50. The view
+# of a good wrist camera in a dark bin can read near 19.
 NEAR_BLACK_MEAN_LEVEL = 32
 
 
@@ -95,6 +96,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         image_enhancement: bool = False,
         mono: bool = False,
         model: str | None = None,
+        scene_can_be_dark: bool = False,
     ):
         """
         StereoLabs camera driver.
@@ -123,6 +125,9 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
             mono: (bool) Open a single-sensor camera (e.g. ZED X One) via ``sl.CameraOne``. Mono cameras
                   support only ``view='left'``, ``depth_mode='none'``, no image enhancement and no bound ``stereo``.
             model: The model of the camera that the meta names. None names no model.
+            scene_can_be_dark: Whether a good camera can see a dark scene for longer than ``NEAR_BLACK_FAULT_SEC``,
+                        as on a wrist. Near-black images then give a camera error only until the first image of each
+                        open that is not near-black.
         """
         super().__init__()
         if depth_mode not in get_args(DepthModeName):
@@ -154,6 +159,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         self._depth_mask_requested = depth_mask
         self._mono = mono
         self._model_name = model
+        self._scene_can_be_dark = scene_can_be_dark
 
         self.max_depth = max_depth
         self._depth_size = depth_size
@@ -200,6 +206,8 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         self._model: sl.MODEL | None = None
         # The time of the first image of the current run of near-black images. None when the last image was not one.
         self._near_black_since: float | None = None
+        # Whether images that stay near-black are a camera error now
+        self._near_black_is_fault = True
         # The hand-off time of the last frame sent. A recorder refuses a time that decreases.
         self._last_handoff_ns: int | None = None
         # The `unshifted_rows` of the last frame with no zero fill
@@ -237,7 +245,8 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
     STALE_FRAME_SEC = 1.0
     # A ready call grabs again after a torn frame, up to this many grabs.
     READY_GRABS = 3
-    # A camera whose images stay near-black this long holds a camera error. Each open starts the count again.
+    # A camera whose images stay near-black this long holds a camera error, within the limit that `scene_can_be_dark`
+    # sets. Each open starts the count again.
     NEAR_BLACK_FAULT_SEC = 5.0
     # While the side-by-side retrieves fail, the driver logs the first failure and then each this many failures.
     STEREO_FAILURE_LOG_EVERY = 150
@@ -359,6 +368,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
             self.stereo_meta.emit({CAMERA_MATRIX: self._camera_matrix(left), EYE_SIZE: eye_size})
         self._error = None
         self._near_black_since = None
+        self._near_black_is_fault = True
 
     @staticmethod
     def _camera_matrix(lens: 'sl.CameraParameters') -> list[list[float]]:
@@ -630,9 +640,10 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
         now = clock.now()
         if not is_near_black(bgra):
             self._near_black_since = None
+            self._near_black_is_fault = not self._scene_can_be_dark
         elif self._near_black_since is None:
             self._near_black_since = now
-        elif now - self._near_black_since >= self.NEAR_BLACK_FAULT_SEC:
+        elif self._near_black_is_fault and now - self._near_black_since >= self.NEAR_BLACK_FAULT_SEC:
             message = f'Camera {self._serial_number} sent near-black images for {self.NEAR_BLACK_FAULT_SEC:g} s'
             self._hold(DeviceFault(message, FaultKind.CAMERA))
             return GrabOutcome.NEAR_BLACK
