@@ -8,6 +8,7 @@ import importlib
 
 # ``env`` launches the Isaac app, so it comes before the import of the robot module.
 from env import RobolabEnv, args, parser, simulation_app, telemetry
+from physx_errors import PhysxEnv, PhysxErrors, exit_when_env_lost
 from server import EnvServer
 
 
@@ -29,8 +30,8 @@ def main() -> None:
         parser.error('--robot is required')
     # Under --timing the parent forwards the telemetry dir + run id via the environment; the server then
     # writes its own ``env.spans.jsonl`` sidecar. Inert otherwise.
-    with telemetry.bind_from_env():
-        env = _robot_env(args.robot)(args.max_envs)
+    with exit_when_env_lost(), telemetry.bind_from_env():
+        env = PhysxEnv(_robot_env(args.robot)(args.max_envs), PhysxErrors.of_isaac_sim().failure)
         EnvServer(env, args.host, args.port, join_deadline=args.join_deadline).serve_forever()
     simulation_app.close()
 

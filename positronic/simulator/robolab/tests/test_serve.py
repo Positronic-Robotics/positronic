@@ -7,14 +7,25 @@
 import importlib.util
 import sys
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
+
+from positronic.simulator.env_server import physx_errors
+from positronic.simulator.env_server.server import EnvLost
 
 
 class _RobolabEnv:
     """Stands in for ``env.RobolabEnv``."""
+
+    def __init__(self, max_envs: int):
+        pass
+
+    def step(self, actions: dict[int, Any]) -> dict[int, Any]:
+        return actions
 
 
 _ROBOT_MODULE = """
@@ -30,11 +41,21 @@ class NotAnEnv:
 """
 
 
+_ARGS = SimpleNamespace(robot='arm_env:ArmEnv', max_envs=2, host='localhost', port=1, join_deadline=1.0)
+
+
 @pytest.fixture
-def robot_env(monkeypatch, tmp_path) -> Iterator[Callable[[str], type]]:
-    """``serve._robot_env``, with the module ``arm_env`` of a robot on the path."""
-    stub_env = SimpleNamespace(RobolabEnv=_RobolabEnv, args=None, parser=None, simulation_app=None, telemetry=None)
+def serve(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[ModuleType]:
+    """``serve.py``, with the module ``arm_env`` of a robot on the path."""
+    stub_env = SimpleNamespace(
+        RobolabEnv=_RobolabEnv,
+        args=_ARGS,
+        parser=None,
+        simulation_app=SimpleNamespace(close=lambda: None),
+        telemetry=SimpleNamespace(bind_from_env=nullcontext),
+    )
     monkeypatch.setitem(sys.modules, 'env', stub_env)
+    monkeypatch.setitem(sys.modules, 'physx_errors', physx_errors)
     monkeypatch.setitem(sys.modules, 'server', SimpleNamespace(EnvServer=None))
     (tmp_path / 'arm_env.py').write_text(_ROBOT_MODULE)
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -42,8 +63,13 @@ def robot_env(monkeypatch, tmp_path) -> Iterator[Callable[[str], type]]:
     assert spec is not None and spec.loader is not None
     serve = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(serve)
-    yield serve._robot_env
+    yield serve
     sys.modules.pop('arm_env', None)
+
+
+@pytest.fixture
+def robot_env(serve: ModuleType) -> Callable[[str], type]:
+    return serve._robot_env
 
 
 def test_a_robot_is_the_robolab_env_subclass_that_its_name_names(robot_env):
@@ -67,3 +93,23 @@ def test_a_robot_name_whose_module_has_no_such_class_is_refused(robot_env):
 def test_a_class_that_is_no_robolab_env_subclass_is_refused(robot_env):
     with pytest.raises(TypeError, match='no RobolabEnv subclass'):
         robot_env('arm_env:NotAnEnv')
+
+
+def test_the_served_env_is_lost_when_physx_can_simulate_no_more(serve: ModuleType, monkeypatch: pytest.MonkeyPatch):
+    failures: list[str] = []
+    errors = SimpleNamespace(failure=lambda: next(iter(failures), None))
+    monkeypatch.setattr(physx_errors.PhysxErrors, 'of_isaac_sim', lambda: errors)
+    served: list[Any] = []
+
+    def env_server(env: Any, *_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        served.append(env)
+        return SimpleNamespace(serve_forever=lambda: None)
+
+    monkeypatch.setattr(serve, 'EnvServer', env_server)
+    serve.main()
+    (env,) = served
+    assert env.step({0: 'action'}) == {0: 'action'}
+    failures.append('Simulation cannot continue!')
+
+    with pytest.raises(EnvLost, match='Simulation cannot continue!'):
+        env.step({0: 'action'})
