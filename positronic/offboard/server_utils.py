@@ -4,6 +4,7 @@ Each logs how long it has run every few seconds, so a load that takes minutes sh
 """
 
 import logging
+import socket
 import threading
 import time
 from collections.abc import Callable
@@ -47,6 +48,18 @@ def warmup(policy: Model, obs: dict[str, Any]) -> None:
         cleanup = policy.end_session(session_id)
         if cleanup is not None:
             cleanup.result()
+
+
+def refuse_held_port(port: int) -> None:
+    """Raise ``OSError`` where a process listens on the loopback ``port``, which a readiness probe would reach in
+    place of a new backend."""
+    with socket.socket() as probe:
+        # The closed connections of a stopped backend stay on its port for a minute, and no process holds it.
+        probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            probe.bind(('127.0.0.1', port))
+        except OSError as error:
+            raise OSError(error.errno, f'Port {port}: {error.strerror}') from error
 
 
 def wait_for_subprocess_ready(

@@ -20,7 +20,7 @@ from pimm.logging import init_logging
 from positronic import keys
 from positronic.offboard.roboarena import RoboarenaClient
 from positronic.offboard.server import serve
-from positronic.offboard.server_utils import wait_for_subprocess_ready, warmup
+from positronic.offboard.server_utils import refuse_held_port, wait_for_subprocess_ready, warmup
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Sequential
 from positronic.policy import keys as policy_keys
@@ -88,6 +88,7 @@ def cosmos3_model(checkpoint: str, revision: str | None, nvidia_python: str, bac
     command += ['--host', BACKEND_HOST, '--port', str(backend_port)]
     if revision is not None:
         command += ['--hf-revision', revision]
+    refuse_held_port(backend_port)
     backend = subprocess.Popen(command)
     meta = {policy_keys.CHECKPOINT_ID: checkpoint, policy_keys.TYPE: 'cosmos3', 'revision': revision}
     model = Cosmos3Model(backend, backend_port, meta)

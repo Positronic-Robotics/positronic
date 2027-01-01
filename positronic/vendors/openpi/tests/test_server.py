@@ -45,13 +45,17 @@ def _stub_popen(monkeypatch) -> mock.Mock:
     return popen
 
 
+def _subprocess_on(port: int, infer_timeout: float) -> OpenpiSubprocess:
+    return OpenpiSubprocess(
+        checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_droid', infer_timeout=infer_timeout, ws_port=port
+    )
+
+
 def _subprocess_env(monkeypatch) -> dict[str, str]:
     """The environment ``start`` gives the openpi subprocess."""
     monkeypatch.setattr(OpenpiSubprocess, '_wait_for_ready', lambda self: None)
     popen = _stub_popen(monkeypatch)
-    OpenpiSubprocess(
-        checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_positronic_lowmem', infer_timeout=120.0
-    ).start()
+    _subprocess_on(0, infer_timeout=120.0).start()
     return popen.call_args.kwargs['env']
 
 
@@ -194,12 +198,6 @@ def _first_answer_waits(wait: Callable[[], Awaitable[None]]) -> Callable[[], Awa
     return before_answer
 
 
-def _subprocess_on(port: int, infer_timeout: float) -> OpenpiSubprocess:
-    return OpenpiSubprocess(
-        checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_droid', infer_timeout=infer_timeout, ws_port=port
-    )
-
-
 @pytest.mark.usefixtures('short_keepalive')
 def test_the_inference_after_a_keepalive_timeout_reaches_the_subprocess_again():
     async def block_the_event_loop() -> None:
@@ -225,6 +223,16 @@ def test_the_inference_after_a_missed_deadline_reaches_the_subprocess_again():
             assert subproc.client.infer({'value': 2}) == {'echo': 2}
         finally:
             subproc.stop()
+
+
+def test_a_port_that_an_earlier_openpi_server_serves_on_is_refused(monkeypatch):
+    popen = _stub_popen(monkeypatch)
+    popen.return_value.poll.return_value = None
+
+    with _openpi_server(lambda: asyncio.sleep(0)) as port:
+        with pytest.raises(OSError, match=f'{port}.*Address already in use'):
+            _subprocess_on(port, infer_timeout=5.0).start()
+    popen.assert_not_called()
 
 
 @pytest.mark.parametrize('dtype', [np.float32, np.float64])
@@ -295,7 +303,7 @@ def _start_ready_after(monkeypatch, seconds: float) -> None:
     monkeypatch.setattr(server_utils, 'time', clock)
     monkeypatch.setattr(OpenpiSubprocess, '_is_ready', lambda self: clock.now >= seconds)
     _stub_popen(monkeypatch).return_value.poll.return_value = None
-    OpenpiSubprocess(checkpoint_dir='/checkpoints/exp/1000', config_name='pi05_droid', infer_timeout=120.0).start()
+    _subprocess_on(0, infer_timeout=120.0).start()
 
 
 def test_a_subprocess_that_starts_slower_than_300_s_still_serves(monkeypatch):

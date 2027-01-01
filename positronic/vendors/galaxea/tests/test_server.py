@@ -1,3 +1,4 @@
+import socket
 import threading
 from dataclasses import dataclass, field
 from functools import partial
@@ -195,6 +196,21 @@ def test_a_warm_the_backend_refuses_fails_the_load_and_stops_the_child(backend, 
     with pytest.raises(RuntimeError, match='refused the observation'):
         server.galaxea_model()
     backend.stop.assert_called_once()
+
+
+def test_a_port_that_an_earlier_backend_serves_on_is_refused(tmp_path, monkeypatch):
+    checkpoint, interpreter = tmp_path / 'model_state_dict.pt', tmp_path / '.venv/bin/python'
+    interpreter.parent.mkdir(parents=True)
+    interpreter.touch()
+    checkpoint.touch()
+    popen = Mock()
+    monkeypatch.setattr(server, 'subprocess', SimpleNamespace(Popen=popen))
+
+    with socket.create_server(('127.0.0.1', 0)) as earlier:
+        port = earlier.getsockname()[1]
+        with pytest.raises(OSError, match=f'{port}.*Address already in use'):
+            server._BackendProcess(tmp_path, checkpoint, 'cuda', port).start()
+    popen.assert_not_called()
 
 
 def test_subprocess_preserves_venv_and_checkpoint_symlinks(tmp_path, monkeypatch):

@@ -9,7 +9,6 @@ Usage
       --model.checkpoint=<dir>/abc_dit_xl_200k_model.pt
 """
 
-import socket
 import subprocess
 from dataclasses import dataclass
 from enum import StrEnum
@@ -26,7 +25,7 @@ from positronic import keys
 from positronic.drivers.roboarm.models import BIMANUAL_YAM_JOINTS_GRIP_WIDTH
 from positronic.offboard.roboarena import RoboarenaClient
 from positronic.offboard.server import serve
-from positronic.offboard.server_utils import wait_for_subprocess_ready, warmup
+from positronic.offboard.server_utils import refuse_held_port, wait_for_subprocess_ready, warmup
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Sequential
 from positronic.policy import keys as policy_keys
@@ -148,10 +147,7 @@ def abc_dit_model(
     ]
     if prefix_length is not None:
         command.append(f'--policy.rtc-prefix-length={prefix_length}')
-    # Refuse a port another server holds: the readiness probe would reach that server, not this checkpoint.
-    with socket.socket() as port_check:
-        port_check.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        port_check.bind(('127.0.0.1', backend_port))
+    refuse_held_port(backend_port)
     backend = subprocess.Popen(command)
     meta = {
         policy_keys.CHECKPOINT_ID: checkpoint_path.name,

@@ -1,7 +1,6 @@
 """Positronic policy server for internal, non-commercial G0.5-DROID evaluation only."""
 
 import os
-import socket
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -17,7 +16,7 @@ from websockets.sync.client import ClientConnection, connect
 from pimm.logging import init_logging
 from positronic import keys
 from positronic.offboard.server import serve
-from positronic.offboard.server_utils import wait_for_subprocess_ready, warmup
+from positronic.offboard.server_utils import refuse_held_port, wait_for_subprocess_ready, warmup
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Sequential
 from positronic.policy import keys as policy_keys
@@ -62,9 +61,7 @@ class _BackendProcess:
         return code is not None, code
 
     def start(self):
-        # Refuse an occupied port before launching a second model into GPU memory.
-        with socket.socket() as probe:
-            probe.bind(('127.0.0.1', self._port))
+        refuse_held_port(self._port)
         env = os.environ.copy()
         env[PYTHONPATH] = os.pathsep.join((str(self._root / 'src'), str(self._root), str(Path(__file__).parents[1])))
         env[VIRTUAL_ENV] = str(self._root / '.venv')
