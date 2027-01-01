@@ -25,7 +25,7 @@ import pimm
 from pimm.shared_memory import NumpySMAdapter
 from pimm.time import EMITTED_WALL, EMITTED_WORLD, RECEIVED_WALL, RECEIVED_WORLD
 from positronic import inference, keys, wire
-from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter, load_all_datasets
+from positronic.dataset.local_dataset import DiskEpisodeWriter, LocalDataset, LocalDatasetWriter, load_all_datasets
 from positronic.dataset.serializers import Serializers
 from positronic.dataset.tests.utils import InMemoryS3
 from positronic.dataset.video import VideoSignal
@@ -253,11 +253,36 @@ class _MarkingPolicy(Policy):
                 (self._marks / f'episode-{number}').write_text(obs[keys.TASK])
 
 
+def _unseen_camera_mark(marks: Path, number: int) -> Path:
+    return marks / f'unseen-camera-{number}'
+
+
 class _ProcessCheckedWriter(LocalDatasetWriter):
-    def __init__(self, root: Path, *, owner_pid: int, events: Path):
+    """Checks the process that opens the writer, and marks each episode after five recorded frames of the camera that
+    the policy does not get."""
+
+    def __init__(self, root: Path, *, owner_pid: int, marks: Path):
         super().__init__(root)
         self.owner_pid = owner_pid
-        self.events = events
+        self.marks = marks
+        self.events = marks / 'writer-events'
+
+    def new_episode(self, *, created_ts_ns: int | None = None, uid: str | None = None) -> DiskEpisodeWriter:
+        episode = super().new_episode(created_ts_ns=created_ts_ns, uid=uid)
+        mark = _unseen_camera_mark(self.marks, int(episode.path.name) + 1)
+        append = episode.append
+        frames = 0
+
+        def append_and_mark(signal_name: str, data: Any, timestamps: pimm.Time) -> None:
+            nonlocal frames
+            append(signal_name, data, timestamps)
+            if signal_name == keys.EXTERIOR_IMAGE_2:
+                frames += 1
+                if frames == 5:
+                    mark.touch()
+
+        episode.append = append_and_mark
+        return episode
 
     def __enter__(self):
         assert os.getpid() == self.owner_pid
@@ -291,7 +316,7 @@ def _serve_station(port: int, output_dir: Path, marks: Path) -> None:
             rig_eval,
             output_dir=str(output_dir),
             port=port,
-            dataset_factory=partial(_ProcessCheckedWriter, owner_pid=os.getpid(), events=marks / 'writer-events'),
+            dataset_factory=partial(_ProcessCheckedWriter, owner_pid=os.getpid(), marks=marks),
         )
 
 
@@ -308,6 +333,7 @@ def _run_episode(base: str, marks: Path, number: int, verdict: Verdict, update: 
     start = httpx.post(f'{base}/episode/start').raise_for_status()
     mark = marks / f'episode-{number}'
     _wait_for(mark.exists, f'episode {number} to open')
+    _wait_for(_unseen_camera_mark(marks, number).exists, f'episode {number} to record the unseen camera')
     refused = httpx.post(f'{base}/run/end')
     assert refused.status_code == 409
     assert 'finish the episode first' in refused.json()['detail']
