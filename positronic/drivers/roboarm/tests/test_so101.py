@@ -170,6 +170,8 @@ def test_the_gripper_and_the_arm_reach_the_bus_as_one_setpoint():
     np.testing.assert_allclose(bus.targets[-1][:-1], MIDDLE[:-1])
 
 
+# TODO: The bus counts 1 as open and positronic counts 1 as closed, and the driver does not convert between them. Expect
+# ``1 - level`` here once it does.
 def test_the_gripper_target_follows_a_streamed_grip_in_proportion():
     bus = FakeBus()
     driver, _, loop = _driven(bus)

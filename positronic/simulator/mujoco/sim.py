@@ -12,9 +12,8 @@ from positronic.drivers.roboarm import RobotStatus, State
 from positronic.drivers.roboarm import command as roboarm_command
 from positronic.drivers.roboarm.ik import qpos_from_site_pose
 from positronic.drivers.roboarm.models import GRIPPER_SITE, bundled_panda_model
-from positronic.drivers.utils import Moves, MoveStatus
+from positronic.drivers.utils import Moves, MoveStatus, finite_grip, log_failure
 from positronic.eval import keys as eval_keys
-from positronic.simulator.env_server.arm_action import applied_grip
 from positronic.simulator.mujoco.transforms import MujocoSceneTransform, load_spec, load_spec_from_file, np_seed
 
 logger = logging.getLogger(__name__)
@@ -226,7 +225,8 @@ class MujocoSim(pimm.ControlSystem):
 
     def _step_and_emit(self, now: float) -> None:
         if (grip := pimm.value_updated(self.target_grip)) is not None:
-            self._last_grip = applied_grip(grip, self._last_grip)
+            with log_failure(grip):
+                self._last_grip = finite_grip(grip)
         self._apply_grip(self._last_grip)
 
         # An env step is the sim advance plus the observations it produces, rendering included
