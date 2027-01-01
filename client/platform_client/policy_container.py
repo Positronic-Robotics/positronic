@@ -44,6 +44,8 @@ IMAGE_STORE_BYTES = 120 * 2**30
 
 # The container's share of the box. Its swap is zero: the swap limit equals the memory limit.
 MEMORY_BYTES = 150 * 2**30
+# The size of `/dev/shm`. What the container writes there counts in `MEMORY_BYTES`.
+SHARED_MEMORY_BYTES = 2**30
 CPUS = 14
 PIDS = 4096
 # The container log, one file.
@@ -73,6 +75,8 @@ def docker_limit_flags(disk: Path) -> list[str]:
         str(MEMORY_BYTES),
         '--memory-swap',
         str(MEMORY_BYTES),
+        '--shm-size',
+        str(SHARED_MEMORY_BYTES),
         '--cpus',
         str(CPUS),
         '--pids-limit',

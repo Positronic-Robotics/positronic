@@ -335,6 +335,7 @@ holds each value below. The platform runs every image under them. An endpoint th
 | The block an unpacked entry is counted in | 4096 bytes | `IMAGE_BLOCK_BYTES` |
 | The image store | 120 GiB | `IMAGE_STORE_BYTES` |
 | Memory, with no swap | 150 GiB | `MEMORY_BYTES` |
+| Shared memory, the size of `/dev/shm` | 1 GiB | `SHARED_MEMORY_BYTES` |
 | CPUs | 14 | `CPUS` |
 | Processes and threads | 4,096 | `PIDS` |
 | The container log | 200 MiB | `LOG_BYTES` |
@@ -358,6 +359,8 @@ holds each value below. The platform runs every image under them. An endpoint th
   119.78 GB that any writer can use. It holds the compressed layers beside the unpacked ones, the
   writable layer of the container and its log, so an image inside both budgets leaves the writable
   layer about 14.5 GB. A process that runs as root in the container can also use the 6 GiB reserve.
+- What the container writes to `/dev/shm` counts in its memory. A write over the size of `/dev/shm` fails in
+  the container with `No space left on device`.
 - An image over a budget fails with `image_too_large`, charged. A container over its memory is
   killed, and the run fails with `policy_oom`. The other limits slow the server, or stop it with
   `policy_setup_crash` or `policy_inference_crash`.
@@ -374,9 +377,10 @@ bash docker/test_policy_image.sh docker.io/<you>/<image>:v1
 ```
 
 [`docker/test_policy_image.sh`](../docker/test_policy_image.sh) starts the image on a Docker network with
-no egress, with no capabilities, and with the token `test` in `AUTH_TOKEN`. Every 5 s, it calls the
-keepalive route from outside the container, as the platform does. It waits up to 900 s, because a model
-loads more slowly on a CPU. A ready server prints `the server answered: {"alive_seconds": ...}`. A server
+no egress, with no capabilities, with 1 GiB of shared memory, and with the token `test` in `AUTH_TOKEN`.
+Every 5 s, it calls the keepalive route from outside the container, as the platform does. It waits up to
+900 s, because a model loads more slowly on a CPU.
+A ready server prints `the server answered: {"alive_seconds": ...}`. A server
 that stops prints `the server exited`, and a hung one prints `no answer in 900 s`. A server that refuses
 the request prints `the server answered HTTP <code>`, and a `401` means that it does not accept the token
 in `AUTH_TOKEN`. A server that listens only on `127.0.0.1` cannot answer the platform, and the script says

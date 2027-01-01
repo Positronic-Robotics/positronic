@@ -105,6 +105,7 @@
 
 ### Platform client
 - A plan that names a RoboDojo eval can state `layout_set`, one of RoboDojo's three layout sets: 0, 1 or 2. A plan that states none runs set 0. A dump leaves the field out while it is None ([Eval plans](../client/README.md#eval-plans)). `positronic-platform-client` goes to 0.47.83
+- A submitted policy image has 1 GiB of shared memory, the size of `/dev/shm`. `policy_container.SHARED_MEMORY_BYTES` holds the value, `docker_limit_flags()` gives it to `docker run` as `--shm-size`, and `docker/test_policy_image.sh` starts the image with it ([The container](submit-a-policy-image.md#the-container)). `positronic-platform-client` goes to 0.47.84
 
 ### Simulation
 - An env-server reset has a `draw` beside its `token`. The token is a function of the scene only. The draw is what one trial alone draws in that scene: the seed of an ABC or LIBERO trial, and the episode index and the seed of a MolmoSpaces trial. All slots of a batch still send one token, and each slot sends its own draw, so an env server with several slots can run trials with different seeds in one batch. RoboLab has no draw, and its messages do not change ([the reset](../positronic/simulator/README.md#the-token-and-the-draw-of-a-reset))
