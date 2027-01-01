@@ -517,13 +517,11 @@ def test_the_trossen_mounts_an_arm_on_each_side_and_records_a_d405_for_each_came
     assert set(rig.tasks()[0].prepare_args) == set(built.prepare_handlers)
 
 
-def test_each_trossen_arm_takes_the_heat_limits_the_pace_the_idle_park_time_and_the_gripper_cap_of_its_config(
-    monkeypatch: pytest.MonkeyPatch,
-):
+def test_each_trossen_arm_takes_the_settings_of_its_config(monkeypatch: pytest.MonkeyPatch):
     taken: dict[str, dict[str, object]] = {}
 
     def robot(ip: str, *_: object, **settings: object) -> MagicMock:
-        names = ('heat_limits', 'pace', 'park_after_idle_s', 'gripper_force_cap_n')
+        names = ('heat_limits', 'pace', 'park_after_idle_s', 'gripper_force_cap_n', 'rest_tolerance_rad')
         taken[ip] = {name: settings[name] for name in names}
         return MagicMock()
 
@@ -533,6 +531,7 @@ def test_each_trossen_arm_takes_the_heat_limits_the_pace_the_idle_park_time_and_
         'pace.move_speed': 0.3,
         'park_after_idle_s': 30.0,
         'gripper_force_cap_n': 12.0,
+        'rest_tolerance_rad': 0.07,
     }
     embodiment.trossen.override(cameras={}, **rig).instantiate()
 
@@ -541,6 +540,7 @@ def test_each_trossen_arm_takes_the_heat_limits_the_pace_the_idle_park_time_and_
         'pace': trossen_pace.PaceLimits(move_speed=0.3),
         'park_after_idle_s': 30.0,
         'gripper_force_cap_n': 12.0,
+        'rest_tolerance_rad': 0.07,
     }
     assert taken == {'192.168.1.4': expected, '192.168.1.5': expected}
     assert roboarm.trossen_heat_limits.instantiate() == trossen_heat.DEFAULT_HEAT_LIMITS
@@ -702,6 +702,7 @@ def test_serializers_command_serializes_each_command_channel_as_its_embodiment_d
             heat_limits=MagicMock(),
             pace=MagicMock(),
             gripper_force_cap_n=None,
+            rest_tolerance_rad=0.05,
             cameras={},
         ),
         embodiment.bimanual: embodiment.bimanual('bimanual', {side: MagicMock() for side in keys.BIMANUAL_ARMS}, {}),

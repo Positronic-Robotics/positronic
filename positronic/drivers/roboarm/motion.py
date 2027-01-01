@@ -51,6 +51,12 @@ def travel_s(start: np.ndarray, goal: np.ndarray, speed: float, least_s: float) 
     return max(least_s, float(np.max(np.abs(goal - start))) / speed)
 
 
+def travel_has_arrived(q: np.ndarray, read_at: float, goal: np.ndarray, ends_at: float, tolerance_rad: float) -> bool:
+    """Whether the joints ``q``, read at ``read_at``, are at the ``goal`` of a travel that ends at ``ends_at``: the
+    travel is over, and each joint is within ``tolerance_rad`` of ``goal``. Both times are in s, on one clock."""
+    return read_at >= ends_at and bool(np.all(np.abs(q - goal) <= tolerance_rad))
+
+
 def turned_step_range(
     asked: np.ndarray, sent: np.ndarray, joint_range: tuple[np.ndarray, np.ndarray], bounds: 'sk.StepBounds | None'
 ) -> StepRange:

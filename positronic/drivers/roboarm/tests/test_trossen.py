@@ -2,7 +2,7 @@
 
 import logging
 import math
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from enum import StrEnum
 
 import numpy as np
@@ -24,6 +24,7 @@ from positronic.drivers.roboarm.trossen import driver as trossen_driver
 from positronic.drivers.roboarm.trossen import pace as trossen_pace
 from positronic.drivers.roboarm.trossen.kinematics import TrossenKinematics
 from positronic.drivers.utils import _GRIP_TIMEOUT_S, MoveAbandoned, MoveStatus, RecoveryOutcome
+from positronic.teleop.leader import DEFAULT_REST_CHECK
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
 
 GRIP_SPEED_M_S = 0.25  # what the controller reports the finger drive may do
@@ -102,6 +103,13 @@ class FakeArm(trossen_driver._FakeTrossen):
             self.gripper_effort = -OBJECT_N_PER_M * max(0.0, self.object_at_m - self._gripper_goal)
 
 
+def _at_rate(loop: Iterator[pimm.Command], clock: MockClock) -> Iterator[pimm.Command]:
+    """``loop``, with ``clock`` one tick later at each step."""
+    for step in loop:
+        yield step
+        clock.advance(1 / trossen_driver._HZ)
+
+
 def _driven(
     arm: FakeArm,
     clock: MockClock | None = None,
@@ -109,6 +117,7 @@ def _driven(
     base_pose: geom.Transform3D | None = None,
     pace: trossen_pace.PaceLimits = trossen_pace.DEFAULT_PACE_LIMITS,
     gripper_force_cap_n: float | None = None,
+    rest_tolerance_rad: float = DEFAULT_REST_CHECK.tolerance_rad,
 ):
     """A driver over ``arm`` with its state recorded, and its loop ready to pump."""
     driver = trossen_driver.Robot(
@@ -117,11 +126,12 @@ def _driven(
         base_pose=base_pose,
         pace=pace,
         gripper_force_cap_n=gripper_force_cap_n,
+        rest_tolerance_rad=rest_tolerance_rad,
         connect=lambda ip: arm,
     )
     states, clock = RecordingEmitter(), clock or MockClock()
     driver.state._bind(states, clock=clock)
-    return driver, states, driver.run(stop or StopFlag(), clock)
+    return driver, states, _at_rate(driver.run(stop or StopFlag(), clock), clock)
 
 
 def _settle(loop, ticks: int = 400) -> None:
@@ -572,10 +582,77 @@ def test_a_run_ends_by_putting_the_arm_back_on_it():
     stop.stopped = True
     _drain(loop)
 
-    # Within the arrival tolerance, which is the following error the controller holds the arm up with
     rested = np.asarray(arm.get_robot_output().joint.arm.positions)
-    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
+    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.05)
     assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+    assert arm.cleaned_up
+
+
+class PlanningArm(FakeArm):
+    """A fake whose joints take the goal time of each goal to arrive, on a quintic. They end ``sag`` rad from the goal,
+    and an idle arm stands where it is."""
+
+    def __init__(self, clock: MockClock, sag: float = 0.0):
+        super().__init__()
+        self._clock = clock
+        self._sag = sag
+        self._start = np.zeros(ARM)
+        self._started_at = 0.0
+
+    def set_all_positions(self, goal_positions: Sequence[float], goal_time: float = 2.0, blocking: bool = True) -> None:
+        super().set_all_positions(goal_positions, goal_time, blocking)
+        self._start, self._started_at = self._position[:ARM].copy(), self._clock.now()
+
+    def _servo(self) -> None:
+        if self.blocked or not self.goals or self.mode is not trossen_driver.trossen_arm.Mode.position:
+            return
+        s = min(1.0, (self._clock.now() - self._started_at) / self.goal_times[-1])
+        end = np.asarray(self.goals[-1][:ARM]) + self._sag
+        self._position[:ARM] = self._start + (10 * s**3 - 15 * s**4 + 6 * s**5) * (end - self._start)
+
+
+@pytest.mark.parametrize('run_s', [3.0, 63.5], ids=['from home', 'from the middle of an idle park'])
+def test_a_run_that_ends_lets_the_arm_go_only_once_its_travel_to_rest_is_over(run_s: float):
+    clock, stop = MockClock(), StopFlag()
+    arm = PlanningArm(clock)
+    _, _, loop = _driven(arm, clock, stop=stop)
+    _settle(loop, round(run_s * trossen_driver._HZ))
+    assert _joints(arm)[1] > 0.2, 'the arm is away from rest'
+
+    stop.stopped = True
+    _drain(loop)
+
+    assert arm.cleaned_up
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=1e-3)
+
+
+def _ending_with_sag(
+    sag: float, rest_tolerance_rad: float = DEFAULT_REST_CHECK.tolerance_rad
+) -> tuple[PlanningArm, Iterator[pimm.Command]]:
+    """A run that ends with the arm away from rest, where each goal leaves the joints ``sag`` rad off."""
+    clock, stop = MockClock(), StopFlag()
+    arm = PlanningArm(clock, sag)
+    _, _, loop = _driven(arm, clock, stop=stop, rest_tolerance_rad=rest_tolerance_rad)
+    _settle(loop)
+    stop.stopped = True
+    return arm, loop
+
+
+def test_a_run_that_ends_lets_go_of_an_arm_whose_joints_stand_a_little_off_rest_under_load():
+    arm, loop = _ending_with_sag(0.04)
+    _drain(loop, ticks=400)
+    assert arm.cleaned_up
+
+
+def test_a_run_that_ends_holds_an_arm_that_stands_outside_the_rest_tolerance():
+    arm, loop = _ending_with_sag(0.08)
+    _settle(loop, 2 * round(trossen_pace.MOVE_TIMEOUT_S) * trossen_driver._HZ)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.position
+
+
+def test_a_wider_rest_tolerance_lets_go_of_an_arm_that_stands_farther_off_rest():
+    arm, loop = _ending_with_sag(0.08, rest_tolerance_rad=0.09)
+    _drain(loop, ticks=400)
     assert arm.cleaned_up
 
 
@@ -994,9 +1071,9 @@ def test_an_arm_with_no_command_parks_at_rest_after_the_idle_time_and_stays_in_p
     _, _, loop = _driven(arm, clock)
     _settle(loop)
 
-    _idle(clock, loop, IDLE_S - 1)
+    _idle(clock, loop, IDLE_S - 10)
     np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
-    _idle(clock, loop, 1)
+    _idle(clock, loop, 10)
     np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
     assert arm.mode is trossen_driver.trossen_arm.Mode.position
 
@@ -1008,12 +1085,12 @@ def test_a_command_starts_the_idle_time_again():
     driver.commands._bind(commands)
     _settle(loop)
 
-    clock.advance(IDLE_S - 1)
+    clock.advance(IDLE_S - 10)
     commands.push(command.JointPosition(JOGGED))
     _settle(loop)
-    _idle(clock, loop, IDLE_S - 1)
+    _idle(clock, loop, IDLE_S - 10)
     np.testing.assert_allclose(_joints(arm), JOGGED, atol=0.1)
-    _idle(clock, loop, 1)
+    _idle(clock, loop, 10)
     np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
 
 
@@ -1028,9 +1105,9 @@ def test_an_idle_park_turned_on_again_parks_after_the_idle_time_counted_from_the
     _idle(clock, loop, IDLE_S + 1)
     np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
     switch.push(True)
-    _idle(clock, loop, IDLE_S - 1)
+    _idle(clock, loop, IDLE_S - 10)
     np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
-    _idle(clock, loop, 1)
+    _idle(clock, loop, 10)
     np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
 
 
@@ -1752,7 +1829,7 @@ def test_an_arm_that_cools_closes_its_session_and_a_ready_call_opens_a_new_one(w
         return arm
 
     driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), connect=connect)
-    loop = driver.run(StopFlag(), clock)
+    loop = _at_rate(driver.run(StopFlag(), clock), clock)
     ready, _ = _callers(world, driver)
     _homed(loop)
     _heat(arm, 80.0)
@@ -1779,7 +1856,7 @@ def test_a_ready_call_that_reopens_an_arm_whose_controller_does_not_answer_gets_
         return arm
 
     driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), connect=connect)
-    loop = driver.run(StopFlag(), clock)
+    loop = _at_rate(driver.run(StopFlag(), clock), clock)
     ready, _ = _callers(world, driver)
     _homed(loop)
     _heat(arm, 80.0)

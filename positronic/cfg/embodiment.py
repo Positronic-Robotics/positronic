@@ -25,6 +25,7 @@ from positronic.eval import (
     robot_static_meta,
 )
 from positronic.eval import keys as eval_keys
+from positronic.teleop.leader import DEFAULT_REST_CHECK
 
 if TYPE_CHECKING:
     import shared_kinematics as sk
@@ -287,6 +288,7 @@ def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[
     heat_limits=positronic.cfg.hardware.roboarm.trossen_heat_limits,
     pace=positronic.cfg.hardware.roboarm.trossen_pace,
     gripper_force_cap_n=None,
+    rest_tolerance_rad=DEFAULT_REST_CHECK.tolerance_rad,
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.trossen_d405_top,
         keys.EXTERIOR_IMAGE_2: positronic.cfg.hardware.camera.trossen_d405_bottom,
@@ -303,6 +305,7 @@ def trossen(
     heat_limits: 'trossen_heat.HeatLimits',
     pace: 'trossen_pace.PaceLimits',
     gripper_force_cap_n: float | None,
+    rest_tolerance_rad: float,
     cameras: Mapping[str, Any],
 ):
     """Real Trossen WidowX AI: two arms, each on its own controller address, as ``bimanual`` wires them.
@@ -310,7 +313,8 @@ def trossen(
     The base of each arm stands at ``mounts[side]``, a mount as ``mount_pose`` reads it, and ``guard[side]`` is its
     workspace guard (see ``trossen.Robot``). ``heat_limits`` are the motor temperatures at which each arm stops, and
     opens again. Each arm parks at rest after ``park_after_idle_s`` with no command, and ``pace`` sets its speed limits.
-    ``gripper_force_cap_n`` is the gripper force cap of both arms.
+    ``gripper_force_cap_n`` is the gripper force cap of both arms. ``rest_tolerance_rad`` is how near rest a parked arm
+    must stand before it goes idle.
     """
     from positronic.drivers.roboarm.trossen import driver as trossen_driver
 
@@ -324,6 +328,7 @@ def trossen(
             heat_limits=heat_limits,
             pace=pace,
             gripper_force_cap_n=gripper_force_cap_n,
+            rest_tolerance_rad=rest_tolerance_rad,
         )
         for side, ip in zip(keys.BIMANUAL_ARMS, (left_ip, right_ip), strict=True)
     }

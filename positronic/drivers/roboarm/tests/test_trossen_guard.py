@@ -33,6 +33,7 @@ from positronic.drivers.roboarm.tests.test_trossen import (
     HOME,
     FakeArm,
     _answered,
+    _at_rate,
     _drain,
     _held,
     _homed,
@@ -68,7 +69,7 @@ def _driven(
     driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), guard=guard, connect=lambda ip: arm)
     states, clock = states or RecordingEmitter(), clock or MockClock()
     driver.state._bind(states, clock=clock)
-    return driver, driver.run(stop or StopFlag(), clock)
+    return driver, _at_rate(driver.run(stop or StopFlag(), clock), clock)
 
 
 def _gripper_height(joints: np.ndarray) -> float:
@@ -213,7 +214,6 @@ def test_a_blocking_move_onto_the_desk_ends_with_the_press_at_the_cap(
     presses = []
     for _ in range(1500):
         next(loop)
-        clock.advance(0.01)
         presses.append(arm.press)
     assert answer.result() is MoveStatus.BOUNDED
     assert max(presses) > 1.5 * box.press_cap
@@ -231,7 +231,6 @@ def test_a_blocking_move_from_just_over_the_desk_starts_toward_its_target(world:
         answer = caller(command.JointPosition(target))
         for _ in range(1000):
             next(loop)
-            clock.advance(0.01)
         assert answer.done()
 
     _homed(loop)
@@ -437,7 +436,8 @@ def test_a_run_that_opens_where_the_guard_cuts_the_travel_to_rest_holds_the_arm_
     arm = FakeArm(np.append(CUT_PARK, 0.0))
     stop = StopFlag()
     driver = trossen_driver.Robot('192.168.1.4', CUT_PARK.tolist(), guard=Guard(DESK), connect=lambda ip: arm)
-    loop = driver.run(stop, MockClock())
+    clock = MockClock()
+    loop = _at_rate(driver.run(stop, clock), clock)
     _homed(loop)
     np.testing.assert_allclose(_held(arm), CUT_PARK, atol=1e-6)
     arm.goals.clear()
@@ -535,7 +535,6 @@ class _Bench:
     def run_for(self, seconds: float) -> None:
         for _ in range(round(seconds * trossen_driver._HZ)):
             next(self.loop)
-            self.clock.advance(1.0 / trossen_driver._HZ)
 
     def at_rest(self) -> '_Bench':
         """Run past the travel home, and then for ``BOUNDS_AT_REST_S``."""
@@ -868,6 +867,5 @@ def test_a_read_that_fails_once_leaves_the_deepest_pass_at_the_opening_read_just
     _, loop = _driven(arm, Guard(DESK), clock, states=states)
     next(loop)
     arm.raises = trossen_driver.trossen_arm.RuntimeError('the link dropped one read')
-    clock.advance(0.01)
     next(loop)
     assert states.emitted[-1][1].guard.deepest[BoxSide.DESK] == pytest.approx(-_tip_height(BELOW, 1.0), abs=1e-4)

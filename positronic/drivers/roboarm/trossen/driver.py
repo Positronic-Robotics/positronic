@@ -43,6 +43,8 @@ from positronic.drivers.utils import (
     RecoveryOutcome,
     grip_setpoint,
 )
+from positronic.teleop.leader import DEFAULT_REST_CHECK
+from positronic.utils import check_finite_positive
 
 from .. import MotorTemperatures, RobotStatus, Setpoint, command
 from .. import keys as roboarm_keys
@@ -60,6 +62,7 @@ from ..guard import (
 from ..heat import Hold, Overheat, Stop, StopRule, StopWords, hold_off, open_between_holds
 from ..idle_park import IdlePark, IdleTimer, ParkingArm, ParkTick, serve_then_park
 from ..models import TROSSEN_JOINT_NAMES, TROSSEN_REST_JOINTS, bundled_trossen_model
+from ..motion import travel_has_arrived
 from ..pose_follow import DEFAULT_FOLLOW, FollowTuning, PoseFollow
 from .guard import TrossenGuard
 from .heat import DEFAULT_HEAT_LIMITS, HeatLimits
@@ -175,6 +178,7 @@ class _Arm(DriverRun[command.CommandType]):
         stops: StopRule,
         pace: PaceLimits,
         gripper_force_cap_n: pimm.SignalReceiver[float | None],
+        rest_tolerance_rad: float,
         guard: TrossenGuard | None = None,
         follow: FollowTuning = DEFAULT_FOLLOW,
     ):
@@ -215,6 +219,7 @@ class _Arm(DriverRun[command.CommandType]):
         self.gripper_force_cap_n: float | None = None  # the cap in force, in N, from the first take of requests
         tolerance = np.array([limits[i].position_tolerance for i in range(_ARM_JOINTS)])
         self._arrived_tol = float(np.min(tolerance) * _ARRIVED_SHARE)
+        self._rest_tol = rest_tolerance_rad
         # What a delta still owes: a delta is consumed once, and its travel takes more than the one step a
         # streamed pose is paced to
         self._travel_to: geom.Transform3D | None = None
@@ -761,9 +766,12 @@ class _Arm(DriverRun[command.CommandType]):
 
         Nobody waits on this, so a travel that does not arrive is logged and the run goes on. ``at_teardown``
         is for the travel the driver makes on its way out: the stop is set by then, and heeding it would
-        abandon the travel before it began. Each other step calls ``raise_stop``.
+        abandon the travel before it began. Each other step calls ``raise_stop``. The arm goes idle after that travel,
+        so it arrives only once its planned time is over, within the rest tolerance.
         """
         target, arrived, deadline = self._aim(joints, what)
+        tolerance = self._rest_tol if at_teardown else self._arrived_tol
+        arrives_from = self.clock.now() + (self._goal_time if at_teardown else 0.0)
         try:
             while at_teardown or not self.should_stop.value:
                 self.publish()  # a run says where the arm stands from its first tick, travel or no travel
@@ -772,7 +780,7 @@ class _Arm(DriverRun[command.CommandType]):
                 self.read()
                 if not at_teardown:
                     self.raise_stop()
-                if bool(np.all(np.abs(self.q - target) < self._arrived_tol)):
+                if travel_has_arrived(self.q, self.clock.now(), target, arrives_from, tolerance):
                     return arrived
                 if self.link_down:
                     logger.error(f'The arm at {self.ip} stopped answering on its way to {what}')
@@ -1020,6 +1028,7 @@ class Robot(ParkingArm):
         pace: PaceLimits = DEFAULT_PACE_LIMITS,
         follow: FollowTuning = DEFAULT_FOLLOW,
         gripper_force_cap_n: float | None = None,
+        rest_tolerance_rad: float = DEFAULT_REST_CHECK.tolerance_rad,
         connect: Callable[[str], Any] = _connect,
     ) -> None:
         """
@@ -1047,9 +1056,13 @@ class Robot(ParkingArm):
             or above, the finger setpoint stops closing and holds where it is. An open is never held. The cap acts
             on the reading of the last tick, so a close can pass it by one finger step. None or 0 sets no cap: the
             controller pushes up to its own effort limit. The arm meta carries the cap in force.
+        :param rest_tolerance_rad: The largest distance of a joint from rest, in rad, at which the driver sets a parked
+            arm idle. An arm that stops farther from rest holds there until its link drops.
         :param connect: ``ip -> TrossenArmDriver`` factory; the fake-mode smoke injects ``_FakeTrossen``.
         """
+        check_finite_positive(rest_tolerance_rad, 'rest_tolerance_rad')
         self._ip = ip
+        self._rest_tolerance_rad = rest_tolerance_rad
         self._follow_tuning = follow
         self._home_joints = np.asarray(home_joints, dtype=np.float64)
         if self._home_joints.shape != (_ARM_JOINTS,) or not np.all(np.isfinite(self._home_joints)):
@@ -1140,6 +1153,7 @@ class Robot(ParkingArm):
                     self._stops,
                     self._pace,
                     self.gripper_force_cap_n,
+                    self._rest_tolerance_rad,
                     guard,
                     self._follow_tuning,
                 )
