@@ -132,7 +132,7 @@ def _steps_to(servo: Servo, sent: np.ndarray, goal: np.ndarray, tick_s: float, s
 
 
 @pytest.mark.parametrize('accel', [ACCEL, 30.0, np.inf])
-@pytest.mark.parametrize('tick_s', [0.01, 0.016, 0.025, 0.035])
+@pytest.mark.parametrize('tick_s', [0.01, 0.016, 0.025, 0.035, 0.05, 0.07, 0.079])
 def test_joints_far_from_a_still_goal_come_to_it_within_the_motion_limits_and_do_not_pass_it(
     accel: float, tick_s: float
 ):

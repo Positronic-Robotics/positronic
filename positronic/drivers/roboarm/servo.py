@@ -129,6 +129,8 @@ class Servo:
     # The rest of each limit is for the time in which the acceleration turns
     _STOP_SHARE = 0.5
     _STOP_JERK_SHARE = 0.2
+    # A longer step at one acceleration can take the joints past a still goal
+    _LONGEST_PART_S = 0.035
     # The usual tick is the median of this many ticks, so fewer than half of them can be slow without a longer step
     _USUAL_TICK_OF = 15
 
@@ -269,7 +271,7 @@ class Servo:
         """``values`` scaled by one factor, 1 at most, so that each joint keeps its ``limit``."""
         return values * min(1.0, float(np.min(limit / np.maximum(np.abs(values), self._TINY))))
 
-    def _follow(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def _follow_part(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """The state ``dt`` after ``sent``, at a constant acceleration, of joints that follow ``goal`` with critical
         damping, within the motion limits, braked inside the joint range. Each limit scales all joints by one factor, so
         a step from rest keeps to the straight joint line to the goal, which the guard of the goal passed. The
@@ -292,6 +294,15 @@ class Servo:
         ddq = sent.ddq + self._within(motion.jerk * dt, wanted - sent.ddq)
         dq = np.clip(sent.dq + ddq * dt, -motion.speed, motion.speed)
         return self._range_brake(sent, sent.q + (sent.dq + dq) / 2 * dt, dq, (dq - sent.dq) / dt, dt)
+
+    def _follow(self, sent: _Sent, goal: np.ndarray, dt: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """The state ``dt`` after ``sent`` of joints that follow ``goal``, in equal parts of ``_LONGEST_PART_S`` at
+        most."""
+        parts = math.ceil(dt / self._LONGEST_PART_S)
+        state = sent
+        for _ in range(parts):
+            state = _Sent(*self._follow_part(state, goal, dt / parts), sent.at)
+        return state.q, state.dq, state.ddq
 
     def step(self, now: float, guard: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None) -> ServoOutput:
         """One tick: the joints to send now. ``guard`` takes the joints sent last and the joint goal, and gives the
