@@ -228,6 +228,40 @@ def test_a_dotted_base_is_the_class_in_the_module_of_that_name():
     }
 
 
+TASK_STATE = 'class State(enum.Enum):\n    IDLE = 1\n    BUSY = 2\n'
+
+
+@pytest.mark.parametrize(
+    ('statement', 'base'),
+    [
+        ('from concurrent.futures import State', 'State'),
+        ('from concurrent.futures import thread as State', 'State'),
+        ('try:\n    from concurrent.futures import State\nexcept ImportError:\n    pass', 'State'),
+        ('from concurrent import state', 'state.State'),
+    ],
+)
+def test_a_base_imported_from_a_module_outside_the_tree_is_not_the_class_of_that_name_in_the_tree(
+    statement: str, base: str
+):
+    found = _tree_structs({'pkg/state.py': TASK_STATE, 'pkg/pool.py': f'{statement}\nclass Pool({base}):\n    pass\n'})
+    assert set(found) == {'State'}
+
+
+@pytest.mark.parametrize(
+    ('statement', 'base'),
+    [
+        ('from app.state import State', 'State'),
+        ('from app import State', 'State'),
+        ('from app import state', 'state.State'),
+        ('from .state import State', 'State'),
+        ('from . import State', 'State'),
+    ],
+)
+def test_a_base_imported_from_a_module_of_the_tree_gives_its_fields(statement: str, base: str):
+    files = {'client/app/state.py': TASK_STATE, 'client/app/pool.py': f'{statement}\nclass Pool({base}):\n    pass\n'}
+    assert _tree_structs(files)['Pool'].ancestors == {_tree_structs(files)['State'].ref}
+
+
 def test_a_test_file_is_not_indexed():
     assert not struct_twins.indexed(PurePosixPath('pkg/tests/fixtures.py'))
     assert not struct_twins.indexed(PurePosixPath('pkg/test_arm.py'))
