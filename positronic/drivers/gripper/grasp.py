@@ -168,9 +168,11 @@ class Grasp:
             )
             if hold_nm is None or target == request:
                 self._hold_readings.clear()  # a request near the motor sets a low effort on an object too
-            elif self._closes_free(now, effort, hold_nm):
-                self._phase = _Phase.APPROACH
-                self._launch_again(now)
+            else:
+                self._keep_hold_reading(now, effort)
+                if self._holds_no_object(hold_nm):
+                    self._phase = _Phase.APPROACH
+                    self._launch_again(now)
         elif launching or self._rest_at is not None:
             target = capped_target(closing_sign, q, target, kp, feedforward_and_damping, launch_cap_nm)
         self._steps = (self._steps[1], closing_sign * (target - self._sent))
@@ -180,19 +182,21 @@ class Grasp:
     def _launch_again(self, now: float) -> None:
         self._launch_started, self._rest_at, self._launch_efforts = now, None, []
 
-    def _closes_free(self, now: float, effort: float, hold_nm: float) -> bool:
-        """Add a reading under the hold cap, and return whether the readings show no object between the fingers."""
-        readings, tuning = self._hold_readings, self._tuning
+    def _keep_hold_reading(self, now: float, effort: float) -> None:
+        readings = self._hold_readings
         readings.append(_HoldReading(now, self._most_closed_rad, self._closing_sign * effort))
-        while len(readings) > 1 and now - readings[1].at >= tuning.free_close_s:
+        while len(readings) > 1 and now - readings[1].at >= self._tuning.free_close_s:
             readings.popleft()
-        span_s = now - readings[0].at
+
+    def _holds_no_object(self, hold_nm: float) -> bool:
+        first, last, tuning = self._hold_readings[0], self._hold_readings[-1], self._tuning
+        span_s = last.at - first.at
         # An object can push the motor back, and the motor then closes again with a low effort to where it was.
-        passed_rad = self._most_closed_rad - readings[0].most_closed_rad
+        passed_rad = last.most_closed_rad - first.most_closed_rad
         return (
             span_s >= tuning.free_close_s
             and passed_rad > tuning.stand_speed_rad_s * span_s
-            and fmean(reading.closing_effort_nm for reading in readings) < tuning.free_effort_share * hold_nm
+            and fmean(reading.closing_effort_nm for reading in self._hold_readings) < tuning.free_effort_share * hold_nm
         )
 
     def _follow_damping(self, now: float, feedforward_and_damping: float) -> float:
