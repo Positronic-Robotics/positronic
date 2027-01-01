@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import tempfile
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from copy import copy
 from dataclasses import asdict, dataclass
 from enum import StrEnum
@@ -79,7 +79,7 @@ logger = logging.getLogger(__name__)
 
 # A page is a directory with an index file, so a static host answers `episode/3` with it.
 PAGE_FILE = 'index.html'
-# The recordings and the downloads sit under `build/<build_id>/`, a path a rebuild never rewrites.
+# The downloads and the recordings with no name sit under `build/<build_id>/`, a path a rebuild never rewrites.
 BUILD_DIR = 'build'
 # The file of a group table read with no filter, beside the index that names it.
 UNFILTERED_FILE = 'all.json'
@@ -115,14 +115,19 @@ _WINDOWS_DEVICES = frozenset([
     *(f'lpt{n}' for n in range(1, 10)),
 ])
 
-# The `secrets.token_urlsafe` alphabet: a build id is a path segment and sits inside a script string.
-_BUILD_ID = re.compile(r'[A-Za-z0-9_-]*')
+# The `secrets.token_urlsafe` alphabet: a build id or a recording name is a path segment and sits inside a script
+# string.
+_TOKEN = re.compile(r'[A-Za-z0-9_-]*')
+
+
+def _is_token(value: str) -> bool:
+    return bool(_TOKEN.fullmatch(value)) and len(value) <= MAX_COMPONENT_BYTES
 
 
 def validated_build_id(value: str) -> str:
     """`value` when a path, a file name and a page can carry it as it is; empty names no build."""
-    if not _BUILD_ID.fullmatch(value) or len(value) > MAX_COMPONENT_BYTES:
-        raise ValueError(f'build_id must match {_BUILD_ID.pattern!r} within {MAX_COMPONENT_BYTES} bytes, got {value!r}')
+    if not _is_token(value):
+        raise ValueError(f'build_id must match {_TOKEN.pattern!r} within {MAX_COMPONENT_BYTES} bytes, got {value!r}')
     return value
 
 
@@ -320,37 +325,45 @@ def _host_spelling(path: str) -> str:
     return quote(path, safe='/')
 
 
-def large_file_links_under(html: str, links: Iterable[str], build_id: str) -> str:
-    """`html` with each of `links`, in the nodes a page carries them, moved under `build/<build_id>/` and
-    spelled as a static host resolves them to the files on disk."""
-    for link in links:
-        moved = _host_spelling(str(_large_file_path(link, build_id)))
+def with_links_moved(html: str, paths: Mapping[str, PurePosixPath]) -> str:
+    """`html` with each link of `paths`, in the nodes a page carries it, moved to its path and spelled as a static
+    host resolves it to the file on disk."""
+    for link, path in paths.items():
+        moved = _host_spelling(str(path))
         for node, moved_node in zip(_link_nodes(link), _link_nodes(moved), strict=True):
             html = html.replace(node, moved_node)
     return html
 
 
 @dataclass(frozen=True)
+class _Recording:
+    """The path of one episode's recording, and whether the host already holds it."""
+
+    path: PurePosixPath
+    held: bool
+
+
+@dataclass(frozen=True)
 class _EpisodeLinks:
-    """The large files one episode page links, as the page spells them."""
+    """The large files one episode page links, as the app spells each link, and the path a static host has each at."""
 
     index: int
-    recording_link: str
-    download_links: list[str]
+    recording: _Recording
+    downloads: dict[str, PurePosixPath]
 
 
-def _episode_page(client: TestClient, reads: Dataset, links: _EpisodeLinks, build_id: str) -> _Planned:
-    """The plan to write the page of one episode, with its links moved under the build."""
+def _episode_page(client: TestClient, reads: Dataset, links: _EpisodeLinks) -> _Planned:
+    """The plan to write the page of one episode, with its links moved to the paths of the files."""
     route = episode_link(links.index)
     path = PurePosixPath(route) / PAGE_FILE
-    every = [links.recording_link, *links.download_links]
+    paths = {episode_rrd_link(links.index): links.recording.path, **links.downloads}
 
     def write(out: _Output) -> ExportedFile:
         body, content_type = _fetch(client, f'/{route}')
         page = body.decode()
-        if not all(any(node in page for node in _link_nodes(link)) for link in every):
+        if not all(any(node in page for node in _link_nodes(link)) for link in paths):
             raise RuntimeError(f'episode page {links.index} does not carry every link the export expects')
-        return out.write(path, large_file_links_under(page, every, build_id).encode(), content_type)
+        return out.write(path, with_links_moved(page, paths).encode(), content_type)
 
     return _Planned(path, reads, write)
 
@@ -379,15 +392,14 @@ def _group_plans(client: TestClient, reads: Dataset, name: str, sets: Iterable[d
     ]
 
 
-def _large_file_plans(client: TestClient, reads: Dataset, links: _EpisodeLinks, build_id: str) -> list[_Planned]:
-    """The plans to write the recording and the downloads of one episode, under the build; the recording is moved
-    from the file the app builds, the downloads are read through the client."""
-    recording = _large_file_path(links.recording_link, build_id)
-    downloads = [(link, _large_file_path(link, build_id)) for link in links.download_links]
-    return [
-        _Planned(recording, reads, lambda out: out.move(recording, ensure_episode_rrd(links.index))),
-        *(_planned_fetch(client, f'/{link}', path, reads) for link, path in downloads),
-    ]
+def _large_file_plans(client: TestClient, reads: Dataset, links: _EpisodeLinks) -> list[_Planned]:
+    """The plans to write the recording, unless the host holds it, and the downloads of one episode; the recording
+    is moved from the file the app builds, the downloads are read through the client."""
+    plans = [_planned_fetch(client, f'/{link}', path, reads) for link, path in links.downloads.items()]
+    if links.recording.held:
+        return plans
+    recording = links.recording.path
+    return [_Planned(recording, reads, lambda out: out.move(recording, ensure_episode_rrd(links.index))), *plans]
 
 
 def asset_files(asset_dir: PurePosixPath = DEFAULT_ASSET_DIR) -> list[tuple[PurePosixPath, Path]]:
@@ -527,24 +539,32 @@ def _check_full_episode(full_episode: Episode, shown_episode: Episode, index: in
 
 
 def _read_episode(
-    shown: Dataset, full: Dataset, index: int, columns: frozenset[str]
+    shown: Dataset, full: Dataset, index: int, build_id: str, recording: _Recording, columns: frozenset[str]
 ) -> tuple[_EpisodeLinks, _TableEpisode]:
     """The links the page of episode `index` carries, and what a table reads of it; `full` is checked against
     `shown` where the two differ."""
     episode = cast(Episode, shown[index])
     if full is not shown:
         _check_full_episode(cast(Episode, full[index]), episode, index)
-    downloads = [download_link(index, path) for path in download_paths(episode.static)]
-    return _EpisodeLinks(index, episode_rrd_link(index), downloads), _TableEpisode(episode, columns)
+    links = [download_link(index, path) for path in download_paths(episode.static)]
+    downloads = {link: _large_file_path(link, build_id) for link in links}
+    return _EpisodeLinks(index, recording, downloads), _TableEpisode(episode, columns)
 
 
 def _planned_episode(
-    out: _Output, client: TestClient, shown: Dataset, full: Dataset, index: int, build_id: str, columns: frozenset[str]
+    out: _Output,
+    client: TestClient,
+    shown: Dataset,
+    full: Dataset,
+    index: int,
+    build_id: str,
+    recording: _Recording,
+    columns: frozenset[str],
 ) -> tuple[list[_Planned], _TableEpisode]:
-    """The plans to write the page, the recording and the downloads of episode `index`, each path planned, and
+    """The plans to write the page, the `recording` and the downloads of episode `index`, each path planned, and
     what a table with the episode table's `columns` reads of the episode."""
-    links, table_episode = _read_episode(shown, full, index, columns)
-    plans = [*_large_file_plans(client, full, links, build_id), _episode_page(client, shown, links, build_id)]
+    links, table_episode = _read_episode(shown, full, index, build_id, recording, columns)
+    plans = [*_large_file_plans(client, full, links), _episode_page(client, shown, links)]
     out.plan(planned.path for planned in plans)
     return plans, table_episode
 
@@ -590,7 +610,7 @@ def _add_filter_values(
             raise ValueError(f'group table {name!r} has {past_bound}; an export writes a file per set') from None
 
 
-def _build_recordings(reads: Dataset, indexes: range, workers: int) -> None:
+def _build_recordings(reads: Dataset, indexes: Iterable[int], workers: int) -> None:
     """Build the recording of each episode of `reads` at `indexes` into the cache, `workers` at a time, with the app
     serving `reads`; one worker builds them on the calling thread.
 
@@ -621,6 +641,28 @@ class ExportStep:
     files: list[ExportedFile]
 
 
+def _recordings(count: int, build_id: str, names: Sequence[str] | None, held: Collection[str]) -> list[_Recording]:
+    """The recording of each of `count` episodes, at its name when `names` are given, else at its index."""
+    if names is None:
+        if held:
+            raise ValueError('held_recordings are names, so they take recording_names')
+        return [_Recording(_large_file_path(episode_rrd_link(index), build_id), held=False) for index in range(count)]
+    if len(names) != count:
+        raise ValueError(f'recording_names holds {len(names)} names and dataset holds {count} episodes')
+    seen: set[str] = set()
+    for name in names:
+        if not name or not _is_token(name):
+            raise ValueError(
+                f'a recording name is 1 to {MAX_COMPONENT_BYTES} letters, digits, "_" and "-", got {name!r}'
+            )
+        if name.casefold() in seen:
+            raise ValueError(f'recording name {name!r} names two episodes on a filesystem that folds case')
+        seen.add(name.casefold())
+    # Outside the build directory, so the next build links the same path.
+    directory = PurePosixPath(episode_rrd_link(0)).parent
+    return [_Recording(directory / name, name in held) for name in names]
+
+
 def export_static(
     dataset: Dataset,
     out_dir: Path,
@@ -642,6 +684,8 @@ def export_static(
     attribution: Attribution | None = None,
     scratch_dir: Path | None = None,
     workers: int = DEFAULT_WORKERS,
+    recording_names: Sequence[str] | None = None,
+    held_recordings: Collection[str] = frozenset(),
 ) -> Iterator[ExportStep]:
     """Write the viewer for `dataset` under `out_dir`, and yield the files of each step.
 
@@ -658,6 +702,13 @@ def export_static(
     - `assets` writes the app's scripts, styles and viewer under `asset_dir`, a directory under `static/` at the
       host root, so it takes the root base href. An export under a prefix shares the host's copy. A host that
       serves several exports names a directory per set of assets.
+    - `recording_names` names the recording of each episode, in episode order. A named recording sits at
+      `api/episode_rrd/<name>` and not at the episode's index, whatever `build_id` is, so a later export into the
+      same host can link it. A name stands for the content: a recording that changes takes another name.
+    - `held_recordings` are the names the host already holds. The export neither builds nor writes such a recording,
+      and decodes no video of its episode. It still writes the page, the downloads and the tables, which read the
+      times of every signal. A dataset on disk lists a camera by its video file, so the file must exist, with any
+      content.
     - `summary_column` names a column of `ep_table_cfg` whose values the page header counts.
     - An export holds the app's state from its first step to its last. A second export in the process waits for
       it, and an export into the same directory is then refused.
@@ -679,6 +730,7 @@ def export_static(
     full = dataset if full_dataset is None else full_dataset
     if len(full) != len(dataset):
         raise ValueError(f'full_dataset holds {len(full)} episodes and dataset holds {len(dataset)}')
+    recordings = _recordings(len(dataset), build_id, recording_names, held_recordings)
     tables = _TableDataset()
     columns = frozenset(ep_table_cfg or {})
     with app_state_restored(), tempfile.TemporaryDirectory(dir=scratch_dir) as scratch:
@@ -714,12 +766,14 @@ def export_static(
             window = range(start, min(start + workers, len(dataset)))
             plans_by_episode: list[list[_Planned]] = []
             for index in window:
-                plans, table_episode = _planned_episode(out, client, dataset, full, index, build_id, columns)
+                plans, table_episode = _planned_episode(
+                    out, client, dataset, full, index, build_id, recordings[index], columns
+                )
                 check_summary_value(index, table_episode)
                 _add_filter_values(sets_by_group, group_tables or {}, table_episode)
                 tables.append(table_episode)
                 plans_by_episode.append(plans)
-            _build_recordings(full, window, workers)
+            _build_recordings(full, [index for index in window if not recordings[index].held], workers)
             for index, plans in zip(window, plans_by_episode, strict=True):
                 yield ExportStep(index, _write_serving(out, plans))
         closing = _closing_plans(client, tables, {name: sets.shortest_first() for name, sets in sets_by_group.items()})

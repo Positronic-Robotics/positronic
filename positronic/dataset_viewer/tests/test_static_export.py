@@ -53,8 +53,8 @@ from positronic.dataset_viewer.static_export import (
     asset_content_type,
     asset_files,
     export_static,
-    large_file_links_under,
     validated_build_id,
+    with_links_moved,
 )
 from positronic.dataset_viewer.web_app import (
     DOWNLOAD_LINK,
@@ -225,6 +225,44 @@ def test_without_a_build_id_the_large_files_sit_at_their_routes(dataset, tmp_pat
     assert {'api/episode_rrd/0', 'api/episode_rrd/1', 'api/episode/0/static/notes'} <= written
 
 
+@pytest.mark.parametrize('build_id', ['', 'bld'])
+def test_a_named_recording_sits_at_its_name_in_every_build_and_the_page_links_it(
+    dataset: Dataset, tmp_path: Path, build_id: str
+):
+    out = tmp_path / 'out'
+    files = paths_of(an_export(dataset, out, build_id=build_id, recording_names=['first', '0']))
+
+    assert {path for path in files if 'episode_rrd' in path} == {'api/episode_rrd/first', 'api/episode_rrd/0'}
+    assert 'appUrl("api/episode_rrd/first")' in (out / 'episode/0/index.html').read_text()
+    assert 'appUrl("api/episode_rrd/0")' in (out / 'episode/1/index.html').read_text()
+
+
+@pytest.mark.parametrize(
+    ('names', 'refusal'),
+    [
+        (['one'], '1 names'),
+        (['one', 'one'], 'two episodes'),
+        (['one', 'ONE'], 'two episodes'),
+        (['one', ''], "got ''"),
+        (['one', '..'], 'got'),
+        (['one', 'a/b'], 'got'),
+        (['one', 'a%2Fb'], 'got'),
+        (['one', 'n' * (MAX_COMPONENT_BYTES + 1)], 'got'),
+    ],
+)
+def test_recording_names_that_are_not_one_path_segment_per_episode_are_refused_before_a_write(
+    dataset: Dataset, tmp_path: Path, names: list[str], refusal: str
+):
+    with pytest.raises(ValueError, match=refusal):
+        an_export(dataset, tmp_path / 'out', recording_names=names)
+    assert not (tmp_path / 'out').exists()
+
+
+def test_held_recordings_with_no_names_are_refused(dataset: Dataset, tmp_path: Path):
+    with pytest.raises(ValueError, match='recording_names'):
+        an_export(dataset, tmp_path / 'out', held_recordings={'one'})
+
+
 def test_a_recording_is_moved_from_the_file_built_under_the_scratch_dir_and_not_read_through_the_client(
     dataset, tmp_path, monkeypatch
 ):
@@ -312,8 +350,9 @@ def test_the_export_holds_no_episode_between_two_reads(dataset, tmp_path, monkey
 CAMERAS = (keys.EXTERIOR_IMAGE, keys.WRIST_IMAGE)
 
 
-def a_camera_dataset(root: Path, episodes: int) -> Dataset:
-    """`episodes` episodes, each with four frames of each camera and four joint samples."""
+def a_camera_dataset(root: Path, episodes: int, first_joint_step: int = 0) -> Dataset:
+    """`episodes` episodes, each with four frames of each camera, and one joint sample per frame from
+    `first_joint_step` on."""
     with LocalDatasetWriter(root) as writer:
         for _ in range(episodes):
             with writer.new_episode() as episode:
@@ -321,7 +360,8 @@ def a_camera_dataset(root: Path, episodes: int) -> Dataset:
                     at = Time(**{RECORDED_TIME: 10_000 + step * 1_000})
                     for camera in CAMERAS:
                         episode.append(camera, np.zeros((16, 16, 3), dtype=np.uint8), at)
-                    episode.append(keys.JOINTS, np.zeros(7, dtype=np.float32), at)
+                    if step >= first_joint_step:
+                        episode.append(keys.JOINTS, np.zeros(7, dtype=np.float32), at)
     return load_all_datasets(root)
 
 
@@ -648,6 +688,32 @@ def test_a_caller_that_deletes_each_episode_and_its_files_at_its_step_publishes_
     assert not any(directory.exists() for directory in directories)
 
 
+@pytest.mark.parametrize('workers', [1, 2])
+def test_an_episode_whose_recording_is_held_is_written_without_it_from_video_files_that_hold_no_video(
+    tmp_path: Path, workers: int
+):
+    # Only the cameras cover the first two steps, so the replay start and the duration come from their times.
+    dataset = a_camera_dataset(tmp_path / 'dataset', 3, first_joint_step=2)
+    settings = {'ep_table_cfg': STAGED_TABLE, 'group_tables': STAGED_GROUPS, 'max_resolution': 64, 'assets': False}
+    settings |= {'recording_names': ['a', 'b', 'c'], 'workers': workers}
+    whole, out = tmp_path / 'whole', tmp_path / 'out'
+    whole_files = paths_of(export_all(staged(dataset), whole, **settings))
+    for index in (0, 2):
+        videos = list(Path(cast(Episode, dataset[index]).meta[META_PATH]).glob('*.mp4'))
+        assert len(videos) == len(CAMERAS)
+        for video in videos:
+            video.write_bytes(bytes(video.stat().st_size))
+
+    held = {'a', 'c', 'of-no-episode'}
+    steps = list(export_static(staged(load_all_datasets(tmp_path / 'dataset')), out, held_recordings=held, **settings))
+
+    assert [step.episode_index for step in steps] == [0, 1, 2, None]
+    written = {path for step in steps for path in paths_of(step.files)}
+    assert whole_files - written == {'api/episode_rrd/a', 'api/episode_rrd/c'} and written < whole_files
+    for path in written - {'api/episode_rrd/b'}:
+        assert (out / path).read_bytes() == (whole / path).read_bytes(), path
+
+
 def test_a_recording_is_built_from_the_full_dataset(dataset, tmp_path):
     """The recording builder reads an episode's robot model out of its static values."""
     out = tmp_path / 'out'
@@ -791,27 +857,28 @@ def test_a_filter_set_no_episode_satisfies_gets_no_file(dataset, tmp_path):
 
 
 def test_a_link_is_moved_in_the_nodes_a_page_carries_it_and_an_equal_value_is_not():
-    links = ['api/episode_rrd/3', 'api/episode/3/static/scene']
+    recording, scene = 'api/episode_rrd/3', 'api/episode/3/static/scene'
     download = {DOWNLOAD_LINK: 'api/episode/3/static/scene', 'size': 6}
     values = {'twin': 'api/episode_rrd/3', 'note': 'api/episode/3/static/note'}
     page = f'appUrl("api/episode_rrd/3") {json.dumps(download)} {json.dumps(values)} href="episodes"'
 
-    moved = large_file_links_under(page, links, 'bld')
+    moved = with_links_moved(page, {link: PurePosixPath('build/bld', link) for link in (recording, scene)})
 
     assert 'appUrl("build/bld/api/episode_rrd/3")' in moved
     assert json.dumps({**download, DOWNLOAD_LINK: 'build/bld/api/episode/3/static/scene'}) in moved
     assert json.dumps(values) in moved and 'href="episodes"' in moved
-    assert large_file_links_under(page, links, '') == page
+    assert with_links_moved(page, {link: PurePosixPath(link) for link in (recording, scene)}) == page
 
 
 def test_a_link_with_an_encoded_segment_is_carried_as_a_static_host_resolves_it_to_the_file():
-    links = ['api/episode/3/static/a%2Fb']
-    page = f'{json.dumps({DOWNLOAD_LINK: links[0]})}'
+    link = 'api/episode/3/static/a%2Fb'
+    page = json.dumps({DOWNLOAD_LINK: link})
 
-    assert json.dumps({DOWNLOAD_LINK: 'api/episode/3/static/a%252Fb'}) in large_file_links_under(page, links, '')
-    assert json.dumps({DOWNLOAD_LINK: 'build/bld/api/episode/3/static/a%252Fb'}) in large_file_links_under(
-        page, links, 'bld'
-    )
+    unmoved = with_links_moved(page, {link: PurePosixPath(link)})
+    moved = with_links_moved(page, {link: PurePosixPath('build/bld', link)})
+
+    assert unmoved == json.dumps({DOWNLOAD_LINK: 'api/episode/3/static/a%252Fb'})
+    assert moved == json.dumps({DOWNLOAD_LINK: 'build/bld/api/episode/3/static/a%252Fb'})
 
 
 @contextmanager
