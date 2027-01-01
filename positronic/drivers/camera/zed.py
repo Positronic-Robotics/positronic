@@ -16,6 +16,7 @@ from positronic.drivers.camera import (
     CAPTURE_TIME,
     EYE_SIZE,
     HANDOFF_TIME,
+    RIGHT_SIZE,
     CameraFrame,
     OpenMetaSource,
     StereoSource,
@@ -225,7 +226,7 @@ class SLCamera(pimm.ControlSystem, OpenMetaSource, StereoSource):
             'depth_every': self._depth_every,
             'depth_step_mm': self._depth_step_mm,
             'depth_mask': self._depth_mask_requested,
-            'right_size': None if self._right_size is None else list(self._right_size),
+            RIGHT_SIZE: None if self._right_size is None else list(self._right_size),
         }
 
     DEVICE_LIST_POLL_SEC = 0.5

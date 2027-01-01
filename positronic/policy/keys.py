@@ -1,6 +1,6 @@
 """Shared policy metadata and observation field names."""
 
-# What a policy reports about itself through its ``meta``; a remote policy nests the server's meta under
+# What a policy reports through static telemetry. A remote policy nests the server's metadata under
 # ``SERVER``, and the harness records the result under ``POLICY_META``. ``TYPE`` names the policy at the top
 # level and the vendor under ``SERVER``, so a reader composes a prefix with a field: f'{SERVER_META}.{TYPE}'.
 # The block under ``SERVER`` is the server's handshake metadata as sent. A ``prompt`` in it is not the task.
@@ -29,11 +29,11 @@ SESSION_ID = 'session_id'
 TRANSCRIPT = 'transcript'
 STOP_REASON = 'stop_reason'
 HINDSIGHT = 'hindsight'
-# The SHA-256 prefix of the API key that an episode drew from a key pool.
-API_KEY_FINGERPRINT = 'api_key_fingerprint'
+# The SHA-256 prefixes of the API keys that an episode used from a key pool, in order of use.
+API_KEY_FINGERPRINTS = 'api_key_fingerprints'
 # The token counts of an API policy's model calls, summed over the episode.
 USAGE = 'usage'
-# What the policy needs from a run, as a dumped ``needs.Needs``.
+# Minimum inputs in published server and stack metadata, as a dumped ``needs.Needs``.
 NEEDS = 'needs'
 
 # The reserved field of a result element that holds the ``PolicyEnd`` that ends the run.

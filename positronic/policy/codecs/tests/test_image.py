@@ -22,7 +22,7 @@ from positronic.eval import InferenceCharge
 from positronic.gui.video_stream import AnnexBDecoder
 from positronic.policy import keys as policy_keys
 from positronic.policy import spec, training
-from positronic.policy.base import Policy, Processor, Runtime, Step
+from positronic.policy.base import At, Capabilities, Policy, Processor, Runtime, Step
 from positronic.policy.codecs import (
     LEROBOT_FEATURES,
     Codec,
@@ -78,7 +78,7 @@ def test_image_observations_preserve_pixels_training_timelines_and_metadata(shap
     assert list(columns['video'].timestamps(RECEIVED_WORLD)) == [10, 20]
     assert list(columns['video'].timestamps(RECEIVED_WALL)) == [100, 200]
     np.testing.assert_array_equal(columns['video'].values(), np.stack([expected, expected]), strict=True)
-    assert codec.meta == needs_entry(Needs(observations=('camera',)))
+    assert codec.meta() == needs_entry(Needs(observations=('camera',)))
     assert recipe.meta == {
         LEROBOT_FEATURES: {'video': {'shape': (6, 6, 3), 'names': ['height', 'width', 'channel'], 'dtype': 'video'}}
     }
@@ -108,7 +108,7 @@ def test_an_image_observation_states_each_camera_that_it_reads_once_as_needs():
         'top': (keys.EXTERIOR_IMAGE, (8, 6)),
         'small_top': (keys.EXTERIOR_IMAGE, (4, 3)),
     })
-    assert stated_needs(codec.meta) == Needs(observations=(keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE))
+    assert stated_needs(codec.meta()) == Needs(observations=(keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE))
 
 
 def test_image_observations_require_rgb_images():
@@ -188,10 +188,10 @@ def test_image_observations_support_different_camera_sizes_and_no_images():
     encoded = codec.encode({'a': frame, 'b': frame})
     assert encoded['front'].shape == (6, 8, 3)
     assert encoded['wrist'].shape == (4, 4, 3)
-    assert codec.meta == needs_entry(Needs(observations=('a', 'b')))
+    assert codec.meta() == needs_entry(Needs(observations=('a', 'b')))
     empty = image_observation(images={})
     assert empty.encode({'unused': 1}) == {}
-    assert empty.meta == {}
+    assert empty.meta() == {}
     assert len(empty.training_encoder(EpisodeContainer({}))) == 0
     assert empty.training_encoder.meta == {LEROBOT_FEATURES: {}}
 
@@ -375,7 +375,7 @@ def _drive(declared: dict, steps: int) -> tuple[list[dict], list[dict]]:
     """
     rng = np.random.default_rng(3)
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
     calls = []
 
     def infer(obs: dict) -> list[dict]:
@@ -385,7 +385,7 @@ def _drive(declared: dict, steps: int) -> tuple[list[dict], list[dict]]:
     inputs = []
     stack = spec.from_spec(declared)
     assert isinstance(stack, Processor)
-    run = start_policy(runtime, stack, infer)
+    run = start_policy(runtime, stack, infer, offered=(*_CAMERAS, 'step'))
     try:
         for step in range(steps):
             now[0] = step * 20_000_000
@@ -651,11 +651,13 @@ class TestTransformImages:
         class ReadNamed(Policy):
             """Command the fields that each input holds, and the values of the fields that it names under ``read``."""
 
-            def run(self, runtime: Runtime):
+            def run(self, runtime: Runtime, capabilities: Capabilities):
                 obs = yield
                 while True:
                     held = [name for name in ('left', 'right', 'state') if name in obs]
-                    obs = yield Step({'held': held} | {name: obs[name] for name in obs['read']}, obs[OBS.TIME_NS] + 1)
+                    obs = yield Step(
+                        {'held': held} | {name: obs[name] for name in obs['read']}, At(obs[OBS.TIME_NS] + 1)
+                    )
 
         transformed = []
         transform_frames = TransformImages.transform_frames
@@ -666,10 +668,10 @@ class TestTransformImages:
         )
         codec = TransformImages(4, 4, mode=ResizeMode.BOUND)
         frames = {'left': self._textured(8, 8), 'right': self._textured(16, 8)}
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-        run = start_policy(runtime, Sequential(codec, ReadNamed()))
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
+        run = start_policy(runtime, Sequential(codec, ReadNamed()), offered=(*frames, 'state', 'read'))
         try:
-            held = Step({'held': ['left', 'right', 'state'], 'state': 1}, 1)
+            held = Step({'held': ['left', 'right', 'state'], 'state': 1}, At(1))
             assert run.send({**frames, 'state': 1, 'read': ['state']}) == held
             assert transformed == []
             step = run.send({**frames, 'read': ['left', 'right', 'left']})
@@ -882,8 +884,8 @@ def test_a_depth_codec_states_its_depth_keys_as_needs():
         'left_small': (_EXTERIOR_DEPTH, (64, 36)),
     })
 
-    assert stated_needs(codec.meta) == Needs(observations=(_EXTERIOR_DEPTH, _EXTERIOR_DEPTH_2))
-    assert list(codec.meta) == [policy_keys.NEEDS]
+    assert stated_needs(codec.meta()) == Needs(observations=(_EXTERIOR_DEPTH, _EXTERIOR_DEPTH_2))
+    assert list(codec.meta()) == [policy_keys.NEEDS]
 
 
 def test_a_depth_codec_from_its_wire_spec_encodes_as_the_codec():
@@ -893,7 +895,7 @@ def test_a_depth_codec_from_its_wire_spec_encodes_as_the_codec():
     built = spec.from_spec(json.loads(json.dumps(codec.to_spec())))
 
     assert isinstance(built, EncodeDepth)
-    assert built.meta == codec.meta
+    assert built.meta() == codec.meta()
     np.testing.assert_array_equal(
         _sent_depths(built.encode({_EXTERIOR_DEPTH: depth}))['exterior_depth'],
         _sent_depths(codec.encode({_EXTERIOR_DEPTH: depth}))['exterior_depth'],

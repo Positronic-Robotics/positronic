@@ -1,16 +1,16 @@
 """Policy processors for scheduling, fault handling, and ending a run.
 
-Constructors hold configuration. ``run(runtime, *dependencies)`` creates an episode generator whose
+Constructors hold configuration. ``run(runtime, capabilities, *dependencies)`` creates an episode generator whose
 locals hold its state. Control processors yield a ``Step`` with commands and the next wake-up time.
 
 Describe a local stack without creating episode state::
 
+    from positronic.policy.base import prepare, select
     from positronic.policy.sequential import Sequential
 
     definition = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=20))
-    episode = definition.run(runtime, infer)
-    next(episode)
-    step = episode.send(obs)
+    with prepare(definition.run(runtime, capabilities, infer)) as run:
+        step = run.send(select(obs, run.signature))
 """
 
 from abc import ABC, abstractmethod
@@ -35,7 +35,24 @@ from positronic.dataset.serializers import Serializers, expand_suffixed
 from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Commands, Obs, Policy, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
+from positronic.policy.base import (
+    Answer,
+    At,
+    Capabilities,
+    Commands,
+    Obs,
+    OnAnswer,
+    Policy,
+    PolicyEnd,
+    PolicyGenerator,
+    QueueFull,
+    Runtime,
+    Signature,
+    Step,
+    Wake,
+    prepare,
+    select,
+)
 from positronic.policy.codecs import UnpackSamples
 from positronic.policy.episode_log import ARRAY_KINDS
 from positronic.policy.executor import _episode_executor, check_synchronous_inference
@@ -56,20 +73,21 @@ class EndOnField(Policy):
     WIRE_VERSION = 1
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
-        obs = yield
-        while True:
-            try:
-                step = inner.send(obs)
-            except StopIteration as stop:
-                return stop.value
-            if step is not None and END in step.commands:
-                commands = dict(step.commands)
-                end = PolicyEnd(commands.pop(END))
-                if commands or step.outputs:
-                    yield Step(commands, obs[OBS.TIME_NS], outputs=step.outputs)
-                return end
-            obs = yield step
+    def run(self, runtime: Runtime, capabilities: Capabilities, child: Policy) -> PolicyGenerator:
+        with prepare(child.run(runtime, capabilities)) as inner:
+            obs = yield Signature.merge(capabilities, Signature(required=(OBS.TIME_NS,)), inner.signature)
+            while True:
+                try:
+                    step = inner.send(select(obs, inner.signature))
+                except StopIteration as stop:
+                    return stop.value
+                if step is not None and END in step.commands:
+                    commands = dict(step.commands)
+                    end = PolicyEnd(commands.pop(END))
+                    if commands or step.outputs:
+                        yield Step(commands, At(obs[OBS.TIME_NS]), outputs=step.outputs)
+                    return end
+                obs = yield step
 
     def to_spec(self) -> dict[str, Any]:
         return {NAME: self.WIRE_NAME, VERSION: self.WIRE_VERSION}
@@ -113,13 +131,15 @@ class HoldLatestCommands(Policy):
         self._synchronous = synchronous
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands]]) -> PolicyRun:
+    def run(
+        self, runtime: Runtime, capabilities: Capabilities, infer: Callable[[Obs], Sequence[Commands]]
+    ) -> PolicyGenerator:
         if self._synchronous:
             check_synchronous_inference(runtime)
         span_name = telemetry.component_name(self) if self._synchronous else telemetry_keys.SPAN_POLICY_SUBMIT
         latest: Commands = {}
         pending: Answer[Sequence[Commands]] | None = None
-        obs = yield
+        obs = yield Signature(required=(OBS.TIME_NS,), optional=capabilities.observations)
         next_poll_ns = obs[OBS.TIME_NS]
         try:
             while True:
@@ -136,7 +156,10 @@ class HoldLatestCommands(Policy):
                         else:
                             pending = runtime.submit(call, request)
                     next_poll_ns = now_ns + self._period_ns
-                obs = yield Step(latest, next_poll_ns)
+                wake = At(next_poll_ns)
+                if pending is not None:
+                    wake |= OnAnswer(pending)
+                obs = yield Step(latest, wake)
         finally:
             if pending is not None:
                 pending.cancel()
@@ -469,52 +492,63 @@ class TrajectoryPlayer(Policy):
         )
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
-        unpack = UnpackSamples()
-        plan: deque[TrajectoryPlayer._Waypoint] = deque()
-        current_wp: TrajectoryPlayer._Waypoint | None = None
-        inner_resume_at_ns = 0
-        recovering = False
-        stats = self._Stats() if self._record_stats else None
-        obs = yield
-        while True:
-            now_ns = obs[OBS.TIME_NS]
-            planned = None
-            if not recovering and self._need_recover(unpack.encode(obs)):
-                plan.clear()
-                current_wp = None
-                inner_resume_at_ns = now_ns
-                planned, recovering = 0, True
-                if stats is not None:
-                    stats.cut_plan(now_ns)
-                obs = OverlayMapping(obs, add={policy_keys.REPLAN_NOW: True})
-
-            outputs: Mapping[str, Any] = {}
-            if now_ns >= inner_resume_at_ns or obs.get(policy_keys.REPLAN_NOW, False) or runtime.has_ready_answers():
-                try:
-                    step = inner.send(self._with_plan(obs, plan, current_wp, now_ns))
-                except StopIteration as end:
-                    return end.value
-                if step is None:
-                    raise TypeError('TrajectoryPlayer requires its inner run to yield a Step')
-                inner_resume_at_ns, outputs = step.resume_at_ns, step.outputs
-                if step.commands:
-                    update = Trajectory(**step.commands)
-                    planned = self._update_plan(plan, update, now_ns)
+    def run(self, runtime: Runtime, capabilities: Capabilities, child: Policy) -> PolicyGenerator:
+        names = capabilities.observations
+        if self._plan_key is not None:
+            names = names | {self._plan_key}
+        if self._replan_on_error:
+            names = names | {policy_keys.REPLAN_NOW}
+        with prepare(child.run(runtime, Capabilities(names))) as inner:
+            unpack = UnpackSamples()
+            plan: deque[TrajectoryPlayer._Waypoint] = deque()
+            current_wp: TrajectoryPlayer._Waypoint | None = None
+            inner_wake = At(0)
+            recovering = False
+            stats = self._Stats() if self._record_stats else None
+            optional = {policy_keys.REPLAN_NOW}
+            if self._replan_on_error:
+                optional.update(filter(keys.is_robot_status, capabilities.observations))
+            own = Signature(required=(OBS.TIME_NS,), optional=optional)
+            supplied = {} if self._plan_key is None else {self._plan_key: None}
+            obs = yield Signature.merge(capabilities, own, Signature.remap(inner.signature, supplied))
+            while True:
+                now_ns = obs[OBS.TIME_NS]
+                planned = None
+                if not recovering and self._need_recover(unpack.encode(obs)):
+                    plan.clear()
+                    current_wp = None
+                    planned, recovering = 0, True
                     if stats is not None:
-                        stats.record_trajectory(update, now_ns)
+                        stats.cut_plan(now_ns)
+                    obs = OverlayMapping(obs, add={policy_keys.REPLAN_NOW: True})
 
-            commands: dict[str, Any] = {}
-            while plan and plan[0].due_ns <= now_ns:
-                current_wp = plan.popleft()
-                commands.update(current_wp.commands)
+                outputs: Mapping[str, Any] = {}
+                if inner_wake.ready(now_ns) or obs.get(policy_keys.REPLAN_NOW, False):
+                    try:
+                        offered = self._with_plan(obs, plan, current_wp, now_ns)
+                        step = inner.send(select(offered, inner.signature))
+                    except StopIteration as end:
+                        return end.value
+                    if step is None:
+                        raise TypeError('TrajectoryPlayer requires its inner run to yield a Step')
+                    inner_wake, outputs = step.wake, step.outputs
+                    if step.commands:
+                        update = Trajectory(**step.commands)
+                        planned = self._update_plan(plan, update, now_ns)
+                        if stats is not None:
+                            stats.record_trajectory(update, now_ns)
+
+                commands: dict[str, Any] = {}
+                while plan and plan[0].due_ns <= now_ns:
+                    current_wp = plan.popleft()
+                    commands.update(current_wp.commands)
+                    if stats is not None:
+                        stats.record_waypoint(current_wp)
+                recovering = recovering and not commands
                 if stats is not None:
-                    stats.record_waypoint(current_wp)
-            recovering = recovering and not commands
-            if stats is not None:
-                stats.count_round(planned, now_ns, queued=len(plan), sent=bool(commands))
-            resume_at_ns = min(inner_resume_at_ns, plan[0].due_ns) if plan else inner_resume_at_ns
-            obs = yield Step(commands, resume_at_ns, outputs=outputs)
+                    stats.count_round(planned, now_ns, queued=len(plan), sent=bool(commands))
+                wake = inner_wake | At(plan[0].due_ns) if plan else inner_wake
+                obs = yield Step(commands, wake, outputs=outputs)
 
     def to_spec(self) -> dict[str, Any]:
         return {
@@ -549,38 +583,42 @@ class Periodic(Policy):
         self._obs_time_key = obs_time_key
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, inner: PolicyRun) -> PolicyRun:
-        obs = yield
-        origin_ns = next_sample_ns = obs[OBS.TIME_NS]
-        period_ns = (1 / self._fps) * 1e9
-        next_index = 0
-        sample: Obs = {}
-        while True:
-            now_ns = obs[OBS.TIME_NS]
-            sampling = now_ns >= next_sample_ns
-            if sampling:
-                index = max(next_index, int((now_ns - origin_ns) / period_ns))
-                sampled = OverlayMapping(obs, remove=(*OBS.TIME_KEYS, policy_keys.REPLAN_NOW))
-                sample = {**deepcopy(dict(sampled)), policy_keys.SAMPLE_INDEX: index, self._obs_time_key: now_ns}
-                next_index = index + 1
-                next_sample_ns = origin_ns + round(next_index * period_ns)
-            step = Step({}, next_sample_ns)
-            if sampling or runtime.has_ready_answers() or obs.get(policy_keys.REPLAN_NOW, False):
-                current = {key: obs[key] for key in OBS.TIME_KEYS}
-                if policy_keys.REPLAN_NOW in obs:
-                    current[policy_keys.REPLAN_NOW] = obs[policy_keys.REPLAN_NOW]
-                inner_obs = OverlayMapping(sample, add=current)
-                try:
-                    result = inner.send(inner_obs)
-                except StopIteration as end:
-                    return end.value
-                if result is None:
-                    raise TypeError('Periodic requires its inner run to yield a Step')
-                resume_at_ns = (
-                    min(next_sample_ns, result.resume_at_ns) if runtime.has_ready_answers() else next_sample_ns
-                )
-                step = Step(result.commands, resume_at_ns, outputs=result.outputs)
-            obs = yield step
+    def run(self, runtime: Runtime, capabilities: Capabilities, child: Policy) -> PolicyGenerator:
+        offered = Capabilities(capabilities.observations | {policy_keys.SAMPLE_INDEX, self._obs_time_key})
+        with prepare(child.run(runtime, offered)) as inner:
+            own = Signature(required=OBS.TIME_KEYS, optional=(policy_keys.REPLAN_NOW,))
+            inputs = Signature.remap(inner.signature, {policy_keys.SAMPLE_INDEX: None, self._obs_time_key: None})
+            obs = yield Signature.merge(capabilities, own, inputs)
+            origin_ns = next_sample_ns = obs[OBS.TIME_NS]
+            period_ns = (1 / self._fps) * 1e9
+            next_index = 0
+            sample: Obs = {}
+            wake = At(next_sample_ns)
+            while True:
+                now_ns = obs[OBS.TIME_NS]
+                sampling = now_ns >= next_sample_ns
+                if sampling:
+                    index = max(next_index, int((now_ns - origin_ns) / period_ns))
+                    sampled = OverlayMapping(obs, remove=(*OBS.TIME_KEYS, policy_keys.REPLAN_NOW))
+                    sample = {**deepcopy(dict(sampled)), policy_keys.SAMPLE_INDEX: index, self._obs_time_key: now_ns}
+                    next_index = index + 1
+                    next_sample_ns = origin_ns + round(next_index * period_ns)
+                if wake.ready(now_ns) or obs.get(policy_keys.REPLAN_NOW, False):
+                    current = {key: obs[key] for key in OBS.TIME_KEYS}
+                    if policy_keys.REPLAN_NOW in obs:
+                        current[policy_keys.REPLAN_NOW] = obs[policy_keys.REPLAN_NOW]
+                    inner_obs = OverlayMapping(sample, add=current)
+                    try:
+                        result = inner.send(select(inner_obs, inner.signature))
+                    except StopIteration as end:
+                        return end.value
+                    if result is None:
+                        raise TypeError('Periodic requires its inner run to yield a Step')
+                    wake = Wake(next_sample_ns, result.wake.answers)
+                    step = Step(result.commands, wake, outputs=result.outputs)
+                else:
+                    step = Step({}, wake)
+                obs = yield step
 
     def to_spec(self) -> dict[str, Any]:
         return {
@@ -875,6 +913,12 @@ class InferenceSchedule(Policy):
             self.next_call_id += 1
             self._timings = []
 
+        def wake(self, next_call_ns: int | None) -> Wake:
+            wake = Wake(at_ns=next_call_ns)
+            if self._pending:
+                wake |= OnAnswer(self._pending[0].answer)
+            return wake
+
         def pop_ready(self) -> _PendingCall | None:
             if not self._pending or not self._pending[0].answer.done():
                 return None
@@ -887,7 +931,9 @@ class InferenceSchedule(Policy):
                 call.answer.cancel()
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime, infer: Callable[[Obs], Sequence[Commands] | None]) -> PolicyRun:
+    def run(
+        self, runtime: Runtime, capabilities: Capabilities, infer: Callable[[Obs], Sequence[Commands] | None]
+    ) -> PolicyGenerator:
         duration = self._latency_estimate.run()
         timing = self._request_timing.run()
         calls = self._CallQueue(runtime)
@@ -896,7 +942,7 @@ class InferenceSchedule(Policy):
         previous: Trajectory | None = None
         skipped = 0
         replan = False
-        obs = yield
+        obs = yield Signature(required=(OBS.TIME_NS,), optional=capabilities.observations)
         try:
             while True:
                 now_ns = obs[OBS.TIME_NS]
@@ -930,10 +976,7 @@ class InferenceSchedule(Policy):
                 if update is not None and now_ns >= update.end_ns:
                     update = Trajectory([], update.start_ns, update.fps, update.start_ns)
                 commands = {} if update is None else asdict(update, recurse=False)
-                resume_at_ns = timing.next_call_ns
-                if calls or resume_at_ns is None:
-                    resume_at_ns = now_ns
-                obs = yield Step(commands, resume_at_ns)
+                obs = yield Step(commands, calls.wake(timing.next_call_ns))
         finally:
             calls.close()
 

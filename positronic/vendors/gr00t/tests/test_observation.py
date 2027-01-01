@@ -167,7 +167,7 @@ def test_python_settings_drive_independent_training_and_inference_recipes(observ
     assert encoded[gr00t.VIDEO]['custom_camera'].shape == (1, 1, 90, 160, 3)
     np.testing.assert_array_equal(prepared['custom_camera'][0][0], encoded[gr00t.VIDEO]['custom_camera'][0, 0])
     np.testing.assert_array_equal(prepared[gr00t.EE_POSE][0][0], encoded[gr00t.STATE][gr00t.EE_POSE][0, 0])
-    assert training.meta[MODEL_SETTINGS] == codec.meta[MODEL_SETTINGS] == settings
+    assert training.meta[MODEL_SETTINGS] == codec.meta()[MODEL_SETTINGS] == settings
 
 
 @pytest.mark.parametrize('config', [model_settings.droid, model_settings.droid_three_cameras])

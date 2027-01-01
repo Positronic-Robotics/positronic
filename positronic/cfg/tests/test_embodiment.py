@@ -19,9 +19,11 @@ from positronic.cfg.hardware import camera, gripper, roboarm
 from positronic.dataset.episode import _is_valid_static_value
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import CAMERAS, zed_uvc
+from positronic.drivers.camera import CAMERAS, RIGHT_SIZE, zed_uvc
 from positronic.drivers.camera.linux_video import LinuxVideo
+from positronic.drivers.roboarm import BoxSide, GuardReport, MotorTemperatures, RobotStatus, Setpoint
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.arm_state import SixJointState
 from positronic.drivers.roboarm.arm_to_arm import SharedSpace
 from positronic.drivers.roboarm.command import (
     CartesianDelta,
@@ -98,6 +100,25 @@ def test_the_droid_records_the_meta_of_each_camera_under_its_image_signal():
 
     assert isinstance(built, Embodiment)
     assert built.static_meta[CAMERAS] == {keys.WRIST_IMAGE: {'serial': 11}, keys.EXTERIOR_IMAGE: {'serial': 22}}
+
+
+def test_yam_offers_the_fields_of_a_full_state_and_the_configured_camera_views():
+    cameras = {
+        name: SimpleNamespace(frame=MagicMock(), ready=MagicMock(), meta={RIGHT_SIZE: size})
+        for name, size in ((keys.WRIST_IMAGE, None), (keys.EXTERIOR_IMAGE, [320, 180]))
+    }
+    rig = embodiment.yam.target(MagicMock(), cameras)
+    assert isinstance(rig, Embodiment)
+    state = SixJointState()
+    guard = GuardReport(dict.fromkeys(BoxSide, 0), 0, dict.fromkeys(BoxSide, 0.0), np.zeros(6))
+    temperatures = MotorTemperatures(np.zeros(7), np.zeros(7))
+    state.encode(np.zeros(6), np.zeros(6), geom.Transform3D.identity, RobotStatus.AVAILABLE, guard, temperatures, 0.1)
+    setpoint = Setpoint(np.zeros(6), 0.5, True)
+    emitted = {suffix for suffix, value in Serializers.robot_state(state).items() if value is not None}
+    assert set(rig.observations[keys.ROBOT_STATE].suffixes) == emitted
+    assert set(rig.observations[keys.ROBOT_SETPOINT].suffixes) == Serializers.setpoint(setpoint).keys()
+    assert rig.observations[keys.WRIST_IMAGE].suffixes == ('',)
+    assert rig.observations[keys.EXTERIOR_IMAGE].suffixes == ('', keys.output_suffix(keys.RIGHT_VIEW))
 
 
 def test_the_droid_observes_the_depth_of_each_named_camera_as_an_output_of_the_camera():
@@ -270,7 +291,8 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
     arms = {}
 
     def robot(channel, *, base_pose, **_):
-        arms[channel] = MagicMock(base_pose=base_pose)
+        # An ``isinstance`` check against a protocol sees a port that a mock makes on demand on Python 3.11 only.
+        arms[channel] = MagicMock(base_pose=base_pose, sent_speed_share=MagicMock())
         return arms[channel]
 
     monkeypatch.setattr(yam_driver, 'Robot', robot)
@@ -286,6 +308,8 @@ def test_the_bimanual_yam_wires_each_port_of_each_arm_under_its_side_and_records
         'grip.right': (right.grip, None),
         'robot_setpoint.left': (left.setpoint, Serializers.setpoint),
         'robot_setpoint.right': (right.setpoint, Serializers.setpoint),
+        'robot_setpoint.left.speed_share': (left.sent_speed_share, None),
+        'robot_setpoint.right.speed_share': (right.sent_speed_share, None),
         keys.EXTERIOR_IMAGE: (top.frame, Serializers.camera_images),
     }
     assert {name: (cmd.dest, cmd.serializer) for name, cmd in built.commands.items()} == {

@@ -21,7 +21,20 @@ from positronic.offboard.replay_episode import NOT_RECORDED, play
 from positronic.offboard.spec import Model, PolicyDeployment
 from positronic.policy import Policy, PolicyCommandError, RemotePolicy, Sample
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, Obs, PolicyEnd, PolicyRun, QueueFull, Runtime, Step
+from positronic.policy.base import (
+    Answer,
+    At,
+    Capabilities,
+    Obs,
+    OnAnswer,
+    PolicyEnd,
+    PolicyGenerator,
+    QueueFull,
+    Runtime,
+    Signature,
+    Step,
+    UnmetNeeds,
+)
 from positronic.policy.keys import OBS
 from positronic.policy.processors import ChunkedSchedule, TrajectoryPlayer
 from positronic.policy.sequential import Sequential
@@ -123,13 +136,10 @@ class _Local(Policy):
         self._call_started = threading.Event()
         self._open = False
 
-    def meta(self) -> dict[str, Any]:
-        return ee_frames_entry(self._frames) if self._frames else {}
-
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         self._open = True
         try:
-            obs = yield
+            obs = yield Signature(optional=capabilities.observations, ee_frames=self._frames)
             while len(self.seen) < 3:
                 self.seen.append(obs)
                 for _ in range(self._calls):
@@ -138,7 +148,7 @@ class _Local(Policy):
                     except QueueFull:
                         break
                     assert self._call_started.wait(5)
-                obs = yield Step(self._commands, obs[OBS.TIME_NS] + round(1e9 / FPS))
+                obs = yield Step(self._commands, At(obs[OBS.TIME_NS] + round(1e9 / FPS)))
             return PolicyEnd.COMPLETE
         finally:
             self._open = False
@@ -243,7 +253,7 @@ class _Prefetches(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         answer: Answer[None] | None = None
         obs = yield
         while True:
@@ -257,7 +267,7 @@ class _Prefetches(Policy):
                     if not self._skips_refused:
                         raise
                     answer = None
-            obs = yield Step({}, obs[OBS.TIME_NS] + round(1e9 / FPS))
+            obs = yield Step({}, At(obs[OBS.TIME_NS] + round(1e9 / FPS)))
 
 
 def test_a_policy_that_prefetches_past_the_call_limit_submits_no_extra_call():
@@ -286,13 +296,13 @@ class _SubmitsAsItStarts(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         for _ in range(self._calls):
             runtime.submit(lambda: None)
             self.submitted += 1
         obs = yield
         while True:
-            obs = yield Step({}, obs[OBS.TIME_NS] + round(1e9 / FPS))
+            obs = yield Step({}, At(obs[OBS.TIME_NS] + round(1e9 / FPS)))
 
 
 @pytest.mark.parametrize('calls', [0, 1])
@@ -328,7 +338,7 @@ class _FailsToStart(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         runtime.submit(self._call)
         assert self._call_started.wait(5)
         raise RuntimeError('the policy fails to start')
@@ -349,6 +359,24 @@ def test_a_call_of_a_policy_that_fails_to_start_ends_before_the_play_raises():
     assert policy.call_ended.is_set()
 
 
+def test_replay_counts_unrequested_answers_without_advancing_the_policy_early():
+    seen = []
+
+    class Waiting(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            obs = yield
+            answer = runtime.submit(lambda: 42)
+            obs = yield Step({}, At(obs[OBS.TIME_NS] + 100_000_000))
+            seen.append((obs[OBS.TIME_NS], answer.done()))
+            obs = yield Step({}, OnAnswer(answer))
+            seen.append((obs[OBS.TIME_NS], answer.done()))
+            assert answer.result() == 42
+            return PolicyEnd.COMPLETE
+
+    assert play(_episode(), Waiting(), out=lambda _: None) == 1
+    assert seen == [(100_000_000, True), (100_000_000, True)]
+
+
 class _AsksToResumeLate(Policy):
     """A policy that asks to resume 2 s after each observation, and keeps the joints it sees."""
 
@@ -358,11 +386,11 @@ class _AsksToResumeLate(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         obs = yield
         while True:
             self.seen_joints.append(float(obs[keys.JOINTS][0]))
-            obs = yield Step({}, obs[OBS.TIME_NS] + round(2e9))
+            obs = yield Step({}, At(obs[OBS.TIME_NS] + round(2e9)))
 
 
 def test_a_late_resume_reads_the_episode_at_most_one_second_apart():
@@ -379,9 +407,9 @@ class _ReturnsNone(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         obs = yield
-        obs = yield Step({}, obs[OBS.TIME_NS] + round(1e9 / FPS))
+        obs = yield Step({}, At(obs[OBS.TIME_NS] + round(1e9 / FPS)))
         not_an_end: Any = None
         return not_an_end
 
@@ -401,12 +429,13 @@ class _KeepsEachStep(Policy):
     def meta(self) -> dict[str, Any]:
         return {}
 
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+        self.offered = capabilities.observations
         obs = yield
         while True:
             self.seen.append((float(obs[keys.JOINTS][0]), float(obs[keys.GRIP])))
             self.names.append(set(obs))
-            obs = yield Step({}, obs[OBS.TIME_NS] + round(1e9))
+            obs = yield Step({}, At(obs[OBS.TIME_NS] + round(1e9)))
 
 
 def test_a_stream_that_stops_early_keeps_its_last_value_until_the_episode_ends():
@@ -468,6 +497,8 @@ def test_a_recording_only_camera_stays_out_of_the_replay_and_does_not_move_its_s
     play(ep, ticks, out=lambda _: None)
     play(ep, policy, out=lambda _: None)
 
+    assert {keys.WRIST_IMAGE, keys.camera_meta_of(keys.WRIST_IMAGE), keys.GRIP, *OBS.TIME_KEYS} <= ticks.offered
+    assert not {camera, keys.camera_meta_of(camera), keys.camera_output(camera, keys.DEPTH)} & ticks.offered
     assert [joints for joints, _ in ticks.seen] == [0, 1, 2, 3]
     np.testing.assert_allclose(policy.seen[0][keys.JOINTS], np.zeros(7))
     assert keys.WRIST_IMAGE in policy.seen[0]
@@ -498,3 +529,21 @@ def test_an_episode_with_a_depth_key_outside_its_camera_plays_without_the_depth(
     play(_episode(signals={keys.WRIST_IMAGE: _frames([0]), RECORDED_DEPTH: _depth([0])}), policy, out=lambda _: None)
 
     assert all(keys.WRIST_IMAGE in names and RECORDED_DEPTH not in names for names in policy.names)
+
+
+def test_declared_inputs_are_checked_after_pose_withholding_in_replay():
+    seen = []
+
+    class Inspect(Policy):
+        def __init__(self, name: str):
+            self.name = name
+
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            obs = yield Signature(required=(self.name,), optional=(keys.TASK, keys.WRIST_IMAGE))
+            seen.append(set(obs))
+            return PolicyEnd.COMPLETE
+
+    play(_episode(), Inspect(keys.JOINTS))
+    with pytest.raises(UnmetNeeds, match=keys.EE_POSE):
+        play(_episode(), Inspect(keys.EE_POSE))
+    assert seen == [{keys.JOINTS, keys.TASK}]

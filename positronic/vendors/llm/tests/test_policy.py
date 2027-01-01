@@ -1,7 +1,7 @@
 import io
 import json
 import threading
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from itertools import pairwise
@@ -30,7 +30,7 @@ from positronic.cfg.hardware.roboarm import DROID_IMPEDANCE
 from positronic.drivers.roboarm import RobotStatus
 from positronic.eval import InferenceCharge
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Obs, PolicyEnd, Sample, Step
+from positronic.policy.base import At, Obs, OnAnswer, PolicyEnd, PolicyRun, Sample, Step
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.tests.fakes import start_policy
@@ -83,7 +83,7 @@ def model(monkeypatch):
 
 @dataclass
 class _Episode:
-    run: Generator[Step, Obs, PolicyEnd]
+    run: PolicyRun
     runtime: Executor
     clock: VirtualClock
     statics: dict[str, Any]
@@ -101,17 +101,19 @@ class _Episode:
             result = self.runtime.wait(5)
             assert result.status is not WaitStatus.TIMED_OUT
             if result.status is WaitStatus.CAN_ADVANCE:
-                self.clock.advance_to_ns(max(self.clock.now_ns(), step.resume_at_ns))
+                assert step.wake.at_ns is not None
+                self.clock.advance_to_ns(max(self.clock.now_ns(), step.wake.at_ns))
         pytest.fail('The model did not reach a decision')
 
 
 @contextmanager
 def execution(policy: LLMPolicy) -> Iterator[_Episode]:
     clock = VirtualClock()
-    runtime = Executor(clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(clock.now_ns, simulated=True, charge=InferenceCharge.ZERO)
     log = EpisodeLog()
     with telemetry.records_to(log):
-        run = start_policy(runtime, policy)
+        offered = observation().keys() | bimanual_observation().keys() | set(policy.camera_keys)
+        run = start_policy(runtime, policy, offered=offered)
         try:
             yield _Episode(run, runtime, clock, log.statics)
         finally:
@@ -156,6 +158,9 @@ def test_history_keeps_the_frames_of_the_last_observations_and_reports_actual_po
     replies.extend([move(), move(), move(), finish()])
     policy = LLMPolicy(Endpoint('test'), Motion(), image_size=8)
     with execution(policy) as episode:
+        assert episode.run.signature is not None
+        assert episode.run.signature.ee_frames.keys() == {keys.EE_POSE, keys.TARGET_EE_POSE}
+        assert episode.statics[policy_keys.MODEL] == policy.endpoint.model_id
         decisions = []
         for second in range(4):
             episode.clock.advance_to_ns(second * 1_000_000_000)
@@ -308,6 +313,16 @@ def test_rig_notes_are_added_to_the_prompt_and_change_nothing_else_in_it(model):
     assert policy.meta()['rig_notes'] == notes
 
 
+def test_the_call_limit_does_not_change_the_prompt(model):
+    requests, replies = model
+    replies.extend([finish(), finish()])
+    for max_calls in (1, 40):
+        with execution(llm(model='test', max_calls=max_calls)) as episode:
+            episode.complete(observation())
+    first, second = requests
+    assert prompt([first]) == prompt([second])
+
+
 def without_cache_points(messages):
     """The indices of the messages that end with a cache point, and the request as the stored history holds it."""
     marked, stored = [], []
@@ -370,14 +385,16 @@ def test_follow_up_needs_another_tick_and_uses_the_frozen_observation(model, rep
     replies.extend([reply, finish()])
     with execution(LLMPolicy(Endpoint('test'), Motion(), images=Images.ON_DEMAND)) as episode:
         episode.clock.advance_to_ns(1)
-        assert episode.run.send(observation()) == Step({}, 1)
-        assert episode.runtime.wait(5).status is WaitStatus.ANSWERS_READY
+        step = episode.run.send(observation())
+        (answer,) = episode.runtime.wait(5).completed
+        assert step == Step({}, OnAnswer(answer))
         assert len(requests) == 1
         later = observation(x=0.1)
         later[keys.WRIST_IMAGE][:] = 255
         episode.clock.advance_to_ns(2)
-        assert episode.run.send(later) == Step({}, 2)
-        assert episode.runtime.wait(5).status is WaitStatus.ANSWERS_READY
+        step = episode.run.send(later)
+        (answer,) = episode.runtime.wait(5).completed
+        assert step == Step({}, OnAnswer(answer))
         assert len(requests) == 2
         with pytest.raises(StopIteration) as end:
             episode.run.send(later)
@@ -457,8 +474,8 @@ def test_unavailable_arm_does_not_pause_inference_or_commands(model, status):
             release.set()
         episode.runtime.wait(5)
         first = episode.run.send(obs)
-        assert first == Step({}, 40_000_000)
-        episode.clock.advance_to_ns(first.resume_at_ns)
+        assert first == Step({}, At(40_000_000))
+        episode.clock.advance_to_ns(first.wake.at_ns)
         command = episode.run.send(obs).commands[keys.ROBOT_COMMAND]
         assert 0.02 < command.pose.translation[0] <= 0.04
         accepted = [e for e in episode.statics[policy_keys.TRANSCRIPT] if e['event'] == 'accepted']
@@ -527,11 +544,12 @@ def test_motion_uses_delivery_pose_and_waits_for_final_period_before_observing(
     requests, replies = model
     replies.extend([move(requested_x), finish()])
     with execution(LLMPolicy(Endpoint('test'), Motion(max_translation=0.05))) as episode:
-        assert episode.run.send(observation()) == Step({}, 0)
-        episode.runtime.wait(5)
+        step = episode.run.send(observation())
+        (answer,) = episode.runtime.wait(5).completed
+        assert step == Step({}, OnAnswer(answer))
         episode.clock.advance_to_ns(5_000_000_000)
         step = episode.run.send(observation(x=current_x))
-        assert step == Step({}, 5_040_000_000)
+        assert step == Step({}, At(5_040_000_000))
         accepted = [e for e in episode.statics[policy_keys.TRANSCRIPT] if e['event'] == 'accepted'][0]
         assert accepted['waypoints'][-1]['x'] == pytest.approx(expected_x)
         assert accepted['clamped'] is (requested_x != expected_x)
@@ -539,10 +557,10 @@ def test_motion_uses_delivery_pose_and_waits_for_final_period_before_observing(
         episode.clock.advance_to_ns(end_ns - 40_000_000)
         final = episode.run.send(observation(x=current_x))
         assert final.commands[keys.ROBOT_COMMAND].pose.translation[0] == pytest.approx(expected_x)
-        assert final.resume_at_ns == end_ns
+        assert final.wake.at_ns == end_ns
         assert len(requests) == 1
         episode.clock.advance_to_ns(end_ns - 1)
-        assert episode.run.send(observation(x=expected_x)) == Step({}, end_ns)
+        assert episode.run.send(observation(x=expected_x)) == Step({}, At(end_ns))
         assert len(requests) == 1
         episode.clock.advance_to_ns(end_ns)
         assert episode.complete(observation(x=expected_x)) is PolicyEnd.COMPLETE
@@ -585,7 +603,7 @@ def test_a_late_step_does_not_combine_commands_past_a_waypoint(model):
         episode.clock.advance_to_ns(10_000_000_000)
         step = episode.run.send(observation())
         assert step.commands[keys.ROBOT_COMMAND].pose.translation[0] == pytest.approx(0.04)
-        assert step.resume_at_ns == 10_040_000_000
+        assert step.wake.at_ns == 10_040_000_000
         episode.clock.advance_to_ns(20_000_000_000)
         step = episode.run.send(observation())
         assert step.commands[keys.ROBOT_COMMAND].pose.translation[0] == pytest.approx(0)
@@ -623,7 +641,7 @@ def test_a_path_plays_every_waypoint_before_the_next_decision(model):
         xs = []
         while step.commands or len(requests) == 1:
             xs.extend([step.commands[keys.ROBOT_COMMAND].pose.translation[0]] if step.commands else [])
-            episode.clock.advance_to_ns(step.resume_at_ns)
+            episode.clock.advance_to_ns(step.wake.at_ns)
             step = episode.run.send(observation())
             assert episode.runtime.wait(5).status is not WaitStatus.TIMED_OUT
         assert len(requests) == 2

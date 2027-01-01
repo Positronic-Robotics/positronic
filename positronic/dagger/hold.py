@@ -26,7 +26,17 @@ from positronic.drivers.roboarm.command import (
     JointPosition,
 )
 from positronic.policy import control
-from positronic.policy.base import Commands, Policy, PolicyRun, Runtime, Step
+from positronic.policy.base import (
+    Capabilities,
+    Commands,
+    Policy,
+    PolicyGenerator,
+    Runtime,
+    Signature,
+    Step,
+    prepare,
+    select,
+)
 from positronic.policy.codecs import UnpackSamples
 from positronic.utils.lazy import OverlayMapping
 
@@ -105,7 +115,12 @@ class _Hold:
     command that the owner sent during the hold on each channel. The rig checks all of them again on release."""
 
     def __init__(self, channels: Collection[str], step_limits: Mapping[str | None, StepLimit]):
-        self._channels = channels
+        self._grips: dict[str, tuple[str, str]] = {}
+        for channel in channels:
+            base, _, name = channel.partition('.')
+            if base == keys.TARGET_GRIP:
+                arm = name or None
+                self._grips[keys.arm_channel(control.CONTROL_GRIP, arm)] = channel, keys.arm_channel(keys.GRIP, arm)
         self._step_limits = step_limits
         self._limited = {
             keys.arm_channel(base, arm) for arm in step_limits for base in (keys.ROBOT_COMMAND, keys.TARGET_GRIP)
@@ -123,16 +138,26 @@ class _Hold:
         # The log has the over-limit cause of the hold
         self._hold_logged = False
 
+    def offered(self, capabilities: Capabilities) -> Capabilities:
+        feedback = {name for name, (_, measured) in self._grips.items() if measured in capabilities.observations}
+        return Capabilities(capabilities.observations | feedback)
+
+    def inputs(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        if child is None:
+            return None
+        measured = {name: grip for name, (_, grip) in self._grips.items()}
+        limits = tuple(
+            keys.arm_signal(key, arm) for arm in self._step_limits for key in (keys.JOINTS, keys.EE_POSE, keys.GRIP)
+        )
+        return Signature.merge(parent, Signature.remap(child, measured), Signature(optional=limits))
+
     def grips(self, obs: Mapping[str, Any]) -> dict[str, float]:
         """The ``CONTROL_GRIP`` of each arm with a grip command channel and a grip in ``obs``: the grip command that the
         rig got last, or the measured grip before the first one."""
         grips = {}
-        for channel in self._channels:
-            base, _, name = channel.partition('.')
-            arm = name or None
-            measured = keys.arm_channel(keys.GRIP, arm)
-            if base == keys.TARGET_GRIP and measured in obs:
-                grips[keys.arm_channel(control.CONTROL_GRIP, arm)] = float(self._sent.get(channel, obs[measured]))
+        for name, (channel, measured) in self._grips.items():
+            if measured in obs:
+                grips[name] = float(self._sent[channel] if channel in self._sent else obs[measured])
         return grips
 
     def _over_limit(self, targets: Commands, obs: Mapping[str, Any]) -> str | None:
@@ -209,20 +234,16 @@ class SwitchHold(Policy):
         self._channels = tuple(channels)
         self._step_limits = dict(step_limits)
 
-    def meta(self) -> dict[str, Any]:
-        return self._policy.meta()
-
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime) -> PolicyRun:
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         hold = _Hold(self._channels, self._step_limits)
         unpack = UnpackSamples()
-        run = self._policy.run(runtime)
-        try:
-            obs = yield next(run)
+        with prepare(self._policy.run(runtime, hold.offered(capabilities))) as run:
+            obs = yield hold.inputs(capabilities, run.signature)
             while True:
                 values = unpack.encode(obs)
                 try:
-                    step = run.send(OverlayMapping(obs, add=hold.grips(values)))
+                    step = run.send(select(OverlayMapping(obs, add=hold.grips(values)), run.signature))
                 except StopIteration as end:
                     return end.value
                 assert step is not None, 'a policy must yield a Step for each observation'
@@ -234,6 +255,4 @@ class SwitchHold(Policy):
                     if rig.cause is not None:
                         event = control.Event(kind='hold', source=rig.held_back, cause=rig.cause)
                         outputs[control.CONTROL_EVENT] = control.encode_events([event])
-                obs = yield Step(rig.commands, step.resume_at_ns, outputs=outputs)
-        finally:
-            run.close()
+                obs = yield Step(rig.commands, step.wake, outputs=outputs)

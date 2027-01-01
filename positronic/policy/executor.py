@@ -9,7 +9,6 @@ from collections.abc import Callable
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from concurrent.futures import Executor as WorkerExecutor
 from contextvars import ContextVar
-from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import partial
@@ -17,7 +16,7 @@ from typing import Any, ParamSpec, TypeVar
 
 from positronic import telemetry, telemetry_keys
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Answer, NotAnswered, QueueFull, Runtime
+from positronic.policy.base import Answer, NotAnswered, QueueFull, Runtime, Wake
 from positronic.policy.keys import OBS
 from positronic.utils import check_positive_int
 
@@ -26,32 +25,82 @@ T = TypeVar('T')
 DEFAULT_MAX_IN_FLIGHT = 16
 
 
-class _UnchargedAnswer(Answer[T]):
-    """A function's result, readable as soon as its worker finishes."""
+_SERVER_TIMES_NS: ContextVar[list[int] | None] = ContextVar('server_times_ns', default=None)
 
-    def __init__(self, pool: WorkerExecutor, function: Callable[[], T], *, charge_time: bool = True) -> None:
+
+def report_server_time(seconds: float) -> None:
+    """Add the server's compute time to the current SERVER call. Other calls ignore reports."""
+    reports = _SERVER_TIMES_NS.get()
+    if reports is not None:
+        reports.append(round(seconds * 1e9))
+
+
+class _WorkerAnswer(Answer[T]):
+    """One submitted call. Its duration excludes work before submission; its delivery time includes it."""
+
+    def __init__(
+        self,
+        pool: WorkerExecutor,
+        function: Callable[[], T],
+        charge: InferenceCharge | None,
+        clock: Callable[[], int],
+        wall_offset_ns: int | None,
+    ) -> None:
         self.workers = pool
-        self._charge_time = charge_time
-        self._submitted_wall_ns = time.monotonic_ns()
         self._elapsed_ns = 0
         self._execution_ns = 0
+        self._ready_ns: int | None = None
         self.result_read = False
         self.cancel_requested = False
+        self.visible = False
         self.completion_reported = False
-        self.call = pool.submit(self._run, function)
 
+        self._charge = charge
+        self._submitted_wall_ns = time.monotonic_ns()
+        # Direct submissions outside an outer send have their own clock origin.
+        if charge is InferenceCharge.WALL and wall_offset_ns is None:
+            wall_offset_ns = clock() - self._submitted_wall_ns
+        self._wall_offset_ns = wall_offset_ns
+        self._server_start_ns = clock() if charge is InferenceCharge.SERVER else None
+        self.call = pool.submit(contextvars.copy_context().run, self._run, function)
+
+    @telemetry.traced(telemetry_keys.SPAN_POLICY_SUBMIT)
     def _run(self, function: Callable[[], T]) -> T:
+        if self._charge is InferenceCharge.ZERO:
+            return function()
+        if self._server_start_ns is not None:
+            reports: list[int] = []
+            _SERVER_TIMES_NS.set(reports)
+            try:
+                return function()
+            finally:
+                cost_ns = sum(reports) if reports else time.monotonic_ns() - self._submitted_wall_ns
+                self._elapsed_ns = self._execution_ns = cost_ns
+                self._ready_ns = self._server_start_ns + cost_ns
+                telemetry.set_span_attrs(
+                    telemetry_keys.SPAN_POLICY_SUBMIT, **{telemetry_keys.ATTR_CHARGED_MS: cost_ns / 1e6}
+                )
+
         started_ns = time.monotonic_ns()
         try:
             return function()
         finally:
             finished_ns = time.monotonic_ns()
-            if self._charge_time:
-                self._elapsed_ns = finished_ns - self._submitted_wall_ns
-                self._execution_ns = finished_ns - started_ns
+            self._elapsed_ns = finished_ns - self._submitted_wall_ns
+            self._execution_ns = finished_ns - started_ns
+            if self._wall_offset_ns is not None:
+                self._ready_ns = finished_ns + self._wall_offset_ns
+
+    def _ready_at(self, now_ns: int) -> bool:
+        return self.call.done() and (self._ready_ns is None or now_ns >= self._ready_ns)
+
+    def _delay_sec(self, now_ns: int, wall_ns: int) -> float:
+        """How far episode time leads this unfinished WALL call."""
+        assert self._wall_offset_ns is not None
+        return (now_ns - (wall_ns + self._wall_offset_ns)) / 1e9
 
     def done(self) -> bool:
-        return self.call.done()
+        return self.visible
 
     def _require_duration(self) -> None:
         if not self.done():
@@ -89,90 +138,6 @@ class _UnchargedAnswer(Answer[T]):
         if (exc := self.call.exception()) is not None:
             logging.error('A submitted function failed without its result being read: %s', exc)
 
-    def _delay_sec(self, until_ns: int) -> float:
-        """Wall time still owed before advancing the clock; infinity requires worker completion."""
-        return 0.0 if self.call.done() else float('inf')
-
-
-class _ChargedAnswer(_UnchargedAnswer[T]):
-    """A worker result visible after the episode clock pays for queueing and execution."""
-
-    def __init__(self, pool: WorkerExecutor, clock: Callable[[], int], function: Callable[[], T]) -> None:
-        self._clock = clock
-        self._submitted_ns = clock()
-        super().__init__(pool, function)
-
-    def done(self) -> bool:
-        if not self.call.done():
-            return False
-        if self.call.cancelled():
-            return True
-        return self._clock() >= self._submitted_ns + self._elapsed_ns
-
-    def _delay_sec(self, until_ns: int) -> float:
-        if self.call.done():
-            return 0.0
-        remaining_ns = until_ns - self._submitted_ns - (time.monotonic_ns() - self._submitted_wall_ns)
-        return max(remaining_ns / 1e9, 0.0)
-
-
-# The charge of the call that runs in this context. Each call runs in its own copy of the submitter's context.
-_CALL_CHARGE: ContextVar['_CallCharge | None'] = ContextVar('call_charge', default=None)
-
-
-class _CallCharge:
-    """The episode time one call costs under ``InferenceCharge.SERVER``.
-
-    That is the server time that the call's function reports with ``report_server_time``, or the wall time from
-    submission to completion where it reports none.
-    """
-
-    def __init__(self) -> None:
-        self._submitted_wall_ns = time.monotonic_ns()
-        self.reported_ns: int | None = None
-        self.charged_ns = 0
-
-    def run(self, function: Callable[[], T]) -> T:
-        _CALL_CHARGE.set(self)
-        try:
-            return function()
-        finally:
-            wall_ns = time.monotonic_ns() - self._submitted_wall_ns
-            self.charged_ns = wall_ns if self.reported_ns is None else self.reported_ns
-
-
-def report_server_time(seconds: float) -> None:
-    """Add a server's own compute time to the charge of the call that runs here.
-
-    It changes nothing outside a call that the episode charges by ``InferenceCharge.SERVER``.
-    """
-    charge = _CALL_CHARGE.get()
-    if charge is not None:
-        charge.reported_ns = (charge.reported_ns or 0) + round(seconds * 1e9)
-
-
-class _ServerChargedAnswer(_ChargedAnswer[T]):
-    """A worker result visible after the episode clock pays the call's ``_CallCharge``.
-
-    The charge is known only when the call ends, and it can be shorter than any wall time, so the world holds still
-    while the call runs.
-    """
-
-    def __init__(
-        self, pool: WorkerExecutor, clock: Callable[[], int], function: Callable[[], T], charge: _CallCharge
-    ) -> None:
-        self._charge = charge
-        super().__init__(pool, clock, function)
-
-    def _run(self, function: Callable[[], T]) -> T:
-        try:
-            return function()
-        finally:
-            self._elapsed_ns = self._execution_ns = self._charge.charged_ns
-
-    def _delay_sec(self, until_ns: int) -> float:
-        return 0.0 if self.call.done() else float('inf')
-
 
 class WaitStatus(Enum):
     ANSWERS_READY = auto()
@@ -187,6 +152,10 @@ class WaitResult:
     status: WaitStatus
     completed: tuple[Answer[Any], ...] = ()
 
+    def wakes(self, wake: Wake) -> bool:
+        """A requested answer may already be visible or have just become eligible for the next snapshot."""
+        return not wake.answers.isdisjoint(self.completed) or any(answer.done() for answer in wake.answers)
+
 
 class ExecutionRuntime(Runtime):
     """Own workers and a call limit while sharing the enclosing runtime's episode state."""
@@ -197,12 +166,6 @@ class ExecutionRuntime(Runtime):
         self._limit = max_in_flight
         self._workers = ThreadPoolExecutor(max_workers=max_in_flight, thread_name_prefix='policy-fn')
         self._closed = False
-
-    def set_metadata(self, name: str, value: Any) -> None:
-        self._runtime.set_metadata(name, value)
-
-    def has_ready_answers(self) -> bool:
-        return self._runtime.has_ready_answers()
 
     def submit(self, function: Callable[P, T], /, *args: P.args, **kwargs: P.kwargs) -> Answer[T]:
         if self._closed:
@@ -251,9 +214,9 @@ class _Pace:
 class Executor(Runtime):
     """Run submitted functions on worker threads and expose their answers on ``clock``.
 
-    Real execution exposes completed futures immediately and never waits for simulated time. In
-    simulation, ``charge`` says what a call costs on ``clock``: ``WALL`` calls include queueing and execution
-    time, ``SERVER`` calls the server time that they report with ``report_server_time``, and ``NONE`` calls hold
+    Workers finish independently. Each outer resumption starts with a fixed set of visible answers. In
+    simulation, ``WALL`` charges each outer send and each submitted call from its own start, preserving overlap.
+    ``SERVER`` charges the server time reported with ``report_server_time`` and ``ZERO`` holds
     the simulator until the worker finishes. ``max_real_time_factor`` holds a simulated clock to at most that many
     seconds per wall second, in ``hold_pace``. Submission and result reads belong to the control thread; submitted
     functions must not mutate episode state.
@@ -273,46 +236,55 @@ class Executor(Runtime):
         max_in_flight: int = DEFAULT_MAX_IN_FLIGHT,
     ) -> None:
         self._clock = clock
-        self._simulated = simulated
-        self._charge = charge
+        self._charge = charge if simulated else None
         self._pace = _Pace(max_real_time_factor, clock()) if simulated and max_real_time_factor is not None else None
+        self._wall_offset_ns: int | None = None
         self._tick = -1
         self._tick_time_ns: int | None = None
         self._closed = False
         self._execution = ExecutionRuntime(self, max_in_flight=max_in_flight)
-        self._answers: set[_UnchargedAnswer[Any]] = set()
-        self._metadata: dict[str, Any] = {}
+        self._answers: set[_WorkerAnswer[Any]] = set()
 
-    def set_metadata(self, name: str, value: Any) -> None:
-        self._metadata[name] = deepcopy(value)
-
-    def metadata_snapshot(self) -> dict[str, Any]:
-        """Return an independent copy of the episode metadata."""
-        return deepcopy(self._metadata)
-
-    def start_tick(self) -> dict[str, int]:
-        """Return the decision time and zero-based tick from one clock read. Equal times share a tick."""
+    def start_resumption(self) -> dict[str, int]:
+        """Fix answer visibility and the decision clock for one outer resumption. Equal times share a tick."""
         now_ns = self._clock()
+        for answer in self._answers:
+            if not answer.visible and answer._ready_at(now_ns):
+                answer.visible = True
         if now_ns != self._tick_time_ns:
             self._tick += 1
             self._tick_time_ns = now_ns
         return {OBS.TIME_NS: now_ns, OBS.TICK: self._tick}
+
+    def start_tick(self) -> None:
+        """Map wall instants during this outer send and its submitted calls to episode time."""
+        if self._charge is InferenceCharge.WALL:
+            assert self._tick_time_ns is not None, 'Take the resumption snapshot before timing the policy'
+            self._wall_offset_ns = self._tick_time_ns - time.monotonic_ns()
+
+    def finish_tick(self) -> int | None:
+        """Return the episode time the decision must wait for, or None if it can be applied now."""
+        offset_ns = self._wall_offset_ns
+        self._wall_offset_ns = None
+        if offset_ns is None:
+            return None
+        ready_ns = time.monotonic_ns() + offset_ns
+        return ready_ns if ready_ns > self._clock() else None
 
     @property
     def has_pending(self) -> bool:
         """Whether any submitted call still has an unreported completion."""
         return any(not answer.completion_reported for answer in self._answers)
 
-    def has_ready_answers(self) -> bool:
-        return any(not answer.result_read and not answer.cancel_requested and answer.done() for answer in self._answers)
-
     def take_completed(self) -> tuple[Answer[Any], ...]:
-        """Consume each completion once, when its answer becomes visible on the episode clock.
+        """Report each completion once, independently of resumption and result reads.
 
-        Reading a result and consuming its completion are independent. Failures and cancellations
-        also complete a call; callers observe them through ``Answer.result``.
+        Failures and cancellations also complete a call. Only ``start_resumption`` makes answers visible.
         """
-        completed = tuple(answer for answer in self._answers if not answer.completion_reported and answer.done())
+        now_ns = self._clock()
+        completed = tuple(
+            answer for answer in self._answers if not answer.completion_reported and answer._ready_at(now_ns)
+        )
         for answer in completed:
             answer.completion_reported = True
             if answer.cancel_requested:
@@ -320,7 +292,7 @@ class Executor(Runtime):
         self._answers = {
             answer
             for answer in self._answers
-            if not (answer.completion_reported and (answer.result_read or answer.call.cancelled()))
+            if not (answer.completion_reported and answer.visible and (answer.result_read or answer.call.cancelled()))
         }
         return completed
 
@@ -339,41 +311,16 @@ class Executor(Runtime):
         )
         if outstanding >= limit:
             raise QueueFull('Policy execution is at capacity')
-        context = contextvars.copy_context()
-
-        def invoke() -> T:
-            return function(*args, **kwargs)
-
-        charge = _CallCharge() if self._simulated and self._charge is InferenceCharge.SERVER else None
-        if charge is not None:
-            invoke = partial(charge.run, invoke)
-        if telemetry.enabled():
-            invoke = partial(self._traced_call, invoke, charge)
-        work = partial(context.run, invoke)
-        answer: _UnchargedAnswer[T]
-        if charge is not None:
-            answer = _ServerChargedAnswer(workers, self._clock, work, charge)
-        elif self._simulated and self._charge is InferenceCharge.WALL:
-            answer = _ChargedAnswer(workers, self._clock, work)
-        else:
-            answer = _UnchargedAnswer(workers, work, charge_time=not self._simulated)
+        work = partial(function, *args, **kwargs)
+        answer = _WorkerAnswer(workers, work, self._charge, self._clock, self._wall_offset_ns)
         self._answers.add(answer)
         return answer
-
-    @staticmethod
-    def _traced_call(call: Callable[[], T], charge: _CallCharge | None) -> T:
-        with telemetry.span(telemetry_keys.SPAN_POLICY_SUBMIT) as span:
-            try:
-                return call()
-            finally:
-                if charge is not None:
-                    telemetry.set_attrs(span, **{telemetry_keys.ATTR_CHARGED_MS: charge.charged_ns / 1e6})
 
     def wait(self, timeout_sec: float) -> WaitResult:
         """Check for new answers, waiting at most ``timeout_sec`` real seconds. Zero only checks.
 
         Returns:
-            ANSWERS_READY: ``completed`` contains newly available answers, each reported once.
+            ANSWERS_READY: ``completed`` contains new completion notifications, each reported once.
             CAN_ADVANCE: no new answers; time can advance.
             TIMED_OUT: simulation must keep waiting.
 
@@ -381,20 +328,26 @@ class Executor(Runtime):
         """
         deadline_ns = time.monotonic_ns() + round(timeout_sec * 1e9)
         while True:
+            # A worker finishing during the check must either be reported or wake the wait.
+            pending = [a for a in self._answers if not a.call.done()] if self._charge is not None else []
             if completed := self.take_completed():
                 return WaitResult(WaitStatus.ANSWERS_READY, completed)
-            if not self._simulated:
+            if not pending:
                 return WaitResult(WaitStatus.CAN_ADVANCE)
-            now_ns = self._clock()
-            delay_sec = max((answer._delay_sec(now_ns) for answer in self._answers), default=0.0)
-            if delay_sec == 0:
-                return WaitResult(WaitStatus.CAN_ADVANCE)
+            delay_sec = float('inf')
+            if self._charge is InferenceCharge.WALL:
+                now_ns = self._clock()
+                wall_ns = time.monotonic_ns()
+                delay_sec = max(answer._delay_sec(now_ns, wall_ns) for answer in pending)
+                if delay_sec <= 0:
+                    return WaitResult(WaitStatus.CAN_ADVANCE)
             remaining_sec = (deadline_ns - time.monotonic_ns()) / 1e9
             if remaining_sec <= 0:
                 return WaitResult(WaitStatus.TIMED_OUT)
-            pending = tuple(answer.call for answer in self._answers if not answer.call.done())
             concurrent.futures.wait(
-                pending, timeout=min(delay_sec, remaining_sec), return_when=concurrent.futures.FIRST_COMPLETED
+                [answer.call for answer in pending],
+                timeout=min(delay_sec, remaining_sec),
+                return_when=concurrent.futures.FIRST_COMPLETED,
             )
 
     def hold_pace(self) -> None:
@@ -422,7 +375,7 @@ def _episode_executor(runtime: Runtime) -> Executor | None:
 
 
 def check_synchronous_inference(runtime: Runtime) -> None:
-    """A synchronous call cannot advance a simulated clock while it waits for a reply."""
+    """SERVER accounting needs a submitted call to carry the server's charge."""
     executor = _episode_executor(runtime)
-    if executor is not None and executor._simulated and executor._charge is not InferenceCharge.NONE:
-        raise ValueError('Synchronous inference in a simulation requires InferenceCharge.NONE')
+    if executor is not None and executor._charge is InferenceCharge.SERVER:
+        raise ValueError('Synchronous inference in a simulation requires InferenceCharge.ZERO or InferenceCharge.WALL')

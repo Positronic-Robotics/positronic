@@ -40,7 +40,17 @@ from positronic import geom, keys, telemetry
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Step
+from positronic.policy.base import (
+    At,
+    Capabilities,
+    OnAnswer,
+    Policy,
+    PolicyEnd,
+    PolicyGenerator,
+    Runtime,
+    Signature,
+    Step,
+)
 from positronic.policy.codecs import SetControlMode, UnpackSamples
 from positronic.policy.keys import OBS
 from positronic.utils import check_finite_nonnegative, check_finite_positive, flatten_dict
@@ -260,8 +270,7 @@ class Conversation:
             if named
             else '',
             f'{self._policy.rig_notes} ' if self._policy.rig_notes else '',
-            f'Motion limits: {json.dumps(asdict(self._policy.motion))}. '
-            f'API call budget, including corrections and pictures: {self._policy.max_calls}.',
+            f'Motion limits: {json.dumps(asdict(self._policy.motion))}.',
         ])
         self._record({
             'event': 'instructions',
@@ -596,13 +605,19 @@ class LLMPolicy(Policy):
             if tool is not Tool.REVEAL_FRAMES or images is Images.ON_DEMAND
         ]
 
-    def meta(self) -> dict[str, Any]:
+    def _frames(self) -> dict[str, EEFrame]:
         # The model reads the measured pose and moves the hand in the frame the rig reports it in.
         signals = [keys.arm_signal(keys.EE_POSE, arm) for arm in self.arms] + [
             keys.arm_signal(keys.TARGET_EE_POSE, arm) for arm in self.arms
         ]
-        frames = ee_frames_entry(dict.fromkeys(signals, EEFrame(site=GRIPPER_SITE)))
-        return frames | flatten_dict({
+        return dict.fromkeys(signals, EEFrame(site=GRIPPER_SITE))
+
+    def meta(self) -> dict[str, Any]:
+        """Settings and pose frames published by the LLM server."""
+        return ee_frames_entry(self._frames()) | self._settings()
+
+    def _settings(self) -> dict[str, Any]:
+        return flatten_dict({
             policy_keys.TYPE: policy_keys.LLM_TYPE,
             policy_keys.MODEL: self.endpoint.model_id,
             'settings': dict(self.endpoint.settings),
@@ -625,21 +640,20 @@ class LLMPolicy(Policy):
         })
 
     @telemetry.instrument(profile=telemetry.Level.STEP)
-    def run(self, runtime: Runtime) -> PolicyRun:
-        with self.endpoint.open() as client:
-            if client.api_key_fingerprint is not None:
-                telemetry.set_static(policy_keys.API_KEY_FINGERPRINT, client.api_key_fingerprint)
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+        for name, value in self._settings().items():
+            telemetry.set_static(name, value)
+        with self.endpoint.open() as request:
             conversation = Conversation(self)
             unpack = UnpackSamples()
-            obs = yield
+            obs = yield Signature(optional=capabilities.observations, ee_frames=self._frames())
             while True:
                 messages = conversation.request(unpack.encode(obs), obs[OBS.TIME_NS])
                 if isinstance(messages, PolicyEnd):
                     return messages
-                answer = runtime.submit(client.request, messages, self.tools)
-                obs = yield Step({}, obs[OBS.TIME_NS])
+                answer = runtime.submit(request, messages, self.tools)
                 while not answer.done():
-                    obs = yield Step({}, obs[OBS.TIME_NS])
+                    obs = yield Step({}, OnAnswer(answer))
                 decision = conversation.respond(answer.result())
                 if decision is None:
                     continue
@@ -665,7 +679,7 @@ class LLMPolicy(Policy):
                             due_ns = started_ns + round((index + 1) / self.motion.fps * 1e9)
                             break
                         due_ns = started_ns + round((index + 1) / self.motion.fps * 1e9)
-                    obs = yield Step(commands, due_ns)
+                    obs = yield Step(commands, At(due_ns))
 
 
 @cfn.config(

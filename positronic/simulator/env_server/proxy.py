@@ -14,6 +14,8 @@ from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from typing import Any
 
+from websockets.exceptions import ConnectionClosed
+
 import pimm
 from positronic import keys, telemetry, telemetry_keys
 from positronic.dataset.serializers import Serializers
@@ -116,7 +118,12 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
         conn = self._connect()
         for _, receiver in self.commands.items():
             receiver.read()
-        self._frame = conn.reset(self._adapter.reset_token(params), self._batch_size, refill=self._refill)
+        self._frame = conn.reset(
+            self._adapter.reset_token(params),
+            self._adapter.reset_draw(params),
+            batch_size=self._batch_size,
+            refill=self._refill,
+        )
         self._adapter.check_reset(params, self._frame)
         self._active = True
         self.robot_meta.emit(self._frame[protocol.FRAME_ROBOT_META])
@@ -139,9 +146,7 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
                 # The proxy paces every turn; ``control_dt`` is known only once a reset ran.
                 yield pimm.Sleep(self._frame[protocol.FRAME_CONTROL_DT] if self._frame is not None else _IDLE_DT)
                 if (call := next(self.env_reset.incoming(), None)) is not None:
-                    with pimm.calls.raise_to(call):
-                        self.reset(dict(call.request or {}))
-                        call.set_result(None)
+                    self._answer_reset(call)
                 elif self._active:
                     # The materialize span nests inside the step span, so a reduce can split the two costs.
                     with telemetry.span(telemetry_keys.SPAN_ENV_STEP, telemetry.Level.STEP):
@@ -150,6 +155,21 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
                             self._emit_payload(self._frame)
         finally:
             self._cleanup.close()
+
+    def _answer_reset(self, call: pimm.calls.Call[Any, None]) -> None:
+        """Reset the env for ``call``, whose caller decides if the run goes on after a failure.
+
+        A closed connection also ends the run, because no later reset can work.
+        """
+        try:
+            self.reset(dict(call.request or {}))
+        # rules-allow: swallowed-error — the exception goes to the caller, who raises it
+        except Exception as failure:
+            call.set_exception(failure)
+            if isinstance(failure, ConnectionClosed):
+                raise
+        else:
+            call.set_result(None)
 
     def _step_env(self) -> dict[str, Any]:
         assert self._conn is not None, 'stepped before the first reset connected'
@@ -181,7 +201,10 @@ def remote_embodiment(
     commanded = [keys.arm_channel(keys.ROBOT_COMMAND, arm) for arm in arms]
     target_grips = [keys.arm_channel(keys.TARGET_GRIP, arm) for arm in grip_arms]
     observations = {
-        **{name: Observation(proxy.observations[name], Serializers.robot_state) for name in states},
+        **{
+            name: Observation(proxy.observations[name], Serializers.robot_state, Serializers.ARM_STATE)
+            for name in states
+        },
         **{name: Observation(proxy.observations[name], None) for name in grips},
         **{logical: Observation(proxy.observations[logical], Serializers.camera_images) for logical in camera_dict},
     }

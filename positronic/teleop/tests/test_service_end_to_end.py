@@ -26,18 +26,19 @@ from positronic.policy.executor import Executor
 from positronic.policy.tests.fakes import start_policy
 from positronic.teleop import command, scripted_headset
 from positronic.teleop.service import Phase, TeleopService
+from positronic.teleop.tests.conftest import HOLD_SEC
 from positronic.teleop.tests.test_service import (
     _TELEOP_STACK,
     CAMERA_PERIOD_SEC,
     HAND,
-    HOLD_SEC,
+    OBS,
     PAIRED_FRAGMENT,
     PAIRING_KEY,
     _buttons,
     _drive,
     _Headset,
     _in_thread,
-    _moves,
+    _is_move,
     _policy,
     _target,
     _until_phase,
@@ -165,7 +166,9 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
             )
             ends, moves = [], []
             for _ in range(2):
-                started = pool.submit(start_policy, runtime, _policy(socket_path, operator_position='BACK'))
+                started = pool.submit(
+                    start_policy, runtime, _policy(socket_path, operator_position='BACK'), offered=OBS
+                )
                 # A failure of the scripted headset is the cause of a run that never gets Ready, so it raises first.
                 wait([trials, started], return_when=FIRST_COMPLETED)
                 if trials.done():
@@ -174,7 +177,7 @@ def test_the_scripted_headset_readies_moves_and_completes_each_trial_through_the
                 steps, end = _drive(run, 10.0, period_sec=CAMERA_PERIOD_SEC)
                 run.close()
                 ends.append(end)
-                moves.append(np.array([_target(step).translation for step in _moves(steps)]))
+                moves.append(np.array([_target(step).translation for step in steps if _is_move(step)]))
             trials.result(timeout=10)
         finally:
             world.request_stop()

@@ -1,8 +1,4 @@
-"""What a policy needs from a run, and the check that a run gives it.
-
-A policy states its needs in ``meta()``, with ``needs_entry``. A run that learns its needs only as it starts writes
-the same entry to its runtime before its first yield. ``docs/needs.md`` shows the use.
-"""
+"""The published server and stack metadata format. Local runs yield a Signature instead."""
 
 from collections.abc import Container, Iterable, Mapping
 from typing import Any
@@ -10,18 +6,16 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict
 
 from positronic.policy import keys as policy_keys
+from positronic.policy.base import Signature
+from positronic.policy.base import UnmetNeeds as UnmetNeeds
 
 
 class Needs(BaseModel):
-    """The observation keys that a policy requires from a run."""
+    """The minimum observations required by a published deployment."""
 
     model_config = ConfigDict(frozen=True, extra='forbid')
 
     observations: tuple[str, ...] = ()
-
-
-class UnmetNeeds(RuntimeError):
-    """A run does not give what its policy needs."""
 
 
 def needs_entry(needs: Needs) -> dict[str, Any]:
@@ -57,12 +51,4 @@ def unmet(needs: Needs, observations: Container[str]) -> list[str]:
 
 def check(needs: Needs, observations: Iterable[str]) -> None:
     """Raise ``UnmetNeeds`` naming each missing observation."""
-    available = set(observations)
-    if missing := unmet(needs, available):
-        raise UnmetNeeds(
-            '\n'.join([
-                'This run does not give what the policy needs.',
-                *(f'  {item}' for item in missing),
-                f'The run gives the observations: {", ".join(sorted(available)) or "none"}',
-            ])
-        )
+    Signature(required=needs.observations).resolve(observations)

@@ -236,8 +236,8 @@ this release knows, such as `RigShape.franka`. The platform refuses a plan for a
 with `bad_request`, and `PlatformError.embodiments` holds the names that the plan can state. A platform that does not
 have the list answers 404, which raises `PlatformError` with `http_status` 404.
 
-The simulators are `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator, and `abc`, the ABC
-simulator.
+The simulators are `molmospaces`, the MolmoSpaces simulator, `robolab`, the RoboLab simulator, `abc`, the ABC
+simulator, and `robodojo`, the RoboDojo simulator.
 
 A plan that names no `rig_shape` runs on a `franka`, a single-arm Franka. A station is one rig. Each station of that
 shape can take episodes of the plan, so one plan can run on more than one station. To name one station, see
@@ -438,7 +438,7 @@ client.set_station(created.submission_id, StationName('bench-a'))
 - After a change, the recorded episodes stay, and an episode that started ends on its station. So one plan can have
   episodes from two stations.
 - A station sends an additional camera image, for example a right stereo view, only to a policy server that names the
-  key of that image in its [needs](../positronic/policy/docs/needs.md#the-check-in-a-run).
+  key of that image in its [needs](../positronic/offboard/README.md#observation-requirements).
 - A retry under the same transaction key states the same `station` as the first request, also after a change.
 - A DAgger plan that names a station stays on that station.
 - A plan that `resumes` another one does not take its station. State `station` again.
@@ -573,6 +573,17 @@ leaderboard. A plan that states its own tasks takes no sample. On the command li
 ```yaml
 eval: molmo.franka_pick_mini_full
 sample: {percent: 10, seed: 7}           # or {count: 50, seed: 7}
+```
+
+A plan that names a RoboDojo eval may state `layout_set`. RoboDojo publishes three layout sets, 0, 1 and
+2: each one is another arrangement of the objects for the same tasks. A plan that states none runs set 0,
+the set of RoboDojo's own benchmark. The platform refuses a set that it does not offer and a layout set on
+another eval, each with `bad_request`. A leaderboard ranks runs of the eval's own set alone. A plan that
+states its own tasks takes no layout set.
+
+```yaml
+eval: robodojo.example                   # a RoboDojo eval of `catalog.evals`
+layout_set: 1
 ```
 
 A `private_eval` plan that names an eval may state `resumes`: the id of a failed run of the same eval

@@ -112,16 +112,15 @@ class NoOpReceiver(SignalReceiver[T]):
 class Sleep:
     """Ask the scheduler to wake this control loop after ``seconds`` of (virtual or wall) time.
 
-    Duration must be positive: a control loop that wants to run again without
-    advancing time yields ``Yield()`` instead. This keeps "wait" and "yield"
-    distinct so the virtual-time scheduler can tell a real wake from a busy re-run.
+    ``Sleep(0)`` gives other due loops a turn and requests the earliest possible
+    wake (one nanosecond later in virtual time). ``Yield()`` schedules no wake of its own.
     """
 
     seconds: float
 
     def __post_init__(self):
-        if self.seconds <= 0:
-            raise ValueError(f'Sleep requires a positive duration; yield Yield() for zero. Got {self.seconds!r}')
+        if self.seconds < 0:
+            raise ValueError(f'Sleep requires a non-negative duration. Got {self.seconds!r}')
 
 
 @dataclass

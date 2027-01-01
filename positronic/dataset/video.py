@@ -21,7 +21,7 @@ from eval_vocabulary.episode import LEGACY_FRAMES_TIME_COLUMN
 
 from positronic.utils import check_rgb_frame
 
-from .signal import EncodeThread, IndicesLike, Kind, Signal, SignalMeta, SignalWriter
+from .signal import BackgroundFile, EncodeThread, IndicesLike, Kind, Signal, SignalMeta, SignalWriter
 from .time import Time, TimeBounds
 from .vector import (
     SIGNAL_VERSION,
@@ -67,7 +67,8 @@ class VideoEncoder(Protocol):
 
 
 class _LibavSession:
-    def __init__(self, container: OutputContainer, stream: VideoStream):
+    def __init__(self, file: BackgroundFile, container: OutputContainer, stream: VideoStream):
+        self._file = file
         self._container = container
         self._stream = stream
 
@@ -76,14 +77,18 @@ class _LibavSession:
         video_frame.pts = index
         for packet in self._stream.encode(video_frame):  # Every frame may produce 0, 1, or more packets
             self._container.mux(packet)
+        self._file.raise_error()
 
     def finish(self) -> None:
         for packet in self._stream.encode():
             self._container.mux(packet)
         self._container.close()
+        self._file.close()
+        self._file.raise_error()
 
     def abort(self) -> None:
         self._container.close()
+        self._file.close()
 
 
 # The frame side of the session that ``LibavEncoder.ensure_available`` opens. A hardware encoder refuses a tiny frame.
@@ -119,7 +124,9 @@ class LibavEncoder:
             ) from e
 
     def open(self, path: Path, width: int, height: int, fps: int, gop: int) -> VideoEncoderSession:
-        container = av.open(str(path), mode='w')
+        # PyAV holds the GIL while it opens a file and while it writes the header and the trailer.
+        file = BackgroundFile(path)
+        container = av.open(file, mode='w')
         stream = container.add_stream(self.codec, rate=fps, options=dict(self.options))
         if not isinstance(stream, VideoStream):
             container.close()
@@ -133,7 +140,7 @@ class LibavEncoder:
         except Exception:
             container.close()
             raise
-        return _LibavSession(container, stream)
+        return _LibavSession(file, container, stream)
 
 
 # libx264 at its default preset

@@ -14,7 +14,7 @@ first step of the second request, as a frame reply that was on its way. It ends 
 from contextlib import closing
 
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.base import At, Capabilities, Policy, PolicyEnd, Step, prepare
 from positronic.policy.control import (
     CONTROL_HELP,
     CONTROL_HELP_ANSWER,
@@ -41,13 +41,13 @@ def results(obs) -> int:
 class Base(Policy):
     """Move, ask ``APPROVE``, move, ask ``TAKEOVER``, move. Repeat each request until its result arrives."""
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
-        obs = yield Step({'joint': 0.0}, 10)
+        obs = yield Step({'joint': 0.0}, At(10))
         for n, (request, joint) in enumerate(((APPROVE, 0.5), (TAKEOVER, 0.9)), start=1):
             while results(obs) < n:
-                obs = yield Step(request.to_commands(), 10)
-            obs = yield Step({'joint': joint}, 10)
+                obs = yield Step(request.to_commands(), At(10))
+            obs = yield Step({'joint': joint}, At(10))
         return PolicyEnd.COMPLETE
 
 
@@ -55,31 +55,29 @@ class Person(Policy):
     """Press yes on an ``approve`` request. On a ``takeover`` request, press yes for the first request late, then drive
     two steps and hand back."""
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs, driven, late = (yield), 0, False
         while True:
             field = FRAME.encode(dict(obs)).get(CONTROL_WAITING_HELP)
             waiting = None if field is None else WaitingHelp.model_validate_json(field)
             if waiting is not None and waiting.request.kind is HelpKind.APPROVE:
                 element = AnswerPress(answer=HelpAnswer.YES, time=1, n=waiting.n).to_commands()
-                obs = yield Step(FRAME.decode(element), 10)
+                obs = yield Step(FRAME.decode(element), At(10))
             elif waiting is not None and not late:
                 late, element = True, AnswerPress(answer=HelpAnswer.YES, time=2, n=1).to_commands()
-                obs = yield Step(FRAME.decode(element), 10)
+                obs = yield Step(FRAME.decode(element), At(10))
             elif waiting is not None and driven < 2:
                 driven += 1
-                obs = yield Step({'joint': 1.0 + 0.1 * driven}, 10)
+                obs = yield Step({'joint': 1.0 + 0.1 * driven}, At(10))
             else:
-                obs = yield Step({}, 10)
+                obs = yield Step({}, At(10))
 
 
-def main() -> list[Step | None]:
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
-        with closing(Dagger(Base(), Person()).run(runtime)) as run:
-            next(run)
-            steps = [run.send(runtime.start_tick()) for _ in range(10)]
+def main() -> list[Step]:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
+        with prepare(Dagger(Base(), Person()).run(runtime, Capabilities())) as run:
+            steps = [run.send(runtime.start_resumption()) for _ in range(10)]
     for i, step in enumerate(steps, start=1):
-        assert step is not None
         record = ''
         if CONTROL_HELP in step.outputs:
             record = f' | asks {Help.model_validate_json(step.outputs[CONTROL_HELP]).kind}'

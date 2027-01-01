@@ -8,7 +8,7 @@ import pytest
 
 from positronic.dagger.hold import StepLimit, SwitchHold
 from positronic.drivers.roboarm.command import CartesianDelta, CartesianPosition, JointDelta, JointPosition
-from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, ee_frames_entry
+from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.eval import InferenceCharge
 from positronic.geom import Rotation, Transform3D
 from positronic.keys import (
@@ -21,19 +21,28 @@ from positronic.keys import (
     TARGET_EE_POSE,
     TARGET_GRIP,
 )
-from positronic.policy.base import Policy, PolicyEnd, PolicyRun, Runtime, Sample, Step
+from positronic.policy.base import (
+    At,
+    Capabilities,
+    Policy,
+    PolicyEnd,
+    PolicyGenerator,
+    Runtime,
+    Sample,
+    Signature,
+    Step,
+    prepare,
+)
 from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURCE, NO_SOURCE, SHADOW
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind
-from positronic.policy.keys import OBS, TYPE
+from positronic.policy.keys import OBS
 from positronic.policy.tests.fakes import start_policy
 
 CHANNELS = (ROBOT_COMMAND, TARGET_GRIP)
 LIMIT = StepLimit(joints=0.05, position=0.02, rotation=0.1, grip=0.2)
 RIG_FRAMES = {signal: EEFrame(site=GRIPPER_SITE) for signal in (EE_POSE, TARGET_EE_POSE)}
-# The frames that the sources of ``_held_steps`` state, so that each of them can send a pose command
-POSE_FRAMES = ee_frames_entry(RIG_FRAMES)
 _Q = f'{ROBOT_STATE}{JOINTS_SUFFIX}'
 _POSE = f'{ROBOT_STATE}{EE_POSE_SUFFIX}'
 B, M = BASE, MANAGER
@@ -51,29 +60,26 @@ class Source(Policy):
         elements: Sequence[dict[str, Any]],
         *,
         period_ns: int = 100,
-        meta: dict[str, Any] | None = None,
+        frames: dict[str, EEFrame] | None = None,
         returns_at: int | None = None,
         end: PolicyEnd = PolicyEnd.COMPLETE,
     ):
         self.elements = elements
         self.period_ns = period_ns
-        self._meta = meta or {}
+        self._frames = frames
         self.returns_at = returns_at
         self.end = end
         self.observations: list[Any] = []
         self.closed = False
 
-    def meta(self):
-        return self._meta
-
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         try:
-            obs = yield
+            obs = yield Signature(optional=capabilities.observations, ee_frames=self._frames) if self._frames else None
             call = 0
             while call != self.returns_at:
                 self.observations.append(obs)
                 element = self.elements[min(call, len(self.elements) - 1)]
-                obs = yield Step(element, obs[OBS.TIME_NS] + self.period_ns)
+                obs = yield Step(element, At(obs[OBS.TIME_NS] + self.period_ns))
                 call += 1
             return self.end
         finally:
@@ -101,10 +107,10 @@ def _held_steps(
     """The steps of a ``SwitchHold`` of a ``Dagger`` of ``base`` and ``manager``, one for each of ``observations``, with
     the step limit ``LIMIT`` on the one arm unless ``step_limits`` gives others. ``manager`` gives the commands of each
     step of the manager, and ``base`` those of the base, with their last ones after them."""
-    base = Source(base, meta=POSE_FRAMES) if isinstance(base, Sequence) else base
+    base = Source(base, frames=RIG_FRAMES) if isinstance(base, Sequence) else base
     limits: dict[str | None, StepLimit] = {None: LIMIT} if step_limits is None else step_limits
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    policy = Dagger(base, Source(manager, meta=POSE_FRAMES), shadow_base=shadow_base)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
+    policy = Dagger(base, Source(manager, frames=RIG_FRAMES), shadow_base=shadow_base)
     run = start_policy(runtime, SwitchHold(policy, CHANNELS, limits))
     try:
         return [_send(run, obs) for obs in observations]
@@ -321,8 +327,8 @@ def _observed_grips(base: Sequence[dict[str, Any]], steps: int) -> tuple[list[fl
     """The ``CONTROL_GRIP`` that the base and the manager observe at each of ``steps`` steps, with a measured grip of
     0.1. The manager sends no command."""
     base_source, manager = Source(base), Source([{}])
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = start_policy(runtime, SwitchHold(Dagger(base_source, manager), CHANNELS, {}))
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
+    run = start_policy(runtime, SwitchHold(Dagger(base_source, manager), CHANNELS, {}), offered=(GRIP,))
     try:
         for _ in range(steps):
             _send(run, {GRIP: 0.1})
@@ -342,8 +348,8 @@ def test_the_policies_observe_the_grip_that_the_rig_got_last_after_a_step_with_n
 
 def test_during_a_hold_the_policies_observe_the_grip_that_the_rig_got_last():
     base, manager = Source([{TARGET_GRIP: 0.0}]), Source([{}, {TARGET_GRIP: 1.0}])
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-    run = start_policy(runtime, SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
+    run = start_policy(runtime, SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}), offered=(_Q, GRIP))
     try:
         grip = Sample(0.3, 0, 0)
         steps = [_send(run, {_Q: [0.0, 0.0], GRIP: grip}) for _ in range(3)]
@@ -389,23 +395,25 @@ def test_a_delta_of_the_base_in_an_earlier_step_does_not_hold_the_rig_after_hand
     assert _sources(steps) == [B, M, M, B]
 
 
-def test_the_hold_forwards_its_policy_first_yield():
-    initial = Step({}, 0)
+def test_the_hold_includes_measurements_for_its_step_limits():
+    initial = Signature(required=(GRIP,))
 
     class Wrapped(Policy):
-        def run(self, runtime: Runtime) -> PolicyRun:
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
             yield initial
             return PolicyEnd.COMPLETE
 
     policy = SwitchHold(Wrapped(), CHANNELS, {None: LIMIT})
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
-        with closing(policy.run(runtime)) as run:
-            assert next(run) is initial
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
+        with prepare(policy.run(runtime, Capabilities())) as run:
+            assert run.signature is not None
+            assert run.signature.required == initial.required
+            assert run.signature.resolve([GRIP, _Q, _POSE]) == {GRIP, _Q, _POSE}
 
 
 def test_the_hold_ends_with_the_end_of_its_policy_and_closes_its_run():
     base, manager = Source([{ROBOT_COMMAND: _joints(0.0, 0.0)}], returns_at=1), Source([{}])
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     run = start_policy(runtime, SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
     try:
         _send(run, {_Q: [0.0, 0.0]})
@@ -421,7 +429,7 @@ def test_the_hold_ends_with_the_end_of_its_policy_and_closes_its_run():
 def _rollout(base: Source, manager: Source, obs: dict[str, Any]) -> tuple[list[Step], PolicyEnd]:
     """The steps of a ``SwitchHold`` of a ``Dagger`` of ``base`` and ``manager`` with the step limit ``LIMIT``, with the
     observation ``obs`` at each step, and the end of its run."""
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     run = start_policy(runtime, SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
     steps = []
     try:
@@ -457,11 +465,6 @@ def test_an_end_of_the_base_during_an_intervention_ends_the_rollout_at_the_hand_
     np.testing.assert_allclose(_rig_joints(steps), [[0, 0], [1, 1], [1, 1], [1, 1], [1, 1]])
 
 
-def test_the_hold_states_the_metadata_of_its_policy():
-    policy = Dagger(Source([{}], meta={TYPE: 'model'}), Source([{}], meta={TYPE: 'teleop'}))
-    assert SwitchHold(policy, CHANNELS, {}).meta() == policy.meta()
-
-
 @pytest.mark.parametrize(
     ('target', 'obs'),
     [
@@ -485,3 +488,38 @@ def test_releasing_a_hold_rechecks_an_arm_target_withheld_while_only_the_grip_wa
     assert steps[3].commands == {}
     assert steps[4].commands[TARGET_GRIP] == 0.0
     np.testing.assert_allclose(_rig_joints(steps), np.zeros((5, 2)))
+
+
+@pytest.mark.parametrize('measured', [True, False])
+def test_switch_hold_offers_feedback_to_the_suspended_source_only_with_measured_grip(measured: bool):
+    class Base(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            assert (CONTROL_GRIP in capabilities.observations) == measured
+            yield
+            return PolicyEnd.COMPLETE
+
+    manager = Source([{TARGET_GRIP: 0.3}])
+    policy = SwitchHold(Dagger(Base(), manager, shadow_base=False), CHANNELS, {})
+    offered = Capabilities(frozenset({GRIP, *OBS.TIME_KEYS} if measured else OBS.TIME_KEYS))
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
+        with prepare(policy.run(runtime, offered)) as run:
+            obs = {GRIP: 0.2} if measured else {}
+            assert run.send({**obs, **runtime.start_resumption()}).commands == {TARGET_GRIP: 0.3}
+
+
+def test_the_hold_translates_required_control_grip_to_measured_grip():
+    seen = []
+
+    class Wrapped(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            obs = yield Signature(required=(CONTROL_GRIP,))
+            seen.append(dict(obs))
+            return PolicyEnd.COMPLETE
+
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
+        with prepare(SwitchHold(Wrapped(), CHANNELS, {}).run(runtime, Capabilities(frozenset({GRIP})))) as run:
+            assert run.signature is not None
+            assert run.signature.resolve([GRIP]) == {GRIP}
+            with pytest.raises(StopIteration):
+                run.send({GRIP: 0.4})
+    assert seen == [{CONTROL_GRIP: 0.4}]

@@ -17,6 +17,7 @@ from scipy.spatial.transform import Rotation
 
 from positronic.simulator.env_server import protocol
 from positronic.simulator.env_server.client import EnvConnection
+from positronic.simulator.env_server.urdf_chain import UrdfChain
 from positronic.simulator.molmo_spaces import launcher, mapping
 from positronic.simulator.robolab import yam_spec
 
@@ -70,7 +71,7 @@ def test_each_wrist_is_where_the_robolab_yam_has_it(scene: dict[str, Any]) -> No
     root = np.array([0.0, 0.0, _STAND_HEIGHT])
     for arm_joints, wrists in zip(_ARM_JOINTS, scene['wrists'], strict=True):
         for side in (yam_spec.LEFT, yam_spec.RIGHT):
-            pos, rot, _ = yam_spec.UrdfChain(urdf, f'{side}_link6').kinematics(arm_joints)
+            pos, rot, _ = UrdfChain(urdf, f'{side}_link6').kinematics(arm_joints)
             assert wrists[side]['pos'] == pytest.approx(root + pos, abs=5e-4)
             assert rot.T @ np.array(wrists[side]['rot']) == pytest.approx(_WRIST_TURN, abs=1e-3)
 
@@ -102,7 +103,7 @@ def test_each_camera_matches_the_rig_across_the_workspace(scene: dict[str, Any])
             if camera.parent == 'base_plate':
                 pos, rot = np.zeros(3), np.eye(3)
             else:
-                pos, rot, _ = yam_spec.UrdfChain(urdf, camera.parent).kinematics(joints)
+                pos, rot, _ = UrdfChain(urdf, camera.parent).kinematics(joints)
             w, x, y, z = camera.rot_wxyz
             expected = rot @ Rotation.from_quat([x, y, z, w]).as_matrix()
             fovy = math.degrees(2 * math.atan(camera.vertical_aperture / (2 * yam_spec.CAMERA_FOCAL_LENGTH)))
@@ -132,11 +133,8 @@ def test_the_server_answers_a_reset_and_a_step_with_the_rig_yam():
                 mapping.WITH_RIGHT_SHOULDER: False,
                 mapping.SELECT_EPISODES: 0,
             })
-            frame = conn.reset({
-                **{d: record[d] for d in mapping.BenchmarkPath._fields},
-                mapping.TOKEN_EPISODE_INDEX: 0,
-                mapping.WITH_RIGHT_SHOULDER: False,
-            })
+            token = {**{d: record[d] for d in mapping.BenchmarkPath._fields}, mapping.WITH_RIGHT_SHOULDER: False}
+            frame = conn.reset(token, {mapping.DRAW_EPISODE_INDEX: 0, mapping.DRAW_SEED: None})
             obs = frame[protocol.FRAME_OBS]
             for name in yam_spec.CAMERAS:
                 assert obs[name].shape == (yam_spec.CAMERA_HEIGHT, yam_spec.CAMERA_WIDTH, 3)

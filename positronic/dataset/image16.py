@@ -16,7 +16,7 @@ from eval_vocabulary.episode import LEGACY_TIME_COLUMN, VALUE_COLUMN
 
 from positronic.utils.lazy import LazySequence
 
-from .signal import EncodeThread, IndicesLike, Signal, SignalWriter
+from .signal import BackgroundFile, EncodeThread, IndicesLike, Signal, SignalWriter
 from .time import Time, TimeBounds
 from .vector import ParquetTimeIndex, parquet_write_options, stamp_columns, timestamp_table
 
@@ -48,6 +48,7 @@ class Image16SignalWriter(SignalWriter[np.ndarray]):
         self._thread: EncodeThread[tuple[np.ndarray, Time]] | None = None
         self._pngs: list[bytes] = []
         self._timestamps: dict[str, array] = {}
+        self._file = BackgroundFile(filepath)
         self._writer: pq.ParquetWriter | None = None
 
     def append(self, data: np.ndarray, timestamps: Time) -> None:
@@ -66,7 +67,7 @@ class Image16SignalWriter(SignalWriter[np.ndarray]):
             raise RuntimeError(f'Writing {self.filepath} failed') from self._thread.error
 
         if self._thread is None:
-            self._thread = EncodeThread(f'encode:{self.filepath.name}', self._encode, self._write_pending)
+            self._thread = EncodeThread(f'encode:{self.filepath.name}', self._encode, self._finish)
         # The caller can reuse its buffer after ``append`` returns.
         self._thread.put((data.copy(), timestamps))
         self._last_time = timestamps
@@ -96,8 +97,19 @@ class Image16SignalWriter(SignalWriter[np.ndarray]):
         self._pngs, self._timestamps = [], stamp_columns(timestamps)
         table = self._table(timestamps, pngs)
         if self._writer is None:
-            self._writer = pq.ParquetWriter(self.filepath, table.schema, **parquet_write_options(table.schema))
+            self._writer = pq.ParquetWriter(self._file, table.schema, **parquet_write_options(table.schema))
         self._writer.write_table(table)
+        self._file.raise_error()
+
+    def _finish(self) -> None:
+        self._write_pending()
+        self._close_file()
+        self._file.raise_error()
+
+    def _close_file(self) -> None:
+        if self._writer is not None:
+            self._writer.close()
+        self._file.close()
 
     def _stop(self) -> Exception | None:
         if self._thread is None:
@@ -112,9 +124,8 @@ class Image16SignalWriter(SignalWriter[np.ndarray]):
             return
         self._finished = True
         error = self._stop()
-        if self._writer is not None:
-            self._writer.close()
         if error is not None:
+            self._close_file()
             raise RuntimeError(f'Writing {self.filepath} failed') from error
         if self._writer is None:
             table = self._table(self._timestamps, [])
@@ -127,8 +138,7 @@ class Image16SignalWriter(SignalWriter[np.ndarray]):
         if self._finished:
             raise RuntimeError('Cannot abort a finished writer')
         self._stop()
-        if self._writer is not None:
-            self._writer.close()
+        self._close_file()
         self._writer = None
         self.filepath.unlink(missing_ok=True)
         self._aborted = True

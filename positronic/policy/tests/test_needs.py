@@ -56,7 +56,7 @@ def test_one_error_names_every_missing_observation():
 
     assert str(error.value) == (
         'This run does not give what the policy needs.\n'
-        '  observation image.wrist: the run gives no image.wrist\n'
         '  observation grip: the run gives no grip\n'
+        '  observation image.wrist: the run gives no image.wrist\n'
         'The run gives the observations: image.exterior, task'
     )

@@ -19,6 +19,7 @@ from positronic.drivers.roboarm import command
 from positronic.eval import InferenceCharge
 from positronic.offboard import protocol as legacy_protocol
 from positronic.offboard.client import InferenceClient
+from positronic.policy import UnmetNeeds
 from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ACTION, Codec, EncodeImages, PolicyCommandError
 from positronic.policy.compatibility import RTCScheduleV1
@@ -55,6 +56,11 @@ class EchoModel(Model):
         return EchoSession(
             spec.component('chunked_schedule', version=2, fps=params['fps']), metadata=self._session_metadata
         )
+
+
+Serving = Callable[
+    [Callable[[], Model]], AbstractContextManager[tuple[wire.ClientWire[wire.HostPortAddress], wire.HostPortAddress]]
+]
 
 
 @pytest.fixture(
@@ -97,12 +103,7 @@ def test_v3_client_preserves_native_markers_in_metadata_and_results(serving):
             session.close()
 
 
-def test_priming_passes_arguments_to_remote_model_preparation(
-    serving: Callable[
-        [Callable[[], Model]],
-        AbstractContextManager[tuple[wire.ClientWire[wire.HostPortAddress], wire.HostPortAddress]],
-    ],
-):
+def test_priming_passes_arguments_to_remote_model_preparation(serving: Serving):
     received = []
 
     class TargetModel(Model):
@@ -112,7 +113,7 @@ def test_priming_passes_arguments_to_remote_model_preparation(
 
     target = np.arange(3)
     with serving(partial(TargetModel, parameters={'fps': 20})) as (client, address):
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
         try:
             start_policy(runtime, RemotePolicy(client.NAME, address), target, params='goal', runtime='sim').close()
         finally:
@@ -149,8 +150,8 @@ def test_each_session_restores_complete_observations_from_field_changes(serving)
     with serving(RecordingModel) as (client, address):
         policy = RemotePolicy(client.NAME, address)
         for episode in [steps, [steps[-1]]]:
-            runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-            run = start_policy(runtime, policy)
+            runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
+            run = start_policy(runtime, policy, offered=(policy_keys.OBS_TIME_NS, 'frame', 'prompt', 'clip'))
             try:
                 for frame, (prompt, video) in enumerate(episode):
                     run.send({
@@ -360,8 +361,8 @@ def test_remote_calls_match_responses_when_encoding_reorders_observations(servin
     monkeypatch.setattr('positronic.policy.remote.declared_stack', lambda *_: stack)
     now = [0]
     with serving(ObservingModel) as (client, address):
-        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
-        run = start_policy(runtime, RemotePolicy(client.NAME, address))
+        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
+        run = start_policy(runtime, RemotePolicy(client.NAME, address), offered=('index', policy_keys.REPLAN_NOW))
         try:
             run.send({'index': 0, policy_keys.REPLAN_NOW: False})
             assert runtime.wait(timeout_sec=3).status is WaitStatus.ANSWERS_READY
@@ -376,7 +377,7 @@ def test_remote_calls_match_responses_when_encoding_reorders_observations(servin
             release.set()
             assert runtime.wait(timeout_sec=3).status is WaitStatus.ANSWERS_READY
             for value in (1, 2):
-                step = run.send({'index': 2})
+                step = run.send({'index': 2, policy_keys.REPLAN_NOW: False})
                 assert step is not None and step.commands == {'value': value}
             assert encoded == [0, 2, 1]
             assert observed == [
@@ -395,7 +396,14 @@ def test_remote_calls_match_responses_when_encoding_reorders_observations(servin
             run.close()
 
 
-def test_stack_failure_drains_sent_inference_before_closing_session(serving):
+@pytest.mark.parametrize(
+    ('observation', 'error', 'message'),
+    [({}, UnmetNeeds, 'image'), ({'image': np.zeros((8, 8))}, PolicyCommandError, 'HWC')],
+    ids=['missing', 'malformed'],
+)
+def test_stack_failure_drains_sent_inference_before_closing_session(
+    serving: Serving, observation: dict[str, np.ndarray], error: type[Exception], message: str
+):
     started, release = threading.Event(), threading.Event()
     order = []
     stack = spec.sequence(
@@ -417,15 +425,15 @@ def test_stack_failure_drains_sent_inference_before_closing_session(serving):
             return BlockingSession(stack)
 
     with serving(BlockingModel) as (client, address):
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
-        run = start_policy(runtime, RemotePolicy(client.NAME, address))
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
+        run = start_policy(runtime, RemotePolicy(client.NAME, address), offered=('image',))
         releaser = threading.Timer(0.05, release.set)
         try:
             run.send({'image': np.zeros((8, 8, 3), dtype=np.uint8)})
             assert started.wait(5)
             releaser.start()
-            with pytest.raises(PolicyCommandError, match='image'):
-                run.send({})
+            with pytest.raises(error, match=message):
+                run.send(observation)
             assert order == ['inference finished', 'session closed']
         finally:
             release.set()
@@ -471,7 +479,7 @@ def test_remote_policy_derives_client_metadata_without_changing_the_server_repor
 ):
     with serving(EchoModel) as (client, address):
         policy = RemotePolicy(client.NAME, address)
-        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
         try:
             start_policy(runtime, policy).close()
         finally:
@@ -501,7 +509,7 @@ def answering(answer, description):
 
 
 def first_step(client, address):
-    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
     run = start_policy(runtime, RemotePolicy(client.NAME, address))
     try:
         run.send({})
@@ -589,7 +597,7 @@ def test_remote_rtc_preserves_prefix_offsets_and_decodes_commands(serving, versi
 
     with serving(RTCModel) as (client, address):
         now = [1_000_000_000]
-        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
         run = start_policy(runtime, RemotePolicy(client.NAME, address))
         try:
             run.send({})
@@ -643,7 +651,7 @@ def test_remote_rtc_decodes_two_arm_actions_and_sends_the_prefix_as_model_action
     right_grip = obs_keys.arm_channel(obs_keys.TARGET_GRIP, obs_keys.RIGHT_ARM)
     with serving(TwoArmModel) as (client, address):
         now = [1_000_000_000]
-        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
         run = start_policy(runtime, RemotePolicy(client.NAME, address))
         try:
             run.send({})

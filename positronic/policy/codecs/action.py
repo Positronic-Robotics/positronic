@@ -1,6 +1,6 @@
 from collections.abc import Mapping
 from dataclasses import replace
-from typing import Any, TypeVar
+from typing import Any, TypeVar, overload
 
 import numpy as np
 from eval_vocabulary.timeline import recording_timeline
@@ -13,7 +13,7 @@ from positronic.dataset.signal import Signal
 from positronic.dataset.transforms.episode import Derive, Group, Identity
 from positronic.drivers.roboarm import command
 from positronic.drivers.roboarm.ik import ik_joints_from_episode
-from positronic.policy.base import Obs
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.keys import RESERVED_FIELDS
 
 from .base import Codec, CommandsPathCodec
@@ -27,16 +27,31 @@ class SplitActionChunk(Codec):
     """Split prediction arrays along their first, shared time axis into action records.
 
     Every field must be an array with at least one dimension and the same number of timesteps.
-    A zero-length time axis produces no records. Trailing dimensions and dtypes are preserved.
+    A missing prediction stays ``None``. A zero-length time axis produces an empty list.
+    Trailing dimensions and dtypes are preserved.
     Observations and training columns pass through unchanged.
     """
 
     WIRE_NAME = 'split_action_chunk'
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return child
+
     def encode(self, data: Obs) -> Obs:
         return data
 
-    def decode(self, data: Any) -> list[dict[str, Any]]:
+    @overload
+    def decode(self, data: None) -> None: ...
+
+    @overload
+    def decode(self, data: Mapping[str, Any]) -> list[dict[str, Any]]: ...
+
+    def decode(self, data: Any) -> list[dict[str, Any]] | None:
+        if data is None:
+            return None
         if not isinstance(data, Mapping) or not data:
             raise ValueError('An action chunk must be a non-empty mapping of prediction arrays')
         for name, value in data.items():
@@ -338,6 +353,12 @@ class IKJointsAction(Codec):
         self.current_q_key = current_q_key
         self.tgt_joints_key = tgt_joints_key
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return child
+
     def encode(self, data):
         return data
 
@@ -426,6 +447,12 @@ class SetControlMode(Codec):
         if not isinstance(parsed, command.ControlModeType):
             raise ValueError('Expected an arm control mode')
         self._mode = parsed
+
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return child
 
     def encode(self, data):
         return data

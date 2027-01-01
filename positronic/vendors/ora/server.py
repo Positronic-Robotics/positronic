@@ -30,6 +30,7 @@ from positronic import keys
 from positronic.drivers.roboarm.joint_speed import Speed, SpeedLimit, SpeedWatch
 from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.drivers.roboarm.stall import Stall, StallWatch, Tracking
+from positronic.drivers.roboarm.swing import Swing, SwingLimit, SwingWatch
 from positronic.offboard.server import serve
 from positronic.offboard.server_utils import wait_for_subprocess_ready, warmup
 from positronic.offboard.spec import Model, PolicyDeployment
@@ -123,7 +124,14 @@ class _Episode:
             return np.stack([np.interp(times, steps, path[:, column]) for column in range(path.shape[1])], axis=1)
 
     def __init__(
-        self, ora_episode: OraEpisode, kinematics: Kinematics, rig: codecs.Rig, stall: Stall, base_speed: SpeedLimit
+        self,
+        ora_episode: OraEpisode,
+        kinematics: Kinematics,
+        rig: codecs.Rig,
+        stall: Stall,
+        base_speed: SpeedLimit,
+        swing: SwingLimit,
+        swings_held: int,
     ):
         self.ora = ora_episode
         self.kinematics = kinematics
@@ -132,6 +140,8 @@ class _Episode:
         bases = {f'the {name} base': joints.start for name, joints in arms.items()}
         self._stall_watch = StallWatch(arms, stall) if rig.stops_arms else None
         self._base_watch = SpeedWatch(bases, base_speed, codecs.FPS) if rig.stops_arms else None
+        self._swing_watch = SwingWatch(arms, swing) if rig.stops_arms else None
+        self._swings_left = swings_held
         # The targets that the chunk which plays starts from, and its length; `None` before the first chunk and after
         # a replan. A request leaves when a chunk starts to play, and by then each arm should be at these targets.
         self._start: np.ndarray | None = None
@@ -153,6 +163,8 @@ class _Episode:
             self._stall_watch.reset()
         if self._base_watch is not None:
             self._base_watch.reset()
+        if self._swing_watch is not None:
+            self._swing_watch.reset()
         self.kinematics.reset()
 
     @staticmethod
@@ -189,6 +201,26 @@ class _Episode:
         if self._base_watch.update(self._start, rows) is Speed.TOO_FAST:
             return self._give_up(self._start)
         return None
+
+    def hold_if_swinging(self, rows: np.ndarray) -> list[dict[str, Any]] | None:
+        """The rows that hold the arms in place of the chunk `rows`, when `rows` goes on with a swing, or `None`.
+
+        Ora plans a chunk from the pose at the start of the chunk before it. In a swing it leaves out the motion of
+        that chunk, so odd and even chunks go to two places. After a chunk that holds, the pose that Ora saw is the
+        last target, so both places are one. A swing after the last one that the server holds gives up the run.
+        """
+        if self._swing_watch is None or self._start is None:
+            return None
+        if self._swing_watch.update(self._start, rows[-1]) is Swing.NONE:
+            return None
+        if self._swings_left == 0:
+            return self._give_up(self._start)
+        self._swings_left -= 1
+        self._swing_watch.reset()
+        if self._base_watch is not None:
+            self._base_watch.reset()
+        self._tail = self._previous = self._start
+        return _commands(np.tile(self._start, (len(rows), 1)))
 
     def joint_targets(self, actions: np.ndarray, state: np.ndarray, joints: np.ndarray) -> np.ndarray:
         """The joint targets of `actions`, relative to `state`, which Ora's kinematics made from `joints`.
@@ -247,7 +279,8 @@ class OraModel(Model):
     A new prompt goes to Ora as a chat about the frames. After Ora ends the episode as done, each request answers as
     the `on_done` of the rig says. On a rig that stops its arms, an arm that stalls, as `stall` says, or a chunk that
     turns the base of an arm faster than `base_speed` ends the run: that request and each later one answer the row that
-    holds the arms and gives up the run.
+    holds the arms and gives up the run. On such a rig, an arm that swings, as `swing` says, holds for one chunk. The
+    server holds `swings_held` swings of a run, and the next one ends the run in the same way.
     """
 
     def __init__(
@@ -257,6 +290,8 @@ class OraModel(Model):
         backend_port: int,
         stall: Stall,
         base_speed: SpeedLimit,
+        swing: SwingLimit,
+        swings_held: int,
         meta: dict[str, Any],
     ):
         self._url = url
@@ -264,6 +299,8 @@ class OraModel(Model):
         self._backend_port = backend_port
         self._stall = stall
         self._base_speed = base_speed
+        self._swing = swing
+        self._swings_held = swings_held
         self._meta = meta
         self._episodes: dict[str, _Episode] = {}
 
@@ -272,7 +309,7 @@ class OraModel(Model):
         try:
             shapes = tuple(view.shape for view in rig.views)
             episode = OraEpisode(self._url, session_id, prompt, shapes, rig.sampling)
-            return _Episode(episode, kinematics, rig, self._stall, self._base_speed)
+            return _Episode(episode, kinematics, rig, self._stall, self._base_speed, self._swing, self._swings_held)
         except BaseException:
             kinematics.close()
             raise
@@ -300,7 +337,7 @@ class OraModel(Model):
         if actions is None:
             return episode.after_done(joints)
         rows = episode.joint_targets(actions, state, joints)
-        return episode.stop_if_base_turns_fast(rows) or _commands(rows)
+        return episode.hold_if_swinging(rows) or episode.stop_if_base_turns_fast(rows) or _commands(rows)
 
     def end_session(self, session_id: str) -> None:
         if (episode := self._episodes.pop(session_id, None)) is not None:
@@ -336,8 +373,20 @@ def _warm_request(rig: codecs.Rig) -> dict[str, Any]:
 
 # On recorded episodes of one YAM rig, no arm that did its task stayed more than 0.35 rad from its targets for 1 s. An
 # arm that pushed an obstacle stayed 0.66 rad from them. The targets of an arm that did its task turned its base by not
-# more than 1.4 rad/s over 0.5 s. An arm that folded over its own base turned it by 1.9 rad/s.
-@cfn.config(backend_port=9100, stall_gap_rad=0.5, stall_seconds=1.0, base_speed_rad_s=1.57, base_speed_seconds=0.5)
+# more than 1.4 rad/s over 0.5 s. An arm that folded over its own base turned it by 1.9 rad/s. At
+# most 5 chunks in a row of an arm that did its task went back by more than 0.05 rad. An arm that swung between two
+# places did so for more than 100 chunks.
+@cfn.config(
+    backend_port=9100,
+    stall_gap_rad=0.5,
+    stall_seconds=1.0,
+    base_speed_rad_s=1.57,
+    base_speed_seconds=0.5,
+    swing_step_rad=0.05,
+    swing_reversal_cos=-0.7,
+    swing_reversals=6,
+    swings_held=2,
+)
 def ora_model(
     url: str,
     ora_python: str,
@@ -347,12 +396,19 @@ def ora_model(
     stall_seconds: float,
     base_speed_rad_s: float,
     base_speed_seconds: float,
+    swing_step_rad: float,
+    swing_reversal_cos: float,
+    swing_reversals: int,
+    swings_held: int,
 ) -> Model:
     """The Ora model server at `url` (`ws://<host>:<port>`), with Ora's kinematics in Ora's interpreter `ora_python`,
     from Ora's checkout `ora_root`, on `backend_port` of loopback.
 
     A real rig stops the run when an arm stays more than `stall_gap_rad` from its targets for `stall_seconds`, or
-    when the targets turn the base of an arm faster than `base_speed_rad_s` over `base_speed_seconds`.
+    when the targets turn the base of an arm faster than `base_speed_rad_s` over `base_speed_seconds`. It holds an arm
+    for one chunk when `swing_reversals` chunks in a row each go back on the chunk before by more than
+    `swing_step_rad`. A chunk goes back when the cosine of its angle to the chunk before is below `swing_reversal_cos`.
+    The server holds `swings_held` swings of a run, and stops the run at the next one.
 
     The load waits for the model server and the kinematics, then warms one episode of each rig of `codecs.RIGS`, so
     the model server has seen the camera shapes of each rig.
@@ -389,7 +445,8 @@ def ora_model(
         raise
     meta = {policy_keys.TYPE: 'ora', policy_keys.CHECKPOINT_ID: hello[Field.CHECKPOINT_SHA256]}
     stall, base_speed = Stall(stall_gap_rad, stall_seconds), SpeedLimit(base_speed_rad_s, base_speed_seconds)
-    model = OraModel(url, backend, backend_port, stall, base_speed, meta)
+    swing = SwingLimit(swing_step_rad, swing_reversal_cos, swing_reversals)
+    model = OraModel(url, backend, backend_port, stall, base_speed, swing, swings_held, meta)
     try:
         for rig in codecs.RIGS.values():
             warmup(model, _warm_request(rig))

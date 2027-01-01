@@ -14,7 +14,7 @@ Usage
 """
 
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Executor as WorkerExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -41,15 +41,9 @@ from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import Policy, Sample
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Answer, PolicyRun, QueueFull, Step
+from positronic.policy.base import Answer, Capabilities, PolicyRun, QueueFull, Step, select
 from positronic.policy.executor import Executor, WaitStatus
-from positronic.policy.harness import (
-    next_wake_ns,
-    policy_end,
-    policy_frames,
-    refuse_unstated_pose_commands,
-    stated_pose_signals,
-)
+from positronic.policy.harness import next_wake, policy_end, refuse_unstated_pose_commands, stated_pose_signals
 
 TIMELINES = (HARNESS_WORLD, RECEIVED_WORLD, RECORDED_TIME)
 """The timelines to play an episode on, in order of preference. An older recording carries only the later ones."""
@@ -74,7 +68,7 @@ class _Rig:
     """The pose signals whose frame the policy states. A pose command names only their channels."""
 
     @classmethod
-    def of(cls, ep: Episode, timeline: str, observed: list[str], declared: dict[str, EEFrame]) -> Self:
+    def of(cls, ep: Episode, timeline: str, observed: list[str], declared: Mapping[str, EEFrame]) -> Self:
         rig_frames = ee_frames(ep.static)
         stated = stated_pose_signals(declared, rig_frames)
         # A recording can state no frame for a pose, so the suffix also marks a pose.
@@ -139,6 +133,15 @@ class _Recording:
     def say(self, time_ns: int, line: str) -> None:
         self.out(f'{(time_ns - self.first_ns) / 1e9:8.3f} s  {line}')
 
+    def capabilities(self, observed: list[str]) -> Capabilities:
+        names = {*observed, keys.TASK, keys.DESCRIPTOR, *policy_keys.OBS.TIME_KEYS}
+        if self.ep.static.get(WORKSPACE_BOUNDS) is not None:
+            names.add(WORKSPACE_BOUNDS)
+        for image in self.ep.static.get(CAMERAS, {}):
+            if not _is_recording_only(self.ep, image):
+                names.add(keys.camera_meta_of(image))
+        return Capabilities(frozenset(names))
+
     def step(self, runtime: Executor, run: PolicyRun, rig: _Rig, time_ns: int) -> Step | None:
         """Send the observation at ``time_ns`` to ``run``, and write each command it returns beside the recorded ones.
 
@@ -162,8 +165,8 @@ class _Recording:
             if not _is_recording_only(self.ep, image):
                 obs[keys.camera_meta_of(image)] = meta
         try:
-            obs.update(runtime.start_tick())
-            step = run.send(obs)
+            obs.update(runtime.start_resumption())
+            step = run.send(select(obs, run.signature))
         except StopIteration as end:
             self.say(time_ns, f'the policy ended the run: {policy_end(end)}')
             return None
@@ -181,7 +184,7 @@ class _LimitedExecutor(Executor):
     """An ``Executor`` that refuses each call past the first ``calls`` with ``QueueFull``, as a full runtime does."""
 
     def __init__(self, clock: Callable[[], int], calls: int | None) -> None:
-        super().__init__(clock, simulated=True, charge=InferenceCharge.NONE)
+        super().__init__(clock, simulated=True, charge=InferenceCharge.ZERO)
         self._calls_left = calls
         self.refused = False
 
@@ -198,27 +201,19 @@ class _LimitedExecutor(Executor):
 
 
 @contextmanager
-def _started(runtime: Executor, policy: Policy) -> Iterator[PolicyRun]:
+def _started(runtime: Executor, policy: Policy, capabilities: Capabilities) -> Iterator[PolicyRun]:
     """Start ``policy`` on ``runtime``. On exit, drain the runtime and then close the run, as the harness does.
 
     The runtime closes also when the policy fails to start, so a call that the policy submitted ends.
     """
     run = None
     try:
-        run = policy.run(runtime)
-        next(run)
+        run = PolicyRun(policy.run(runtime, capabilities))
         yield run
     finally:
         runtime.close()
         if run is not None:
             run.close()
-
-
-def _wait_for_answers(runtime: Executor) -> int:
-    """Wait until the clock may advance, and return how many calls answered."""
-    while (result := runtime.wait(WAIT_SEC)).status is WaitStatus.TIMED_OUT:
-        pass
-    return len(result.completed)
 
 
 def _play_steps(
@@ -237,11 +232,19 @@ def _play_steps(
             break
         if step is None or runtime.refused:
             break
-        if completed := _wait_for_answers(runtime):
-            answered += completed
-            recording.say(now[0], f'call {answered} answered in {(time.monotonic_ns() - called_ns) / 1e6:.0f} ms')
-            continue
-        now[0] = next_wake_ns(now[0], step.resume_at_ns)
+        while True:
+            result = runtime.wait(WAIT_SEC)
+            if result.completed:
+                answered += len(result.completed)
+                recording.say(now[0], f'call {answered} answered in {(time.monotonic_ns() - called_ns) / 1e6:.0f} ms')
+            if result.wakes(step.wake):
+                break
+            if result.status is WaitStatus.CAN_ADVANCE:
+                due_ns = next_wake(now[0], step.wake).at_ns
+                if due_ns is None:
+                    return answered
+                now[0] = due_ns
+                break
     return answered
 
 
@@ -279,9 +282,10 @@ def play(
     runtime = _LimitedExecutor(lambda: now[0], calls)
     answered = 0
     try:
-        with _started(runtime, policy) as run:
-            rig = _Rig.of(ep, timeline, observed, policy_frames(policy, runtime))
-            out(f'Observations sent: {rig.sent}')
+        with _started(runtime, policy, recording.capabilities(observed)) as run:
+            frames = run.signature.ee_frames if run.signature is not None else {}
+            rig = _Rig.of(ep, timeline, observed, frames)
+            out(f'Observations offered: {rig.sent}')
             answered = _play_steps(recording, runtime, run, rig, now, stop_ns)
     except QueueFull:
         if not runtime.refused:

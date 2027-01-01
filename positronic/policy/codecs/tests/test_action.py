@@ -18,7 +18,7 @@ from positronic.drivers.roboarm.command import Impedance, JointDelta
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.geom import Rotation, Transform3D
 from positronic.policy import keys as policy_keys
-from positronic.policy.base import Step
+from positronic.policy.base import At, Step
 from positronic.policy.codecs import (
     ACTION,
     CartesianDeltaAction,
@@ -61,7 +61,7 @@ def legacy_action(name, **args) -> Codec:
 )
 def test_action_decoders_accept_empty_commands_without_dropping_step_outputs(codec):
     outputs = {'sample': object()}
-    step = Step({}, 123, outputs=outputs)
+    step = Step({}, At(123), outputs=outputs)
     assert codec.decode({}) == {}
     assert codec.decode([{}]) == [{}]
     assert codec.wrap(lambda obs: step)({}) == step
@@ -358,7 +358,7 @@ def test_unpack_action_chunk_preserves_observations_and_training_columns():
 
     assert codec.encode(observation) is observation
     assert codec.training_encoder(episode) is episode
-    assert codec.meta == {}
+    assert codec.meta() == {}
 
 
 @pytest.mark.parametrize('num_joints', [6, 7])

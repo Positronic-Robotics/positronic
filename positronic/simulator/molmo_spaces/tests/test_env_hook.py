@@ -137,7 +137,7 @@ def _request(path, digest: str) -> dict:
 
 
 def test_a_request_without_a_hook_file_gets_the_default_hook():
-    hook, record = env_hook.Hooks(None).of({mapping.TOKEN_EPISODE_INDEX: 0})
+    hook, record = env_hook.Hooks(None).of({mapping.WITH_RIGHT_SHOULDER: False})
     assert type(hook) is env_hook.EnvHook
     assert record is None
 

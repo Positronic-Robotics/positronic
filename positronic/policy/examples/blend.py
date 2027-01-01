@@ -9,7 +9,7 @@ from collections.abc import Callable
 from contextlib import closing
 
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.base import At, Capabilities, Policy, PolicyEnd, Step, prepare
 from positronic.policy.control import CONTROL_SOURCE, CONTROL_USES, CONTROL_WEIGHT
 from positronic.policy.dagger import Blend
 from positronic.policy.executor import Executor
@@ -23,7 +23,7 @@ class Scripted(Policy):
     def __init__(self, *steps: Step):
         self._steps = steps
 
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         yield
         for step in self._steps:  # noqa: UP028
             yield step
@@ -35,28 +35,26 @@ def doubt(base: Step) -> float:
     return 1.0 - base.outputs[CONFIDENCE]
 
 
-def play(weight: float | Callable[[Step], float], base: Scripted, manager: Scripted) -> list[Step | None]:
+def play(weight: float | Callable[[Step], float], base: Scripted, manager: Scripted) -> list[Step]:
     blend = Blend(base, manager, weight=weight)
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
-        with closing(blend.run(runtime)) as run:
-            next(run)
-            steps = [run.send(runtime.start_tick()) for _ in range(3)]
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
+        with prepare(blend.run(runtime, Capabilities())) as run:
+            steps = [run.send(runtime.start_resumption()) for _ in range(3)]
     for step in steps:
-        assert step is not None
         record = [step.outputs[name] for name in (CONTROL_SOURCE, CONTROL_USES, CONTROL_WEIGHT)]
         print(*record, dict(step.commands))
     return steps
 
 
-def main() -> list[Step | None]:
-    base = Scripted(Step({'joint': 0.0}, 10), Step({'joint': 1.0}, 10), Step({'joint': 2.0}, 10))
-    manager = Scripted(Step({}, 10), Step({'joint': 2.0}, 10), Step({}, 10))
+def main() -> list[Step]:
+    base = Scripted(Step({'joint': 0.0}, At(10)), Step({'joint': 1.0}, At(10)), Step({'joint': 2.0}, At(10)))
+    manager = Scripted(Step({}, At(10)), Step({'joint': 2.0}, At(10)), Step({}, At(10)))
     return play(0.5, base, manager)
 
 
-def by_confidence() -> list[Step | None]:
-    base = Scripted(*(Step({'joint': 1.0}, 10, {CONFIDENCE: c}) for c in (0.5, 0.75, 0.25)))
-    manager = Scripted(Step({}, 10), Step({'joint': 2.0}, 10), Step({'joint': 2.0}, 10))
+def by_confidence() -> list[Step]:
+    base = Scripted(*(Step({'joint': 1.0}, At(10), {CONFIDENCE: c}) for c in (0.5, 0.75, 0.25)))
+    manager = Scripted(Step({}, At(10)), Step({'joint': 2.0}, At(10)), Step({'joint': 2.0}, At(10)))
     return play(doubt, base, manager)
 
 
