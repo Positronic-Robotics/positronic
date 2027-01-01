@@ -33,7 +33,7 @@ from positronic.policy.base import (
     Step,
     prepare,
 )
-from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_SOURCE, NO_SOURCE, SHADOW
+from positronic.policy.control import CONTROL_EVENT, CONTROL_GRIP, CONTROL_HELD, CONTROL_SOURCE, NO_SOURCE, SHADOW
 from positronic.policy.dagger import BASE, MANAGER, Dagger
 from positronic.policy.executor import Executor
 from positronic.policy.help import AnswerPress, Help, HelpAnswer, HelpKind
@@ -361,6 +361,23 @@ def test_during_a_hold_the_policies_observe_the_grip_that_the_rig_got_last():
     assert all(obs[GRIP] is grip for obs in manager.observations)
 
 
+def test_the_policies_observe_whose_commands_the_rig_did_not_get_until_the_hold_ends():
+    base, manager = (
+        Source([{TARGET_GRIP: 0.0}]),
+        Source([{}, {TARGET_GRIP: 1.0}, {TARGET_GRIP: 1.0}, {TARGET_GRIP: 0.1}]),
+    )
+    runtime = Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)
+    run = start_policy(runtime, SwitchHold(Dagger(base, manager), CHANNELS, {None: LIMIT}))
+    try:
+        steps = [_send(run, {_Q: [0.0, 0.0], GRIP: 0.0}) for _ in range(5)]
+    finally:
+        runtime.close()
+        run.close()
+    assert _sources(steps) == [B, NO_SOURCE, NO_SOURCE, M, M]
+    for source in (base, manager):
+        assert [obs.get(CONTROL_HELD) for obs in source.observations] == [None, None, M, M, None]
+
+
 @pytest.mark.parametrize(
     ('delta', 'passes'),
     [(JointDelta(velocities=np.array([0.01, 0.0])), True), (JointDelta(velocities=np.array([1.0, 0.0])), False)],
@@ -523,3 +540,39 @@ def test_the_hold_translates_required_control_grip_to_measured_grip():
             with pytest.raises(StopIteration):
                 run.send({GRIP: 0.4})
     assert seen == [{CONTROL_GRIP: 0.4}]
+
+
+@pytest.mark.parametrize('step_limits', [{None: LIMIT}, {}])
+def test_switch_hold_offers_the_held_source_only_with_a_step_limit(step_limits: dict[str | None, StepLimit]):
+    class Base(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            assert (CONTROL_HELD in capabilities.observations) == bool(step_limits)
+            yield
+            return PolicyEnd.COMPLETE
+
+    policy = SwitchHold(Dagger(Base(), Source([{}])), CHANNELS, step_limits)
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
+        with prepare(policy.run(runtime, Capabilities())):
+            pass
+
+
+def test_switch_hold_gives_the_held_source_to_a_policy_that_declares_it_and_asks_its_parent_for_none():
+    seen = []
+
+    class Manager(Policy):
+        def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
+            obs = yield Signature(required=OBS.TIME_KEYS, optional=(CONTROL_HELD,))
+            for commands in ({}, {TARGET_GRIP: 1.0}, {TARGET_GRIP: 1.0}):
+                seen.append(obs.get(CONTROL_HELD))
+                obs = yield Step(commands, At(obs[OBS.TIME_NS]))
+            return PolicyEnd.COMPLETE
+
+    policy = SwitchHold(Dagger(Source([{TARGET_GRIP: 0.0}]), Manager()), CHANNELS, {None: LIMIT})
+    offered = Capabilities(frozenset({GRIP, _Q, *OBS.TIME_KEYS}))
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
+        with prepare(policy.run(runtime, offered)) as run:
+            assert run.signature is not None
+            assert CONTROL_HELD not in run.signature.required | run.signature.optional
+            for _ in range(3):
+                run.send({_Q: [0.0, 0.0], GRIP: 0.0, **runtime.start_resumption()})
+    assert seen == [None, None, M]

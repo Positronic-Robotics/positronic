@@ -59,7 +59,7 @@ from positronic.policy.codecs import (
 )
 from positronic.policy.codecs.image import image_observation
 from positronic.policy.codecs.metadata import ACTION
-from positronic.policy.control import CONTROL_GRIP, CONTROL_WAITING_HELP
+from positronic.policy.control import CONTROL_GRIP, CONTROL_HELD, CONTROL_WAITING_HELP
 from positronic.policy.help import AnswerPress, HelpAnswer, HelpKind, WaitingHelp
 from positronic.policy.keys import END
 from positronic.policy.needs import observations_entry
@@ -811,6 +811,8 @@ class TeleopService:
         self._grip_catch = grip_catch
         # The help request that waits, from the last frame request
         self._help: WaitingHelp | None = None
+        # Whether the rig held back the commands of the selected source at its last step
+        self._rig_holds = False
         # The image at a change of request can also have appeared with the old request.
         self._help_after = self._shown_image_count
         # The last answer press of the trial. Each later frame element has it, so a dropped element loses no press.
@@ -1443,6 +1445,7 @@ class TeleopService:
         self._headset_camera, self._stereo_camera, self._frames, self._resumable_until = None, None, 0, None
         self._remote, self._tool_rotation = False, False
         self._end, self._heads_up_until, self._grips, self._help, self._press = None, None, {}, None, None
+        self._rig_holds = False
 
     def _forget_what_expired(self) -> None:
         """Show no trial once no session can resume it, and no heads-up once it expired. Hold the lock."""
@@ -1774,6 +1777,8 @@ class TeleopService:
         taken: bool
         # The turn mapping of each arm, `tool` or `world`, in a trial with tool rotation, else empty
         turns: Mapping[str | None, str]
+        # Whether the rig held back the commands of the selected source at its last step
+        rig_holds: bool
 
     def text_snapshot(self, task: bool = True) -> tuple[TrialState, ViewText]:
         """The prompt and its controls from the same frame, even when the policy changes during layout."""
@@ -1868,6 +1873,7 @@ class TeleopService:
             {arm: self._turn_name(self._turns_in_tool_axes(arm)) for arm in self._trackers}
             if self._tool_rotation
             else {},
+            self._rig_holds,
         )
 
     @staticmethod
@@ -1959,6 +1965,13 @@ class TeleopService:
         take = f'Press {KEY_CLUTCH_NAME}' if trial_input.keys_only else f'Hold {names[Control.CLUTCH]}'
         return f'{take}: take over. Tap {names[Control.CONFIRM]}: hand back'
 
+    def _model_badge(self, snapshot: _ViewSnapshot, *hints: str) -> Badge:
+        """The badge of a takeover trial while the model is selected, with ``hints`` after it."""
+        if snapshot.rig_holds:
+            return Badge(' '.join(('Model selected. The robot holds still.', *hints)), self.HELP_COLOUR)
+        selected = 'Model selected.' if hints else 'Model selected'
+        return Badge(' '.join((selected, *hints)), self.CONTROL_OFF_COLOUR)
+
     def _driving_lines(self, snapshot: _ViewSnapshot) -> list[str | Badge]:
         """Show a handback hint only when a tap is free to hand back."""
         trial_input = snapshot.trial_input
@@ -1989,7 +2002,7 @@ class TeleopService:
             elif snapshot.state.control:
                 controls = [Badge(f'Operator selected. Press {clutch} to pause.', self.CONTROL_ON_COLOUR)]
             else:
-                controls = [Badge(f'Model selected. Press {clutch} to take over.', self.CONTROL_OFF_COLOUR)]
+                controls = [self._model_badge(snapshot, f'Press {clutch} to take over.')]
             if snapshot.state.confirm_tap is Event.HAND_BACK:
                 controls.append(f'Tap {trial_input.names[Control.CONFIRM]} to return control to the model.')
         else:
@@ -2004,7 +2017,7 @@ class TeleopService:
             controls = [
                 Badge('Operator holds the arms', self.CONTROL_ON_COLOUR)
                 if snapshot.taken
-                else Badge('Model selected', self.CONTROL_OFF_COLOUR),
+                else self._model_badge(snapshot),
                 *hint,
                 *controls,
             ]
@@ -2369,6 +2382,7 @@ class TeleopService:
             if self._phase is not Phase.RUNNING:
                 raise ValueError(f'a frame request came in the {self._phase} phase')
             self._task = str(request[TASK])
+            self._rig_holds = CONTROL_HELD in request
             waiting = request.get(CONTROL_WAITING_HELP)
             # The presses since the last frame answer the request that the last frame showed.
             asked, self._help = self._help, None if waiting is None else WaitingHelp.model_validate_json(waiting)
