@@ -1,7 +1,10 @@
 """The published container contract: its values, the flags that set them, and the compressed-size rule."""
 
 import json
+import os
 import re
+import shlex
+import subprocess
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -74,11 +77,17 @@ def test_the_flags_carry_the_published_limits():
     assert _value_of(flags, '--log-opt') == f'max-size={policy_container.LOG_BYTES}'
 
 
-def test_the_image_test_script_gives_the_published_shared_memory():
-    script = (_DOC.parents[1] / 'docker' / 'test_policy_image.sh').read_text()
-    stated = re.findall(r'^shared_memory_bytes=(\d+)$', script, re.MULTILINE)
-    assert stated == [str(policy_container.SHARED_MEMORY_BYTES)]
-    assert re.findall(r'--shm-size (\S+)', script) == ['"$shared_memory_bytes"']
+def test_the_image_test_script_gives_the_published_shared_memory(tmp_path: Path):
+    run_words = tmp_path / 'run_words'
+    record = f'printf "%s\\n" "$@" >{shlex.quote(str(run_words))}'
+    stubs = {'uname': 'echo Linux', 'docker': f'case $1 in version) echo amd64;; run) {record}; exit 1;; esac'}
+    for name, body in stubs.items():
+        (tmp_path / name).write_text(f'#!/bin/sh\n{body}\n')
+        (tmp_path / name).chmod(0o755)
+    script = _DOC.parents[1] / 'docker' / 'test_policy_image.sh'
+    env = {**os.environ, 'PATH': f'{tmp_path}{os.pathsep}{os.environ["PATH"]}'}
+    subprocess.run(['bash', str(script), 'an-image'], env=env, check=False, timeout=60)
+    assert _value_of(run_words.read_text().splitlines(), '--shm-size') == str(policy_container.SHARED_MEMORY_BYTES)
 
 
 def test_the_container_gets_no_swap():
