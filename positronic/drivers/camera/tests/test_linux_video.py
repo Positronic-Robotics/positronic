@@ -7,6 +7,7 @@ import types
 from collections.abc import Callable
 from fractions import Fraction
 from pathlib import Path
+from typing import Any
 
 import av
 import cv2
@@ -28,6 +29,8 @@ WIDTH, HEIGHT, FPS = 8, 6, 30
 PACKET_SIZE = (16, 16)
 LOST_AT = 1.0
 BACK_AT = 3.0
+# A silence that a stream can end on its own. It is longer than the age at which a ready call reopens a camera.
+SHORT_SILENCE_SEC = 3.0
 NEVER = float('inf')
 GREY = 128
 
@@ -486,13 +489,18 @@ def test_a_ready_call_reopens_a_lost_camera_and_answers_once_a_frame_arrives(mon
     assert not isinstance(frames.emitted[-1][1], pimm.SignalError)
 
 
-def test_a_ready_call_reopens_a_camera_whose_frames_stopped_with_no_error(monkeypatch, world):
+@pytest.mark.parametrize(
+    'asked_at,faults', [(LOST_AT + SHORT_SILENCE_SEC, 0), (LOST_AT + 10.0, 1)], ids=['before-the-fault', 'in-fault']
+)
+def test_a_ready_call_reopens_a_camera_whose_frames_stopped_with_no_error(
+    monkeypatch: pytest.MonkeyPatch, world: pimm.World, asked_at: float, faults: int
+):
     clock, frames = MockClock(), RecordingEmitter()
     fake = FakeCamera(clock, frames_stop_at=LOST_AT)
     camera = _camera(monkeypatch, fake, frames)
     loop = camera.run(StopFlag(), clock)
-    _drive(loop, clock, until=5.0)
-    assert not _errors(frames)
+    _drive(loop, clock, until=asked_at)
+    assert len(_errors(frames)) == faults
     sent = len(_images(frames))
 
     answer = _readier(world, camera)(None)
@@ -501,6 +509,45 @@ def test_a_ready_call_reopens_a_camera_whose_frames_stopped_with_no_error(monkey
     assert answer.result() is None
     stale, _ = fake.devices
     assert stale.closed_at is not None and len(_images(frames)) > sent
+    assert not isinstance(frames.emitted[-1][1], pimm.SignalError)
+
+
+@pytest.mark.parametrize(
+    'camera_kwargs',
+    [
+        pytest.param({'frames_stop_at': LOST_AT}, id='no-frame'),
+        pytest.param(
+            {'pixel_format': PixelFormat.MJPEG, 'streams': (_packets('mjpeg', [GREY]) + [b'no image'] * 20 * FPS,)},
+            id='only-dropped-frames',
+        ),
+    ],
+)
+def test_a_camera_that_goes_silent_after_its_first_image_sends_one_camera_fault_and_does_not_reopen(
+    monkeypatch: pytest.MonkeyPatch, camera_kwargs: dict[str, Any]
+):
+    clock, frames = MockClock(), RecordingEmitter()
+    fake = FakeCamera(clock, **camera_kwargs)
+    loop = _camera(monkeypatch, fake, frames).run(StopFlag(), clock)
+    _drive(loop, clock, until=LOST_AT + 10.0)
+
+    assert _images(frames)
+    (error,) = _errors(frames)
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    assert 'sent no frame for' in str(error)
+    assert frames.emitted[-1][1] is error
+    assert len(fake.devices) == 1
+
+
+def test_a_camera_that_goes_silent_for_a_short_time_and_sends_again_holds_no_fault(monkeypatch: pytest.MonkeyPatch):
+    clock, frames = MockClock(), RecordingEmitter()
+    silent = frozenset(range(FPS, FPS + round(SHORT_SILENCE_SEC * FPS)))
+    fake = FakeCamera(clock, dropped=silent)
+    loop = _camera(monkeypatch, fake, frames).run(StopFlag(), clock)
+    _drive(loop, clock, until=10.0)
+
+    numbers = [stamp[FRAME_NUMBER] for stamp in _image_times(frames)]
+    assert not _errors(frames) and len(fake.devices) == 1
+    assert min(numbers) < min(silent) and max(numbers) > max(silent)
 
 
 # Each way that an open camera can give no image. A frame on every read leaves no empty read between frames.

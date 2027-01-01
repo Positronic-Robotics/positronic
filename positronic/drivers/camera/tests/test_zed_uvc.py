@@ -889,6 +889,25 @@ def test_a_camera_fault_goes_to_the_stereo_channel_too(
     assert [data for _, data in pairs.emitted] == [error]
 
 
+def test_a_camera_that_sends_only_frames_with_the_error_flag_after_its_first_image_holds_a_fault_on_both_channels(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    camera, _ = _camera(monkeypatch, _yuyv(HEIGHT, 2 * WIDTH, 128, 128, 128), flags=(0, *[BufferFlag.ERROR] * 10_000))
+    clock, frames, pairs = MockClock(), RecordingEmitter(), RecordingEmitter()
+    assert isinstance(camera.frame, pimm.ControlSystemEmitter)
+    camera.frame._bind(frames, clock=clock)
+    camera.stereo._bind(pairs, clock=clock)
+    for command in camera.run(StopFlag(), clock):
+        assert isinstance(command, pimm.Sleep)
+        clock.advance(command.seconds)
+        if clock.now() >= 10.0:
+            break
+
+    _, error = (data for _, data in frames.emitted)
+    assert isinstance(error, DeviceFault) and error.kind is FaultKind.CAMERA
+    assert [data for _, data in pairs.emitted] == [error]
+
+
 RIGHT_SIZE = (640, 360)
 
 
