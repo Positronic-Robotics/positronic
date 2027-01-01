@@ -16,7 +16,7 @@ import types
 from collections.abc import Callable, Generator, Iterator
 from enum import Enum
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import configuronic as cfn
 import mujoco as mj
@@ -7651,6 +7651,45 @@ def test_a_hold_lets_a_motor_close_on_at_speed_and_caps_it_at_the_reading_that_s
     assert max(closing[100:]) <= HOLD_NM + 1e-9
 
 
+def _closing_in_a_hold(positions: np.ndarray, effort: float, requests: np.ndarray | None = None) -> np.ndarray:
+    """The closing torques of a grasp that holds the object, while the motor goes through ``positions`` at ``effort``,
+    one per ``STEP_S``. The requests are one per position; None requests the closed gripper."""
+    grasp, touched = _held_grasp()
+    requests = np.zeros(len(positions)) if requests is None else requests
+    speeds = np.diff(positions, prepend=positions[0]) / GripperMotors.STEP_S
+    times = touched + GripperMotors.STEP_S * np.arange(1, len(positions) + 1)
+    targets = [_target(grasp, *reading, effort) for reading in zip(times, positions, speeds, requests, strict=True)]
+    return -GRIPPER_KP * (np.array(targets) - positions)
+
+
+FREE_CLOSE_STEPS = round(DEFAULT_GRASP.free_close_s / GripperMotors.STEP_S)
+# The way of a motor in two free closes, at 1 rad/s: a free motor closes about as fast under the hold cap
+CLOSE_ON_RAD = GripperMotors.STEP_S * np.arange(2 * FREE_CLOSE_STEPS)
+LOW_EFFORT_NM = -0.25 * HOLD_NM
+
+
+def test_a_motor_that_closes_on_in_a_hold_with_a_low_effort_passes_the_hold_again():
+    assert max(_closing_in_a_hold(OBJECT_AT_RAD - CLOSE_ON_RAD, LOW_EFFORT_NM)) > HOLD_NM + 1e-9
+
+
+def test_a_motor_that_closes_on_in_a_hold_with_more_than_a_low_effort_stays_under_the_hold():
+    """The object gives way under a load."""
+    effort = -(DEFAULT_GRASP.free_effort_share + 0.1) * HOLD_NM
+    assert max(_closing_in_a_hold(OBJECT_AT_RAD - CLOSE_ON_RAD, effort)) <= HOLD_NM + 1e-9
+
+
+def test_a_motor_that_closes_again_to_where_an_object_pushed_it_back_stays_under_the_hold():
+    assert max(_closing_in_a_hold(OBJECT_AT_RAD + CLOSE_ON_RAD[::-1], LOW_EFFORT_NM)) <= HOLD_NM + 1e-9
+
+
+def test_a_request_that_asks_for_less_than_the_hold_and_then_closes_further_stays_under_the_hold():
+    """The low effort comes from the request, so it does not show that the object is away."""
+    positions = OBJECT_AT_RAD - CLOSE_ON_RAD
+    requests = positions - 0.5 * HOLD_NM / GRIPPER_KP
+    requests[-FREE_CLOSE_STEPS + 1 :] = 0.0
+    assert max(_closing_in_a_hold(positions, LOW_EFFORT_NM, requests)) <= HOLD_NM + 1e-9
+
+
 def _after_a_launch() -> tuple[Grasp, float]:
     """A grasp that closed for one launch with the motor at rest at the object, and the time of its first update after
     the launch."""
@@ -7767,21 +7806,29 @@ def test_a_request_that_closes_in_steps_passes_the_hold_no_more_after_a_launch_t
     assert max(closing[pressed:]) <= HOLD_NM + 1e-9
 
 
-def _grip_of_a_late_motor(requests: list[float], step_s: float) -> np.ndarray:
-    """The closing torque of a gripper motor at each command, one per ``step_s`` and per request. The motor starts near
-    an object and follows the default grasp under ``SQUEEZE_CAP_N``."""
+class LateGrip(NamedTuple):
+    """The position and the closing torque of a gripper motor at each command."""
+
+    q: np.ndarray
+    closing_nm: np.ndarray
+
+
+def _grip_of_a_late_motor(requests: list[float], step_s: float, object_nm_per_rad: float = 10.0) -> LateGrip:
+    """The grip of a motor that gets one command per ``step_s`` and per request. The motor starts near an object that
+    pushes back with ``object_nm_per_rad``, and follows the default grasp under ``SQUEEZE_CAP_N``."""
     # Fitted to a real gripper: the torque comes 8 ms late and the speed in a reply 4 ms, each as a first-order lag. A
-    # command uses the reply before the last one. The object gives way by 0.1 rad per Nm.
-    torque_lag_s, speed_lag_s, inertia, friction_nm, object_nm_per_rad = 0.008, 0.004, 1.7e-3, 0.07, 10.0
+    # command uses the reply before the last one.
+    torque_lag_s, speed_lag_s, inertia, friction_nm = 0.008, 0.004, 1.7e-3, 0.07
     loop_s, cap_nm = GripperMotors.LOOP_S, _gripper_torque_nm(SQUEEZE_CAP_N)
     grasp = _grasp()
     q, dq, reported_dq, torque = OBJECT_AT_RAD + 0.3, 0.0, 0.0, 0.0
-    replies, closing = [(q, dq, torque)] * 2, []
+    replies, positions, closing = [(q, dq, torque)] * 2, [], []
     for i, request in enumerate(requests):
         seen_q, seen_dq, effort = replies[-2]
         target = grasp.target(i * step_s, seen_q, seen_dq, request, effort, GRIPPER_KP, -GRIPPER_KD * seen_dq, cap_nm)
         assert target is not None, 'the request does not close the gripper'
         replies.append((q, reported_dq, torque))
+        positions.append(q)
         closing.append(-torque)
         for _ in range(round(step_s / loop_s)):
             torque += (GRIPPER_KP * (target - q) - GRIPPER_KD * dq - torque) * loop_s / torque_lag_s
@@ -7790,12 +7837,12 @@ def _grip_of_a_late_motor(requests: list[float], step_s: float) -> np.ndarray:
             dq += (push - np.clip(stopping, -friction_nm, friction_nm)) * loop_s / inertia
             reported_dq += (dq - reported_dq) * loop_s / speed_lag_s
             q += dq * loop_s
-    return np.array(closing)
+    return LateGrip(np.array(positions), np.array(closing))
 
 
 @pytest.mark.parametrize('step_s', [1 / 140, *RIG_STEP_S])
 def test_a_hold_settles_at_the_hold_force_on_a_motor_whose_torque_comes_late(step_s: float):
-    grip = _grip_of_a_late_motor([0.0] * round(2.0 / step_s), step_s)
+    grip = _grip_of_a_late_motor([0.0] * round(2.0 / step_s), step_s).closing_nm
     settled = grip[-round(0.5 / step_s) :]
     np.testing.assert_allclose(settled, _gripper_torque_nm(SQUEEZE_CAP_N), rtol=0.02)
 
@@ -7804,11 +7851,25 @@ def test_a_request_that_closes_further_in_a_hold_brings_the_hold_force_back_in_a
     commands, hold_nm = 200, _gripper_torque_nm(SQUEEZE_CAP_N)
     eased = OBJECT_AT_RAD - 0.06  # the soft object then takes about 60 % of the hold force
     requests = [0.0] * commands + [eased] * commands + [0.0] * commands
-    held, less, again = np.split(_grip_of_a_late_motor(requests, step_s=0.005), 3)
+    held, less, again = np.split(_grip_of_a_late_motor(requests, step_s=0.005).closing_nm, 3)
     assert held[-1] == pytest.approx(hold_nm, rel=0.02)
     assert less[-1] < 0.7 * hold_nm
     assert np.min(again[3:]) > 0.8 * hold_nm
     assert again[-1] == pytest.approx(hold_nm, rel=0.02)
+
+
+@pytest.mark.parametrize('object_nm_per_rad', [0.0, 0.1, 0.2])
+@pytest.mark.parametrize('first_rad', [0.1, 0.2, 0.3])
+def test_a_close_that_pauses_ends_after_one_false_touch_at_most(first_rad: float, object_nm_per_rad: float):
+    """After the pause, a request that closes in two steps stops the free motor for one reading, which reads as a touch.
+    A soft object never gets to the hold force, so it must not start a launch again and again."""
+    step_s, paused_at = 1 / 140, OBJECT_AT_RAD - 0.1
+    requests = [paused_at] * round(0.4 / step_s) + [paused_at - first_rad] * round(REQUEST_STEP_S / step_s)
+    grip = _grip_of_a_late_motor(requests + [0.0] * round(1.0 / step_s), step_s, object_nm_per_rad)
+    false_touch_s = DEFAULT_GRASP.free_close_s + DEFAULT_GRASP.launch_s
+    free_close_s = DEFAULT_GRASP.launch_s + paused_at / GRIPPER_OPEN_RAD / DEFAULT_GRASP.close_rate_per_s
+    closed = len(requests) + round((false_touch_s + (1 + FREE_CLOSE_REL_TOL) * free_close_s) / step_s)
+    assert np.max(grip.q[closed:]) < 0.02 * GRIPPER_OPEN_RAD
 
 
 @pytest.mark.parametrize('stand_speed_rad_s', [DEFAULT_GRASP.stand_speed_rad_s, 0.0])
@@ -7867,6 +7928,8 @@ def test_an_opened_gripper_closes_again_on_nothing_near_the_default_close_rate(m
         'stand_speed_rad_s',
         'pressing_share',
         'damping_lag_s',
+        'free_close_s',
+        'free_effort_share',
     ],
 )
 @pytest.mark.parametrize('value', [-1.0, math.nan, math.inf])
@@ -7875,7 +7938,10 @@ def test_a_grasp_tuning_value_that_is_negative_or_not_finite_is_refused(field, v
         dataclasses.replace(DEFAULT_GRASP, **{field: value})
 
 
-@pytest.mark.parametrize('field', ['close_rate_per_s', 'touch_effort_nm', 'pressing_share', 'damping_lag_s'])
+@pytest.mark.parametrize(
+    'field',
+    ['close_rate_per_s', 'touch_effort_nm', 'pressing_share', 'damping_lag_s', 'free_close_s', 'free_effort_share'],
+)
 def test_a_grasp_tuning_value_that_must_be_positive_is_refused_at_zero(field: str):
     with pytest.raises(ValueError, match=field):
         dataclasses.replace(DEFAULT_GRASP, **{field: 0.0})
