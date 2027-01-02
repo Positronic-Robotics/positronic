@@ -7,7 +7,7 @@
  "frame": "yam_spec robot root (base_plate bottom centre): x forward, y to the left arm, z up; metres",
  "quat_order": "wxyz",
  "table": {
-  "top_z": 0.0,
+  "top_z": -0.02,
   "x_range": [
    0.039,
    1.13
@@ -16,7 +16,8 @@
    -0.605,
    0.61
   ],
-  "thickness": 0.03
+  "thickness": 0.03,
+  "note": "B3 is from before the 2 Dec plank. The rig hands reach 23 mm lower in B3 than in B1 and B2, so the table top is 20 mm under the plate bottom."
  },
  "floor_z": -0.75,
  "walls": [
@@ -54,7 +55,7 @@
    "pos": [
     0.1508,
     0.163,
-    0.0458
+    0.0258
    ],
    "quat": [
     0.706894,
@@ -85,7 +86,7 @@
    "pos": [
     0.1484,
     0.0007,
-    0.0458
+    0.0258
    ],
    "quat": [
     0.706877,
@@ -116,7 +117,7 @@
    "pos": [
     0.1469,
     -0.0922,
-    0.0458
+    0.0258
    ],
    "quat": [
     0.706094,
@@ -148,7 +149,7 @@
    "pos": [
     0.679,
     0.0466,
-    0.0
+    -0.02
    ],
    "quat": [
     0.719571,
