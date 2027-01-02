@@ -37,6 +37,7 @@ from typing import Any
 
 import arm_fault
 import cv2  # noqa: F401 -- robolab requires cv2 imported before isaaclab
+import drawn_scene
 import keys
 import link_pose
 import numpy as np
@@ -76,7 +77,11 @@ simulation_app = AppLauncher(args).app
 
 import omni.kit.app  # noqa: E402
 import omni.timeline  # noqa: E402
-from pxr import Usd, UsdPhysics  # noqa: E402  # pyright: ignore[reportMissingImports]
+from isaaclab.sensors import CameraCfg  # noqa: E402  # pyright: ignore[reportMissingImports]
+from isaaclab.sim import spawn_from_usd  # noqa: E402  # pyright: ignore[reportMissingImports]
+from isaaclab.sim.utils import clone, make_uninstanceable  # noqa: E402  # pyright: ignore[reportMissingImports]
+from isaaclab.utils.math import quat_apply_inverse  # noqa: E402  # pyright: ignore[reportMissingImports]
+from pxr import Usd, UsdGeom, UsdPhysics  # noqa: E402  # pyright: ignore[reportMissingImports]
 
 import robolab.constants  # noqa: E402
 from robolab.core.environments.config import parse_env_cfg  # noqa: E402  # pyright: ignore[reportMissingImports]
@@ -132,6 +137,8 @@ class RobolabEnv(EnvProtocol):
     # Asset colliders out of the physics, by prim path tail. orange1's stem is 2 mm thick and stands 8.5 mm out of
     # the fruit, and a gripper finger that pins it blows the solver up.
     _DISABLED_COLLIDERS = ('/Orange_01/OrangeStem',)
+    # The scene entry and the prim of the table that the robot stands on (``robolab.core.environments.scene_fixture``).
+    _FIXTURE = 'table_fixture'
 
     def __init__(self, max_envs: int = 1):
         if max_envs < 1:
@@ -161,6 +168,8 @@ class RobolabEnv(EnvProtocol):
         self._objects: list[str] = []
         self._links: dict[str, tuple[str, str]] = {}  # ``link_pose.articulation_links`` of the world
         self._subtask_recorder: Any = None
+        self._fixture_tops: list[torch.Tensor] = []  # per clone, ``_fixture_top``; empty for a scene without a fixture
+        self._depth_camera: str | None = None  # the scene camera that ``_require_drawn`` reads, if any
         self._success_tail: success_tail.SuccessTail | None = None
         self._success_credit: reset_credit.SuccessCredit | None = None
         self._native_terminated: np.ndarray | None = None
@@ -203,6 +212,36 @@ class RobolabEnv(EnvProtocol):
             for t in selected
         ]
 
+    @staticmethod
+    @clone
+    def _spawn_uninstanced(
+        prim_path: str, cfg: Any, translation: Any = None, orientation: Any = None, **kwargs: Any
+    ) -> Any:
+        """Isaac Lab's USD spawner, with no instanced prim in the result. Isaac Sim 6 can leave the instanced meshes of
+        a scene out of the image when the process built a scene before."""
+        prim = spawn_from_usd(prim_path, cfg, translation, orientation, **kwargs)
+        make_uninstanceable(prim_path)
+        return prim
+
+    @staticmethod
+    def _add_depth_image(cfg: Any) -> str | None:
+        """Give the first fixed camera of the image observations a depth image, and return its name. ``None`` when all
+        cameras stand on the robot."""
+        for name in vars(cfg.observations.image_obs):
+            camera: Any = getattr(cfg.scene, name, None)
+            if isinstance(camera, CameraCfg) and '/robot/' not in camera.prim_path:
+                camera.data_types = [*camera.data_types, 'depth']
+                return name
+        return None
+
+    def _fixture_top(self, slot: int) -> torch.Tensor:
+        """A grid of points on the top face of the bounding box of a clone's table fixture, in the world frame."""
+        prim = self._env.sim.stage.GetPrimAtPath(f'{self._env.scene.env_prim_paths[slot]}/{self._FIXTURE}')
+        box = UsdGeom.BBoxCache(Usd.TimeCode.Default(), [UsdGeom.Tokens.default_]).ComputeWorldBound(prim)
+        low, high = (torch.tensor(corner) for corner in (box.ComputeAlignedRange().min, box.ComputeAlignedRange().max))
+        x, y = torch.meshgrid(torch.linspace(0.1, 0.9, 9), torch.linspace(0.1, 0.9, 9), indexing='ij')
+        return low + torch.stack([x, y, torch.ones_like(x)], dim=-1).reshape(-1, 3) * (high - low)
+
     def _build(
         self, task: str, instruction_type: str, episode_length_s: float | None, cameras: str, num_envs: int
     ) -> None:
@@ -214,20 +253,22 @@ class RobolabEnv(EnvProtocol):
             self._register(task, cameras)
             self._registered[task] = cameras
         env_name = get_envs(task=task)[0]
-        scene: Any = env_name
+        # ``create_env`` parses a named scene with these arguments and builds its registered entry point,
+        # ``RobolabEnv``, from the cfg; a parsed cfg goes to the same class, with the changes below.
+        scene = parse_env_cfg(
+            env_name,
+            device=args.device,
+            seed=0,
+            num_envs=self._num_envs,
+            env_spacing=None,
+            eye=None,
+            lookat=None,
+            use_fabric=True,
+        )
+        if getattr(scene.scene, self._FIXTURE, None) is not None:
+            scene.scene.table_fixture.spawn.func = self._spawn_uninstanced
+        self._depth_camera = self._add_depth_image(scene)
         if episode_length_s is not None:
-            # ``create_env`` parses a named scene with these arguments and builds its registered entry point,
-            # ``RobolabEnv``, from the cfg; a parsed cfg goes to the same class, with the episode length replaced.
-            scene = parse_env_cfg(
-                env_name,
-                device=args.device,
-                seed=0,
-                num_envs=self._num_envs,
-                env_spacing=None,
-                eye=None,
-                lookat=None,
-                use_fabric=True,
-            )
             scene.episode_length_s = episode_length_s
             # RoboLab takes a time-out within two control steps for a physics artifact and resets the clone in
             # place, so such an episode never ends.
@@ -237,6 +278,8 @@ class RobolabEnv(EnvProtocol):
             scene, device=args.device, num_envs=self._num_envs, instruction_type=instruction_type
         )
         self._disable_colliders()
+        fixture = getattr(self._env_cfg.scene, self._FIXTURE, None)
+        self._fixture_tops = [] if fixture is None else [self._fixture_top(slot) for slot in range(self._num_envs)]
         self._control_dt = self._env_cfg.sim.dt * self._env_cfg.decimation
         # The sim context's physics ``step`` and ``render`` are the two native phases inside ``env.step``;
         # re-wrapped per build (a fresh env brings a fresh SimulationContext) so their spans nest under the
@@ -355,6 +398,35 @@ class RobolabEnv(EnvProtocol):
 
         return tailed
 
+    @staticmethod
+    def _in_camera(camera: Any, slot: int, points: torch.Tensor) -> np.ndarray:
+        """World ``points`` in the optical frame of the camera of clone ``slot``."""
+        position, quat = as_torch(camera.pos_w)[slot], as_torch(camera.quat_w_ros)[slot]
+        return quat_apply_inverse(quat.expand(len(points), 4), points.to(position) - position).cpu().numpy()
+
+    def _require_drawn(self, slots: list[int]) -> None:
+        """Raise when the depth camera of a clone in ``slots`` does not show the robot or its table fixture. The next
+        reset then builds the scene again. Without a depth camera, nothing is checked."""
+        if self._depth_camera is None:
+            return
+        camera = self._env.scene[self._depth_camera].data
+        # The first body of an articulation is its base. The base of the arm is at the top of the fixture, so a drawn
+        # fixture would also pass for a drawn arm.
+        depth, links = as_torch(camera.output['depth']), as_torch(self._robot.data.body_pos_w)[:, 1:]
+        for slot in slots:
+            image = depth[slot].squeeze(-1).cpu().numpy()
+            intrinsics = as_torch(camera.intrinsic_matrices)[slot].cpu().numpy()
+            missing = []
+            if not drawn_scene.body_drawn(image, intrinsics, self._in_camera(camera, slot, links[slot])):
+                missing.append('robot')
+            if self._fixture_tops and not drawn_scene.surface_drawn(
+                image, intrinsics, self._in_camera(camera, slot, self._fixture_tops[slot])
+            ):
+                missing.append(self._FIXTURE)
+            if missing:
+                self._key = None
+                raise RuntimeError(f'{self._episode_task} slot {slot}: the image does not show {", ".join(missing)}')
+
     @telemetry.traced(telemetry.SPAN_ENV_RESET)
     def reset(self, token: dict[str, Any], draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         num_envs = self._max_envs if slots is None else slots
@@ -392,6 +464,7 @@ class RobolabEnv(EnvProtocol):
         self._faults = self._arm_faults()
         # Zero progress: the recorder's infos still hold the prior trial until a step refreshes them.
         slots_all = list(range(self._num_envs))
+        self._require_drawn(slots_all)
         observed = self._observe(obs, np.zeros((self._num_envs, 4), dtype=np.float32), slots_all, reset=True)
         return {
             protocol.SLOTS: [{protocol.FRAME_OBS: o} for o in observed],
@@ -423,6 +496,7 @@ class RobolabEnv(EnvProtocol):
         env_ids = torch.tensor([slot], dtype=torch.long, device=self._env.device)
         self._reset_clones(env_ids)
         obs = self._reset_clones(env_ids)
+        self._require_drawn([slot])
         self._faults[slot] = self._arm_faults()[slot]
         (observed,) = self._observe(obs, np.zeros((self._num_envs, 4), dtype=np.float32), [slot], reset=True)
         return {
@@ -479,6 +553,7 @@ class RobolabEnv(EnvProtocol):
         succeeded_earlier = self._success_tail.succeeded()
         self._native_terminated = None
         obs, reward, _term, trunc, _info = self._env.step(self._action(actions))
+        self._require_drawn(list(range(self._num_envs)))
         if self._native_terminated is None:
             raise RuntimeError('RoboLab termination wrapper did not capture native termination for this step')
         rewards = self._slot_vector(reward, np.float64)
