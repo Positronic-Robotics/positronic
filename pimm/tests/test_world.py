@@ -16,6 +16,7 @@ from concurrent.futures import ProcessPoolExecutor
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from multiprocessing.context import SpawnProcess
+from multiprocessing.managers import BaseProxy
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any
@@ -830,6 +831,69 @@ class TestWorld:
 
             assert all(message is not None and message.updated for message in store.reads)
             assert self._read(reader).data == 'new'
+
+    @pytest.fixture
+    def manager_calls(self, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+        """The name of each method that this process calls on a proxy of the manager."""
+        calls: list[str] = []
+        call = BaseProxy._callmethod
+
+        def recorded(proxy: BaseProxy, method: str, *args: Any) -> Any:
+            calls.append(method)
+            return call(proxy, method, *args)
+
+        monkeypatch.setattr(BaseProxy, '_callmethod', recorded)
+        return calls
+
+    def test_a_read_with_no_new_message_makes_no_call_to_the_manager(self, manager_calls: list[str]):
+        with World() as world:
+            emitter, reader = self._one_mp_pipe(world)
+            manager_calls.clear()
+            assert reader.read() is None
+            assert manager_calls == []
+
+            emitter.emit('hello')
+            assert self._read(reader).updated
+            manager_calls.clear()
+            assert not self._read(reader).updated
+            assert manager_calls == []
+
+    def test_a_read_after_the_end_of_an_unlimited_queue_makes_no_call_to_the_manager(self, manager_calls: list[str]):
+        with World() as world:
+            emitter, reader = world.mp_pipes(maxsize=0)
+            assert isinstance(reader, SignalReceiver)
+            for number in range(3):
+                emitter.emit(number)
+            messages = [self._read(reader) for _ in range(4)]
+            assert [(message.data, message.updated) for message in messages] == [
+                (0, True),
+                (1, True),
+                (2, True),
+                (2, False),
+            ]
+            manager_calls.clear()
+            assert not self._read(reader).updated
+            assert manager_calls == []
+
+    @pytest.mark.parametrize('maxsize', [0, 1])
+    def test_a_message_emitted_during_a_read_reaches_the_next_read(self, monkeypatch: pytest.MonkeyPatch, maxsize: int):
+        with World() as world:
+            emitter, reader = world.mp_pipes(maxsize=maxsize)
+            assert isinstance(reader, MultiprocessReceiver)
+            store = reader._queue
+
+            def pop_then_emit() -> bytes:
+                payload = store.popleft()
+                emitter.emit('second')
+                return payload
+
+            emitter.emit('first')
+            with monkeypatch.context() as during_the_read:
+                during_the_read.setattr(reader, '_queue', SimpleNamespace(popleft=pop_then_emit))
+                assert self._read(reader).data == 'first'
+
+            message = self._read(reader)
+            assert (message.data, message.updated) == ('second', True)
 
 
 class TestWorldControlSystems:
