@@ -11,6 +11,7 @@ from positronic.cfg import codecs
 from positronic.dataset.transforms import image
 from positronic.drivers.roboarm.models import YAM_JOINTS
 from positronic.policy import keys as policy_keys
+from positronic.policy.base import Capabilities, Obs
 from positronic.policy.codecs import Codec, FlipGrip, bimanual_joints_state
 from positronic.policy.needs import observations_entry
 from positronic.vendors import dream
@@ -58,7 +59,21 @@ class DreamObservationCodec(Codec):
         self._crop_to_aspect = crop_to_aspect
         self._cameras = {dream.TOP_CAMERA: top_camera, dream.LEFT_CAMERA: left_camera, dream.RIGHT_CAMERA: right_camera}
 
-    def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        names = {
+            dream.OBSERVATION,
+            dream.FRAMES,
+            CROP_META,
+            dream.START_PREDICTION,
+            policy_keys.SAMPLE_INDEX,
+            policy_keys.REPLAN_NOW,
+            dream.ROWS_AHEAD,
+        }
+        if dream.READ_PREDICTION in parent.observations:
+            names.add(dream.READ_PREDICTION)
+        return Capabilities(frozenset(names))
+
+    def encode(self, inputs: Obs) -> dict[str, Any]:
         if inputs.get(dream.READ_PREDICTION):
             return {dream.READ_PREDICTION: True}
         state = bimanual_joints_state(inputs).reshape(len(keys.BIMANUAL_ARMS), YAM_JOINTS + 1)
@@ -82,7 +97,6 @@ class DreamObservationCodec(Codec):
     def _decode_single(self, data: dict) -> dict:
         return {dream.PREDICTION_SECONDS: data[dream.PREDICTION_SECONDS]} if dream.PREDICTION_SECONDS in data else {}
 
-    @property
     def meta(self) -> dict[str, Any]:
         return {CROP_META: self._crop_to_aspect, **observations_entry(self._cameras.values())}
 

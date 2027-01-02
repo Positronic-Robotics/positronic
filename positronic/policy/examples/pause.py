@@ -1,4 +1,4 @@
-"""An open-loop program states the pause, so the loop does not call it while the person drives.
+"""Run the same open-loop program with and without shadow predictions during an intervention.
 
 uv run --locked python positronic/policy/examples/pause.py
 
@@ -10,45 +10,38 @@ drives, and the hand back goes to its fourth waypoint.
 from contextlib import closing
 
 from positronic.eval import InferenceCharge
-from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.base import At, Capabilities, Policy, PolicyEnd, PolicyGenerator, Runtime, Step, prepare
 from positronic.policy.control import CONTROL_SOURCE
 from positronic.policy.dagger import Dagger
 from positronic.policy.executor import Executor
-from positronic.policy.needs import Needs, needs_entry
 
 
 class Scripted(Policy):
-    """Give ``steps``, one for each call, and state ``needs``."""
+    """Give one step per call."""
 
-    def __init__(self, *steps: Step, needs: Needs):
-        self._steps, self._needs = steps, needs
+    def __init__(self, *steps: Step):
+        self._steps = steps
 
-    def meta(self):
-        return needs_entry(self._needs)
-
-    def run(self, runtime):
+    def run(self, runtime: Runtime, capabilities: Capabilities) -> PolicyGenerator:
         yield
         for step in self._steps:  # noqa: UP028
             yield step
         return PolicyEnd.COMPLETE
 
 
-def run(pause: bool) -> list[Step | None]:
-    program = Scripted(
-        *(Step({'joint': joint}, 10) for joint in range(1, 6)), needs=Needs(pause_while_not_driving=pause)
-    )
-    person = Scripted(Step({}, 10), Step({'grip': 1}, 10), Step({'grip': 2}, 10), Step({}, 10), needs=Needs())
-    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.NONE)) as runtime:
-        with closing(runtime.start(Dagger(program, person))) as rollout:
-            return [rollout.send({}) for _ in range(4)]
+def run(policy: Dagger) -> list[Step]:
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
+        with prepare(policy.run(runtime, Capabilities())) as rollout:
+            return [rollout.send(runtime.start_resumption()) for _ in range(4)]
 
 
-def main() -> dict[str, list[Step | None]]:
-    runs = {'pause': run(pause=True), 'no pause': run(pause=False)}
+def main() -> dict[str, list[Step]]:
+    program = Scripted(*(Step({'joint': joint}, At(10)) for joint in range(1, 6)))
+    person = Scripted(Step({}, At(10)), Step({'grip': 1}, At(10)), Step({'grip': 2}, At(10)), Step({}, At(10)))
+    runs = {'pause': run(Dagger(program, person, shadow_base=False)), 'no pause': run(Dagger(program, person))}
     for name, steps in runs.items():
         print(name)
         for step in steps:
-            assert step is not None
             print(' ', step.outputs[CONTROL_SOURCE], dict(step.commands), dict(step.outputs))
     return runs
 

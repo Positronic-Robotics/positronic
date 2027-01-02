@@ -179,17 +179,26 @@ def test_terminal_reports_success_only_when_done():
     assert adapter.terminal(running) is None
 
 
+def test_terminal_reports_the_fault_that_ended_the_episode_beside_the_verdict():
+    faulted = {
+        protocol.FRAME_DONE: True,
+        protocol.FRAME_SUCCESS: False,
+        protocol.FRAME_FAULT: protocol.FAULT_JOINT_SPEED,
+    }
+    assert _adapter().terminal(faulted) == {eval_keys.SUCCESS: False, eval_keys.FAULT: protocol.FAULT_JOINT_SPEED}
+
+
 def test_the_trial_params_name_each_benchmark_component_under_its_own_key():
     assert benchmark_params(_BENCH) == _BENCH_PARAMS
     assert trial_benchmark(_BENCH_PARAMS) == _BENCH
 
 
-def test_task_params_name_an_episode_the_way_the_reset_token_reads_it():
+def test_task_params_name_an_episode_the_way_the_reset_draw_reads_it():
     adapter = _adapter()
     record = {
         **_BENCH._asdict(),
         mapping.TASK_NAME: 'put the banana in the bowl',
-        mapping.TOKEN_EPISODE_INDEX: 4,
+        mapping.DRAW_EPISODE_INDEX: 4,
         mapping.TASK_HORIZON_SEC: 30.0,
         mapping.TASK_ENV_HOOK: 'site_hook.py@sha256:ab12',
     }
@@ -201,7 +210,7 @@ def test_task_params_name_an_episode_the_way_the_reset_token_reads_it():
             molmo_keys.TASK_HORIZON: 30.0,
         }
     ]
-    assert adapter.reset_token({**_trial(), **adapter.task_params([record])[0]})[mapping.TOKEN_EPISODE_INDEX] == 4
+    assert adapter.reset_draw({**_trial(), **adapter.task_params([record])[0]})[mapping.DRAW_EPISODE_INDEX] == 4
 
 
 def test_a_horizon_override_rides_from_the_record_to_the_reset_token():
@@ -209,7 +218,7 @@ def test_a_horizon_override_rides_from_the_record_to_the_reset_token():
     record = {
         **_BENCH._asdict(),
         mapping.TASK_NAME: 'put the banana in the bowl',
-        mapping.TOKEN_EPISODE_INDEX: 3,
+        mapping.DRAW_EPISODE_INDEX: 3,
         mapping.TASK_HORIZON_SEC: 120.0,
         mapping.TASK_HORIZON_OVERRIDE_SEC: 120.0,
         mapping.TASK_ENV_HOOK: None,
@@ -224,7 +233,7 @@ def test_no_horizon_override_keeps_the_record_and_the_token_free_of_one():
     record = {
         **_BENCH._asdict(),
         mapping.TASK_NAME: 'put the banana in the bowl',
-        mapping.TOKEN_EPISODE_INDEX: 3,
+        mapping.DRAW_EPISODE_INDEX: 3,
         mapping.TASK_HORIZON_SEC: 30.0,
         mapping.TASK_HORIZON_OVERRIDE_SEC: None,
         mapping.TASK_ENV_HOOK: None,
@@ -234,25 +243,19 @@ def test_no_horizon_override_keeps_the_record_and_the_token_free_of_one():
     assert mapping.TOKEN_HORIZON_SEC not in adapter.reset_token({**_trial(), **params})
 
 
-def test_reset_token_carries_benchmark_episode_and_seed():
+def test_the_trials_of_one_benchmark_share_a_token_and_draw_their_episode_and_seed():
     adapter = _adapter()
-    expected = {
+    seeded, other = {**_trial(), eval_keys.SEED: 7}, {**_trial(), molmo_keys.EPISODE_INDEX: 2}
+    scene = {key: value for key, value in _trial().items() if key != molmo_keys.EPISODE_INDEX}
+    token = {
         **_BENCH._asdict(),
-        mapping.TOKEN_EPISODE_INDEX: 3,
-        mapping.TOKEN_SEED: 7,
         mapping.WITH_RIGHT_SHOULDER: True,
         mapping.WITH_OBJECT_IMAGE_POINTS: True,
         mapping.TOKEN_SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value,
     }
-    assert adapter.reset_token({**_trial(), eval_keys.SEED: 7}) == expected
-    assert adapter.reset_token({**_trial(), molmo_keys.EPISODE_INDEX: 2}) == {
-        **_BENCH._asdict(),
-        mapping.TOKEN_EPISODE_INDEX: 2,
-        mapping.TOKEN_SEED: None,
-        mapping.WITH_RIGHT_SHOULDER: True,
-        mapping.WITH_OBJECT_IMAGE_POINTS: True,
-        mapping.TOKEN_SUCCESS_PROFILE: SuccessProfile.MOLMO_NATIVE.value,
-    }
+    assert [adapter.reset_token(params) for params in (seeded, other, scene)] == [token] * 3
+    assert adapter.reset_draw(seeded) == {mapping.DRAW_EPISODE_INDEX: 3, mapping.DRAW_SEED: 7}
+    assert adapter.reset_draw(other) == {mapping.DRAW_EPISODE_INDEX: 2, mapping.DRAW_SEED: None}
 
 
 def test_reset_token_carries_the_success_profile_of_the_trial():

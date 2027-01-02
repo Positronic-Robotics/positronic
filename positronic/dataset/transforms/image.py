@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import Enum
 from functools import partial
 
@@ -27,6 +28,26 @@ class ResizeMode(Enum):
     BOUND = 'bound'
     PAD = 'pad'
     STRETCH = 'stretch'
+
+
+@dataclass(frozen=True)
+class CropBox:
+    """A box in fractions of a frame's width and height: 0 is the left or top edge, 1 the right or bottom edge."""
+
+    left: float
+    top: float
+    right: float
+    bottom: float
+
+    def __post_init__(self):
+        if not (0.0 <= self.left < self.right <= 1.0 and 0.0 <= self.top < self.bottom <= 1.0):
+            raise ValueError(f'A crop box must lie inside the frame and hold an area, got {self}')
+
+    def crop(self, frame: np.ndarray) -> np.ndarray:
+        height, width = frame.shape[:2]
+        rows = slice(round(self.top * height), round(self.bottom * height))
+        columns = slice(round(self.left * width), round(self.right * width))
+        return frame[rows, columns]
 
 
 def transform_frame(

@@ -263,6 +263,7 @@ class RigShape(Name, described_as='a rig shape'):
     molmospaces: ClassVar[RigShape]
     robolab: ClassVar[RigShape]
     abc: ClassVar[RigShape]
+    robodojo: ClassVar[RigShape]
 
     _constants: ClassVar[dict[str, RigShape]] = {}
 
@@ -279,6 +280,12 @@ for _name, _hint in get_type_hints(RigShape).items():
     if _hint == ClassVar[RigShape]:
         RigShape._constants[_name] = RigShape(_name)
         setattr(RigShape, _name, RigShape(_name))
+
+
+class StationName(Name, described_as='a station name'):
+    """One robot of a rig shape. The platform owns the list, so a name unknown to this client still reaches it."""
+
+    __slots__ = ()
 
 
 @unique

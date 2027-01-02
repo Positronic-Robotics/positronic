@@ -1,5 +1,6 @@
 import operator
 from collections.abc import Callable
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -13,7 +14,7 @@ from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame, parse_ee_frames
 from positronic.geom import Rotation, Transform3D
 from positronic.policy import PolicyEnd, spec
-from positronic.policy.base import Step
+from positronic.policy.base import At, Capabilities, Obs, Processor, Runtime, Signature, Step, UnmetNeeds, prepare
 from positronic.policy.codecs import (
     ACTION,
     LEROBOT_FEATURES,
@@ -21,15 +22,19 @@ from positronic.policy.codecs import (
     BinarizeGripTraining,
     ChangeEEFrame,
     Codec,
+    EndCommand,
     FlipGrip,
     Metadata,
     PackFields,
     PolicyCommandError,
+    RenameObservationFields,
+    SelectObservationFields,
     SplitActionChunk,
 )
 from positronic.policy.codecs.action import AbsoluteJointsAction, AbsolutePositionAction
 from positronic.policy.codecs.observation import StateObservationCodec
 from positronic.policy.needs import Needs, needs_entry, stated_needs
+from positronic.utils.lazy import LazyDict, OverlayMapping
 
 
 class _TaggingCodec(Codec):
@@ -116,6 +121,7 @@ def test_parallel_codec_decode_merges_outputs():
     raw_action[4:7] = [0.1, 0.2, 0.3]
     raw_action[7] = 0.5
     result = composed.decode({ACTION: raw_action})
+    assert isinstance(result, dict)
     assert obs_keys.ROBOT_COMMAND in result
     assert obs_keys.TARGET_GRIP in result
     assert ACTION not in result
@@ -141,7 +147,9 @@ def test_parallel_merge_accepts_exact_arrays_and_reports_the_conflicting_path():
     data = {'left': [{'q': vector}], 'right': [{'q': vector.copy()}]}
     for codec in (left & right, right & left):
         for convert in (codec.encode, codec.decode):
-            np.testing.assert_array_equal(convert(data)['steps'][0]['q'], vector, strict=True)
+            result = convert(data)
+            assert isinstance(result, dict)
+            np.testing.assert_array_equal(result['steps'][0]['q'], vector, strict=True)
             for different in (vector + 1, vector.astype(np.float64), vector.reshape(1, 2), vector.tolist()):
                 with pytest.raises(ValueError, match=r"output\['steps'\]\[0\]\['q'\]"):
                     convert({**data, 'right': [{'q': different}]})
@@ -303,6 +311,218 @@ def test_operator_precedence():
     assert result['encoded_by_c'] is True
 
 
+def test_wrapping_a_callable_selects_fields_without_reading_unused_images():
+    obs = LazyDict({'position': 7}, {'image': lambda: pytest.fail('read an unused image')})
+    select = SelectObservationFields({'q': 'position'})
+    received = []
+    select.wrap(received.append)(obs)
+    assert received == [{'q': 7}]
+
+
+def test_a_decoder_can_interpret_an_absent_prediction_from_a_function_or_a_run():
+    class OnMissing(Codec):
+        def decode(self, data: object):
+            return {'missing': True} if data is None else data
+
+    class Child(Processor):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            yield
+            yield None
+
+    codec = OnMissing()
+    assert codec.wrap(lambda obs: None)({}) == {'missing': True}
+    with prepare(codec.run(Mock(spec=Runtime), Capabilities(), Child())) as run:
+        assert run.send({}) == {'missing': True}
+
+    assert (codec & codec).decode(None) == {'missing': True}
+    with pytest.raises(ValueError, match='both mappings or both lists'):
+        (codec & Metadata({})).decode(None)
+
+
+def test_a_missing_prediction_is_distinct_from_an_empty_chunk():
+    codec = SplitActionChunk() | PackFields(decode_layout={'joints': ['joints']})
+    assert codec.decode(None) is None
+    assert codec.decode({'joints': np.zeros((0, 7))}) == []
+
+
+def test_a_pass_through_codec_keeps_a_lazy_mapping_around_a_run():
+    class Child(Processor):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            obs = yield
+            yield Step({'move': obs['position']}, At(42))
+
+    image = LazyDict({}, {'image': lambda: pytest.fail('read an unused image')})
+    obs = OverlayMapping(image, add={'position': 7})
+    codec = Metadata({})
+    with prepare(codec.run(Mock(spec=Runtime), Capabilities(frozenset({'position', 'image'})), Child())) as wrapped:
+        assert wrapped.send(obs) == Step({'move': 7}, At(42))
+
+
+@pytest.mark.parametrize('declared', [False, True])
+def test_a_custom_encoder_decides_whether_to_declare_its_sources(declared: bool):
+    class Position(Codec):
+        def capabilities(self, parent: Capabilities) -> Capabilities:
+            return Capabilities(frozenset({'position'}))
+
+        def encode(self, data: Obs) -> Obs:
+            return {'position': data[obs_keys.JOINTS]}
+
+    class DeclaredPosition(Position):
+        def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+            return Signature(required=(obs_keys.JOINTS,))
+
+    class Child(Processor):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            obs = yield Signature(required=('position',))
+            yield Step({}, At(1), outputs=obs)
+
+    position = DeclaredPosition() if declared else Position()
+    codec = FlipGrip() | position
+    with prepare(codec.run(Mock(spec=Runtime), Capabilities(frozenset({obs_keys.JOINTS})), Child())) as run:
+        expected = Signature(required=(obs_keys.JOINTS,)) if declared else None
+        assert run.signature == expected
+        assert run.send({obs_keys.JOINTS: 7}) == Step({}, At(1), outputs={'position': 7})
+
+
+def test_a_name_preserving_codec_passes_through_the_child_signature():
+    codec = FlipGrip()
+    child = Signature(required=(obs_keys.JOINTS,), optional=(obs_keys.GRIP,))
+    parent = Capabilities(frozenset({obs_keys.JOINTS, obs_keys.GRIP}))
+    assert codec.signature(parent, child) == child
+    assert codec.signature(parent, None) is None
+
+
+def test_a_frame_change_declares_poses_without_requesting_them():
+    frame = EEFrame(site=GRIPPER_SITE)
+    poses = (obs_keys.EE_POSE, obs_keys.TARGET_EE_POSE)
+    codec = ChangeEEFrame(frame, poses)
+    parent = Capabilities(frozenset({obs_keys.GRIP, *poses}))
+    frames: dict[str, EEFrame] = dict.fromkeys(poses, frame)
+    assert codec.signature(parent, None) == Signature(optional=parent.observations, ee_frames=frames)
+    assert codec.signature(parent, Signature()) == Signature(ee_frames=frames)
+    child = Signature(required=(obs_keys.GRIP,), optional=(obs_keys.EE_POSE,))
+    assert codec.signature(parent, child) == Signature(child.required, child.optional, ee_frames=frames)
+
+
+@pytest.mark.parametrize(
+    'rename',
+    [
+        RenameObservationFields({obs_keys.EE_POSE: 'hand'}),
+        SelectObservationFields({'hand': obs_keys.EE_POSE}),
+        PackFields(encode_layout={'hand': [obs_keys.EE_POSE]}),
+    ],
+)
+def test_renaming_a_pose_in_one_branch_preserves_the_command_frame(rename: Codec):
+    frame = EEFrame(site=GRIPPER_SITE)
+    parent = Capabilities(frozenset({obs_keys.EE_POSE}))
+    child = Signature(required=('hand',), ee_frames={'hand': frame, obs_keys.TARGET_EE_POSE: frame})
+    inputs = (rename & EndCommand()).signature(parent, child)
+    assert inputs == Signature(
+        required=(obs_keys.EE_POSE,), ee_frames={obs_keys.EE_POSE: frame, obs_keys.TARGET_EE_POSE: frame}
+    )
+
+
+@pytest.mark.parametrize(
+    'codec',
+    [
+        SelectObservationFields({'position': obs_keys.JOINTS}),
+        RenameObservationFields({obs_keys.GRIP: 'aperture'}),
+        PackFields(encode_layout={'position': [obs_keys.JOINTS]}),
+        StateObservationCodec({'state': {obs_keys.JOINTS: 7}}),
+        AbsoluteJointsAction(),
+        SelectObservationFields({'position': obs_keys.JOINTS}) & EndCommand(),
+    ],
+)
+def test_a_codec_rejects_an_impossible_child_signature(codec: Codec):
+    closed = []
+
+    class Read(Processor):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            try:
+                yield Signature(required=(obs_keys.GRIP,))
+            finally:
+                closed.append(True)
+
+    parent = Capabilities(frozenset({obs_keys.JOINTS, obs_keys.GRIP}))
+    with pytest.raises(UnmetNeeds, match=obs_keys.GRIP), prepare(codec.run(Mock(spec=Runtime), parent, Read())):
+        pytest.fail('A missing child input must fail during preparation')
+    assert closed == [True]
+
+
+def test_a_fixed_encoder_cannot_hide_a_missing_input_between_composed_codecs():
+    class Read(Processor):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            yield Signature(required=('state',))
+
+    pack = PackFields(encode_layout={'state': {'grip': [obs_keys.GRIP]}})
+    codec = PackFields(encode_layout={'position': [obs_keys.JOINTS]}) | pack
+    parent = Capabilities(frozenset({obs_keys.JOINTS, obs_keys.GRIP}))
+    with pytest.raises(UnmetNeeds, match=obs_keys.GRIP), prepare(codec.run(Mock(spec=Runtime), parent, Read())):
+        pytest.fail('A missing intermediate field must fail during preparation')
+
+
+def test_a_pack_layout_can_include_the_whole_input_and_require_one_of_its_fields():
+    codec = PackFields(encode_layout={'all': [], 'position': [obs_keys.JOINTS], 'nested': {'q': [obs_keys.JOINTS]}})
+    parent = Capabilities(frozenset({obs_keys.JOINTS, obs_keys.GRIP}))
+    assert codec.signature(parent, None) == Signature(required=(obs_keys.JOINTS,), optional=(obs_keys.GRIP,))
+    assert PackFields(encode_layout={}).signature(parent, None) == Signature()
+    assert PackFields().signature(parent, None) is None
+
+
+def test_a_parallel_codec_checks_required_names_after_combining_its_branches():
+    pose = SelectObservationFields({'pose': obs_keys.EE_POSE}) | RenameObservationFields({'pose': 'position'})
+    grip = SelectObservationFields({'aperture': obs_keys.GRIP}, optional=('aperture',))
+    child = Signature(required=('position', 'aperture'))
+    parent = Capabilities(frozenset({obs_keys.EE_POSE, obs_keys.GRIP}))
+    assert (pose & grip).signature(parent, child) == Signature(required=(obs_keys.EE_POSE, obs_keys.GRIP))
+
+
+def test_a_parallel_decoder_cannot_convert_a_command_pose_twice():
+    frame = EEFrame(site=GRIPPER_SITE)
+    codec = ChangeEEFrame(frame, (obs_keys.TARGET_EE_POSE,)) & EndCommand()
+    with pytest.raises(ValueError, match=obs_keys.TARGET_EE_POSE):
+        codec.signature(Capabilities(), Signature(ee_frames={obs_keys.TARGET_EE_POSE: frame}))
+
+
+def test_swapping_pose_names_swaps_both_frames():
+    codec = RenameObservationFields({'left': 'right', 'right': 'left'})
+    left, right = EEFrame(site='a'), EEFrame(site='b')
+    parent = Capabilities(frozenset({'left', 'right'}))
+    child = Signature(required=('left', 'right'), ee_frames={'left': left, 'right': right})
+    assert codec.signature(parent, child) == Signature(
+        required=child.required, ee_frames={'left': right, 'right': left}
+    )
+
+
+def test_a_rename_requests_only_sources_for_the_names_the_child_can_receive():
+    codec = RenameObservationFields({obs_keys.GRIP: 'aperture', obs_keys.JOINTS: 'position'})
+    parent = Capabilities(frozenset({obs_keys.GRIP, 'position'}))
+    child = Signature(required=('position',), optional=(obs_keys.GRIP,))
+    assert codec.signature(parent, child) == Signature(required=('position',))
+    child = Signature(required=('position',), optional=('aperture',))
+    assert codec.signature(parent, child) == Signature(required=('position',), optional=(obs_keys.GRIP,))
+
+
+def test_a_codec_translates_inputs_and_closes_its_child():
+    closed = []
+
+    class Read(Processor):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            assert capabilities.observations == {'q', 'extra'}
+            try:
+                obs = yield Signature(required=('q',))
+                yield Step({}, At(42), outputs=obs)
+            finally:
+                closed.append(True)
+
+    codec: Processor = SelectObservationFields({'q': 'position', 'extra': 'optional'}, optional=('extra',))
+    parent = Capabilities(frozenset({'position', 'optional'}))
+    with prepare(codec.run(Mock(spec=Runtime), parent, Read())) as run:
+        assert run.signature == Signature(required=('position',), optional=('optional',))
+        assert run.send({'position': 7, 'optional': 8}) == Step({}, At(42), outputs={'q': 7})
+    assert closed == [True]
+
+
 class _DoublingCodec(Codec):
     def _decode_single(self, data):
         return {name: 2 * value for name, value in data.items()}
@@ -312,25 +532,24 @@ class _DoublingCodec(Codec):
 def test_a_wrapped_run_preserves_outputs_and_timing_while_decoding_commands(commands):
     outputs = {'sample': object()}
 
-    def run():
-        yield
-        yield Step(commands, 123, outputs=outputs)
-        return PolicyEnd.GIVE_UP
+    class Child(Processor):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            yield
+            yield Step(commands, At(123), outputs=outputs)
+            return PolicyEnd.GIVE_UP
 
-    inner = run()
-    next(inner)
-    wrapped = _DoublingCodec().wrap(inner)
-    step = wrapped.send({})
-    assert isinstance(step, Step)
-    assert step == Step({name: value * 2 for name, value in commands.items()}, 123, outputs=outputs)
-    assert step.outputs is outputs
-    with pytest.raises(StopIteration) as end:
-        wrapped.send({})
-    assert end.value.value is PolicyEnd.GIVE_UP
+    with prepare(_DoublingCodec().run(Mock(spec=Runtime), Capabilities(), Child())) as wrapped:
+        step = wrapped.send({})
+        assert isinstance(step, Step)
+        assert step == Step({name: value * 2 for name, value in commands.items()}, At(123), outputs=outputs)
+        assert step.outputs is outputs
+        with pytest.raises(StopIteration) as end:
+            wrapped.send({})
+        assert end.value.value is PolicyEnd.GIVE_UP
 
 
 def test_steps_have_independent_default_outputs():
-    first, second = Step({}, 0), Step({}, 0)
+    first, second = Step({}, At(0)), Step({}, At(0))
     assert first.outputs == second.outputs == {}
     assert first.outputs is not second.outputs
 
@@ -345,8 +564,8 @@ def test_a_codec_can_produce_commands_from_an_empty_step(monkeypatch):
         return {'value': 42}
 
     monkeypatch.setattr(codec, 'decode', decode)
-    wrapped = codec.wrap(lambda obs: Step({}, 123, outputs=outputs))
-    assert wrapped({}) == Step({'value': 42}, 123, outputs=outputs)
+    wrapped = codec.wrap(lambda obs: Step({}, At(123), outputs=outputs))
+    assert wrapped({}) == Step({'value': 42}, At(123), outputs=outputs)
     assert decoded == [{}]
 
 
@@ -373,7 +592,7 @@ def test_a_command_with_no_action_field_raises_a_policy_command_error_with_the_k
 def test_a_mapping_where_a_pose_codec_expects_a_command_raises_a_policy_command_error_with_the_type_error_as_cause():
     codec = ChangeEEFrame(EEFrame(site=GRIPPER_SITE, offset=Transform3D(translation=np.array([0.0, 0.0, 0.1]))))
     mapping = {'type': 'joint_pos', 'positions': [0.0] * 7}
-    wrapped = codec.wrap(lambda _obs: Step({obs_keys.ROBOT_COMMAND: mapping}, 0))
+    wrapped = codec.wrap(lambda _obs: Step({obs_keys.ROBOT_COMMAND: mapping}, At(0)))
 
     with pytest.raises(PolicyCommandError, match='ChangeEEFrame') as raised:
         wrapped({})
@@ -407,19 +626,19 @@ class TestCodecComposition:
         assert isinstance(composed, Codec)
 
     def test_agreeing_declarations_merge(self):
-        assert (Metadata({'action_fps': 10.0}) | Metadata({'action_fps': 10.0})).meta['action_fps'] == 10.0
+        assert (Metadata({'action_fps': 10.0}) | Metadata({'action_fps': 10.0})).meta()['action_fps'] == 10.0
 
     def test_disagreeing_declarations_have_no_merged_answer(self):
         composed = Metadata({'action_fps': 10.0}) & Metadata({'action_fps': 5.0})
         with pytest.raises(ValueError, match='action_fps'):
-            _ = composed.meta
+            _ = composed.meta()
 
     @pytest.mark.parametrize('compose', [operator.or_, operator.and_], ids=['|', '&'])
     def test_the_needs_of_both_codecs_join(self, compose: Callable[[Codec, Codec], Codec]):
-        wrist = Metadata(needs_entry(Needs(observations=(obs_keys.WRIST_IMAGE, obs_keys.TASK), helpers=('manager',))))
+        wrist = Metadata(needs_entry(Needs(observations=(obs_keys.WRIST_IMAGE, obs_keys.TASK))))
         exterior = Metadata(needs_entry(Needs(observations=(obs_keys.EXTERIOR_IMAGE, obs_keys.TASK))))
-        assert stated_needs(compose(wrist, exterior).meta) == Needs(
-            observations=(obs_keys.WRIST_IMAGE, obs_keys.TASK, obs_keys.EXTERIOR_IMAGE), helpers=('manager',)
+        assert stated_needs(compose(wrist, exterior).meta()) == Needs(
+            observations=(obs_keys.WRIST_IMAGE, obs_keys.TASK, obs_keys.EXTERIOR_IMAGE)
         )
 
     def test_two_frame_codecs_refuse_to_advertise_one_frame(self):
@@ -431,7 +650,7 @@ class TestCodecComposition:
             site=GRIPPER_SITE, offset=Transform3D(np.array([0.01, 0.0, 0.02]), Rotation.from_euler([0.0, 0.0, -0.4]))
         )
         with pytest.raises(ValueError, match=roboarm_keys.EE_FRAMES):
-            _ = (ChangeEEFrame(a) | ChangeEEFrame(b)).meta
+            _ = (ChangeEEFrame(a) | ChangeEEFrame(b)).meta()
 
     def test_the_same_frame_twice_is_still_two_moves(self):
         """The second move starts where the first left off, so the shared value names neither end of the pair."""
@@ -439,13 +658,13 @@ class TestCodecComposition:
             site=GRIPPER_SITE, offset=Transform3D(np.array([0.0, 0.0, 0.05]), Rotation.from_euler([0.0, 0.0, 0.3]))
         )
         with pytest.raises(ValueError, match=roboarm_keys.EE_FRAMES):
-            _ = (ChangeEEFrame(a) | ChangeEEFrame(a)).meta
+            _ = (ChangeEEFrame(a) | ChangeEEFrame(a)).meta()
 
     def test_parallel_frame_codecs_keep_the_frame_they_share(self):
         """Both halves encode the same input, so one move happens and the shared declaration describes it."""
         a = Transform3D(np.array([0.0, 0.0, 0.05]), Rotation.from_euler([0.0, 0.0, 0.3]))
         frame_a = EEFrame(site=GRIPPER_SITE, offset=a)
-        meta = (ChangeEEFrame(frame_a) & ChangeEEFrame(frame_a)).meta
+        meta = (ChangeEEFrame(frame_a) & ChangeEEFrame(frame_a)).meta()
         frame = parse_ee_frames(meta[roboarm_keys.EE_FRAMES])[obs_keys.EE_POSE]
         np.testing.assert_allclose(frame.offset.as_matrix, a.as_matrix, atol=1e-12)
 
@@ -454,7 +673,7 @@ class TestCodecComposition:
             site=GRIPPER_SITE, offset=Transform3D(np.array([0.0, 0.0, 0.05]), Rotation.from_euler([0.0, 0.0, 0.3]))
         )
         composed = ChangeEEFrame(a, keys=('left',)) | ChangeEEFrame(a, keys=('right',))
-        assert parse_ee_frames(composed.meta[roboarm_keys.EE_FRAMES]).keys() == {'left', 'right'}
+        assert parse_ee_frames(composed.meta()[roboarm_keys.EE_FRAMES]).keys() == {'left', 'right'}
 
 
 @pytest.mark.parametrize(

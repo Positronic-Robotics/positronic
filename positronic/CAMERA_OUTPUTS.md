@@ -37,13 +37,18 @@ a camera that the embodiment observes. It fails the first step when two observat
 
 ## Who gets an output
 
-An output of a camera goes to a remote server only when the needs of the server name its key.
-[What a policy needs](policy/docs/needs.md#the-check-in-a-run) gives the rule. A codec that reads an output states its
-key as needs. `image_observation` does this for an output with three colour channels, such as a right view.
-`encode_depth` does this for a depth image.
+A camera output goes to a remote server only when the server or its client stack names the key in
+[`needs.observations`](offboard/README.md#observation-requirements). `image_observation` names outputs with
+three colour channels, such as a right view. `encode_depth` names depth images.
 
-The meta of a camera, for example its camera matrix, travels on ask too. A policy gets it under
-`keys.camera_meta_of(camera)`, for example `camera_meta.exterior`. The episode statics hold the same meta under the key
-of the camera. It is not a recorded signal.
+Camera metadata, such as a camera matrix, also travels on request. The embodiment offers it under
+`keys.camera_meta_of(camera)`, for example `camera_meta.exterior`.
 
-The recording stores each output as a signal of its own, at the time of its frame.
+The recorder stores each output as a separate signal with its own frame time. It stores metadata
+once per episode, keyed by camera, including cameras that only the recorder sees.
+
+The harness reserves `keys.camera_delivery(image)` for the delivery number of each image.
+For example, `image.wrist.delivery` and `image.wrist.delivery_right` share a number when both images arrive together.
+If the right view comes on a separate port, its number advances only when that port delivers a new message.
+A new camera message advances it even if the pixels and the simulation time did not change. Repeated reads keep
+the number. This observation travels only on request. The recorder already stores one entry per delivery.

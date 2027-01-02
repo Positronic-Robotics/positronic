@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 
 import numpy as np
 import pytest
@@ -7,8 +8,12 @@ from positronic import keys
 from positronic.dataset.episode import EpisodeContainer
 from positronic.dataset.tests.utils import DummySignal
 from positronic.dataset.vector import RECORDED_TIME
+from positronic.eval import InferenceCharge
+from positronic.policy import At, Capabilities, Step, UnmetNeeds, prepare
+from positronic.policy.base import Processor, Runtime
 from positronic.policy.codecs import LEROBOT_FEATURES, Codec
 from positronic.policy.codecs.tests.stated_cameras import check_presets
+from positronic.policy.executor import Executor
 from positronic.policy.needs import Needs, needs_entry
 from positronic.policy.spec import from_spec
 from positronic.vendors import openpi
@@ -30,7 +35,10 @@ def raw_observation() -> dict:
 
 @pytest.mark.parametrize('name', ['ee_obs', 'ee_joints_obs', 'joints_obs', 'droid_obs', 'libero_obs'])
 def test_warmup_observation_carries_every_field_a_codec_encodes(name, raw_observation):
-    encoded = getattr(codecs, name).instantiate().encode(raw_observation)
+    codec = getattr(codecs, name).instantiate()
+    offered = codec.capabilities(Capabilities(frozenset(raw_observation)))
+    encoded = codec.encode(raw_observation)
+    assert offered.observations == set(encoded)
 
     assert set(encoded) <= set(openpi.warm_observation())
 
@@ -77,7 +85,9 @@ def test_observation_spec_round_trip_preserves_training_and_inference_layouts(pr
     codec = from_spec(json.loads(json.dumps(definition.to_spec())))
     assert isinstance(codec, Codec)
 
+    offered = codec.capabilities(Capabilities(frozenset(inputs)))
     encoded = codec.encode(inputs)
+    assert offered.observations == set(encoded)
     expected_state = np.concatenate([np.asarray(inputs[name]).reshape(-1) for name in features]).astype(np.float32)
     wrist = np.pad(inputs['hand'], ((2, 2), (0, 0), (0, 0)))
     exterior = np.pad(inputs['front'], ((0, 0), (2, 2), (0, 0)))
@@ -89,7 +99,7 @@ def test_observation_spec_round_trip_preserves_training_and_inference_layouts(pr
     np.testing.assert_array_equal(encoded[openpi.IMAGE], exterior, strict=True)
     if task is not None:
         assert encoded[openpi.PROMPT] == task
-    assert codec.meta == needs_entry(Needs(observations=('hand', 'front')))
+    assert codec.meta() == needs_entry(Needs(observations=('hand', 'front')))
 
     episode_data = {name: DummySignal([100], [value]) for name, value in inputs.items() if name != keys.TASK}
     if task is not None:
@@ -113,3 +123,25 @@ def test_observation_spec_round_trip_preserves_training_and_inference_layouts(pr
 
 def test_each_preset_states_each_camera_that_its_encoding_reads():
     check_presets(codecs)
+
+
+@pytest.mark.parametrize('task', [True, False])
+def test_libero_local_inputs_preserve_the_encoder_with_or_without_a_task(raw_observation: dict, task: bool):
+    class Child(Processor):
+        def run(self, runtime: Runtime, capabilities: Capabilities):
+            obs = yield
+            yield Step({}, At(0), outputs=obs)
+
+    codec = codecs.libero_obs.instantiate()
+    if not task:
+        del raw_observation[keys.TASK]
+    with closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.ZERO)) as runtime:
+        with prepare(codec.run(runtime, Capabilities(frozenset(raw_observation)), Child())) as run:
+            assert run.signature is not None
+            selected = run.signature.resolve(raw_observation)
+            with pytest.raises(UnmetNeeds, match=keys.EE_POSE):
+                run.signature.resolve(raw_observation.keys() - {keys.EE_POSE})
+            assert selected == raw_observation.keys() - {keys.JOINTS}
+            step = run.send({k: raw_observation[k] for k in selected})
+            np.testing.assert_equal(step.outputs, codec.encode(raw_observation))
+    assert codec.meta() == needs_entry(Needs(observations=(keys.WRIST_IMAGE, keys.EXTERIOR_IMAGE)))

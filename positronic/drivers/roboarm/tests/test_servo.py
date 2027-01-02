@@ -43,7 +43,7 @@ ARM = """
 """
 REACH = Reach(center=np.array([0.0, 0.0, 0.1]), radius_m=0.5, wrist_offset=np.array([0, 0, 0.1]))
 TICK_S = 0.01
-STALL_AFTER_S = 0.04  # a tick later than this is a stall; a step covers one tick at most
+STALL_AFTER_S = 0.04  # a tick later than this is a stall; a step covers one usual tick at most
 START = np.array([0.0, 0.3, 0.5, 0.8, 0.0, 0.0])  # the tool points down
 SPEED, ACCEL, JERK = np.pi, 12.0, 1000.0
 
@@ -291,12 +291,44 @@ def test_an_arm_that_starts_near_the_base_axis_reaches_targets_away_from_it():
         assert np.linalg.norm(servo.fk(outputs[-1].q).translation - target.translation) < 1e-3
 
 
-def test_past_a_reach_wider_than_the_arm_the_arm_keeps_the_grip_and_gives_up_the_point():
+def test_past_a_reach_wider_than_the_arm_the_arm_rests_near_the_nearest_point_that_it_passed():
     servo = _servo(reach=dataclasses.replace(REACH, radius_m=0.65))  # the arm stretches to 0.55 m
     target = geom.Transform3D(np.array([1.2, 0.0, 0.2]), servo.fk(START).rotation)
     outputs = _stream(servo, target, 3.0)
-    end = servo.fk(outputs[-1].q)
-    assert (end.rotation.inv * target.rotation).angle < np.radians(5.0)
+    gaps = [np.linalg.norm(servo.fk(o.q).translation - target.translation) for o in outputs]
+    assert np.max(np.abs(outputs[-1].dq)) < 1e-3
+    assert gaps[-1] < min(gaps) + 0.01
+
+
+@pytest.mark.parametrize('stream_goes_on', [True, False])
+@pytest.mark.parametrize('past_m', [0.002, 0.02, 0.1])
+def test_a_target_that_passes_the_reach_with_a_joint_at_its_limit_does_not_send_the_tool_away_from_it(
+    past_m: float, stream_goes_on: bool
+):
+    servo = _servo(joint_range=(3, -3.0, START[3]))
+    start = servo.fk(START)
+    tilted = start.rotation * geom.Rotation.from_rotvec(np.array([0.0, -0.6, 0.0]))  # joint 4 cannot tilt so far
+    wrist = start.translation - tilted.as_rotation_matrix @ REACH.wrist_offset - REACH.center
+    ray = wrist / np.linalg.norm(wrist)
+
+    def target(radius_m: float) -> geom.Transform3D:
+        wrist_at = REACH.center + radius_m * ray
+        return geom.Transform3D(wrist_at + tilted.as_rotation_matrix @ REACH.wrist_offset, tilted)
+
+    servo.start(START, 0.0)
+    now, gaps, limits = 0.0, [], []
+    radii = np.append(np.linspace(np.linalg.norm(wrist), REACH.radius_m - 0.001, 200), [REACH.radius_m - 0.001] * 100)
+    for i, radius_m in enumerate(np.append(radii, [REACH.radius_m + past_m] * 200)):
+        now += TICK_S
+        if stream_goes_on or i <= len(radii):  # a stream that stops sends one target past the reach
+            servo.aim(target(radius_m), now)
+        out = servo.step(now)
+        servo.record_sent(out.q, out, now)
+        gaps.append(np.linalg.norm(servo.fk(out.q).translation - target(REACH.radius_m).translation))
+        limits.append(out.limits)
+    assert limits[len(radii) - 1] & Limit.JOINT_LIMIT and not limits[len(radii) - 1] & Limit.OUT_OF_REACH
+    assert limits[len(radii)] & Limit.OUT_OF_REACH
+    assert max(gaps[len(radii) :]) < gaps[len(radii) - 1] + 0.005
 
 
 def test_the_target_of_an_ik_step_leads_the_ik_state_by_the_cap_at_most():
@@ -338,6 +370,57 @@ def test_a_late_tick_steps_one_tick_of_the_plan_on_at_its_speed():
     assert abs(out.elapsed - TICK_S) < 1e-12 and not out.stalled
     assert np.max(np.abs(out.q - moving.q)) <= SPEED * TICK_S + 1e-12
     assert np.max(np.abs(out.dq - moving.dq)) <= ACCEL * TICK_S + 1e-9, 'the plan did not go on at its speed'
+
+
+def _on_ticks(servo: Servo, target: geom.Transform3D, ticks: np.ndarray) -> list[ServoOutput]:
+    """Step ``servo`` from ``START`` toward ``target`` on ticks of the lengths ``ticks``, and return the outputs."""
+    servo.start(START, 0.0)
+    outputs = []
+    for now in np.cumsum(ticks):
+        servo.aim(target, now)
+        outputs.append(servo.step(now))
+        servo.record_sent(outputs[-1].q, outputs[-1], now)
+    return outputs
+
+
+@pytest.mark.parametrize('tick_s', [0.016, 0.025])
+def test_a_loop_that_is_slower_than_its_nominal_tick_moves_the_arm_in_real_time(tick_s: float):
+    slow, nominal = _servo(), _servo()
+    target = _moved(slow, (0.10, 0.08, -0.05))
+    _on_ticks(slow, _moved(slow, (0.0, 0.0, 0.0)), np.full(30, tick_s))  # the loop runs at its usual rate
+    seconds = 0.4  # the arm still moves
+    slow_q = _on_ticks(slow, target, np.full(round(seconds / tick_s), tick_s))[-1].q
+    nominal_q = _on_ticks(nominal, target, np.full(round(seconds / TICK_S), TICK_S))[-1].q
+    way = np.linalg.norm(nominal.fk(nominal_q).translation - nominal.fk(START).translation)
+    behind = np.linalg.norm(slow.fk(slow_q).translation - nominal.fk(nominal_q).translation)
+    assert behind < 0.05 * way
+
+
+@pytest.mark.parametrize('usual_s', [TICK_S, 0.016])
+@pytest.mark.parametrize('slow_ticks', [1, 2, 3])
+def test_a_step_after_slow_ticks_covers_one_usual_tick_within_the_motion_limits(usual_s: float, slow_ticks: int):
+    servo = _servo()
+    ticks = np.full(40, usual_s)
+    ticks[16 : 16 + slow_ticks] = 0.035
+    outputs = _on_ticks(servo, _moved(servo, (0.10, 0.08, -0.05)), ticks)
+    q = np.array([START] + [o.q for o in outputs])
+    speed = np.diff(q, axis=0)[15:] / usual_s
+    assert np.max(np.abs(speed[1])) > 0.5, 'the arm did not move at the slow ticks'
+    assert np.max(np.abs(speed)) <= SPEED + 1e-6
+    assert np.max(np.abs(np.diff(speed, axis=0))) <= ACCEL * usual_s + 1e-6
+
+
+@pytest.mark.parametrize('slow_s', [0.016, 0.025, 0.035])
+def test_a_loop_that_slows_down_while_the_arm_moves_keeps_the_acceleration_limit(slow_s: float):
+    servo = _servo()
+    fast = 15  # ticks: the arm moves at speed when the loop slows down
+    ticks = np.concatenate([np.full(fast, TICK_S), np.full(60, slow_s)])
+    outputs = _on_ticks(servo, _moved(servo, (0.10, 0.08, -0.05)), ticks)
+    q = np.array([START] + [o.q for o in outputs])
+    speed = np.diff(q, axis=0)[fast:] / slow_s
+    assert np.max(np.abs(speed[0])) > 0.1, 'the arm did not move when the loop slowed down'
+    assert np.max(np.abs(np.diff(speed, axis=0))) <= ACCEL * slow_s + 1e-6
+    assert outputs[-1].elapsed == pytest.approx(slow_s, rel=0.01), 'the servo does not move in real time again'
 
 
 def test_a_tick_later_than_the_stall_time_plans_one_tick_again_from_rest_at_the_joints_sent():

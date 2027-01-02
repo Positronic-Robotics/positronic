@@ -30,7 +30,8 @@ FAULT_COUNTS_SUFFIX = '.fault_counts'
 # The MOS and the rotor temperature in C of each motor of an arm, as ``MotorTemperatures`` gives them.
 MOTOR_TEMP_MOS_SUFFIX = '.motor_temp.mos'
 MOTOR_TEMP_ROTOR_SUFFIX = '.motor_temp.rotor'
-# The torque in Nm that the gripper motor of an arm reads, as ``State.gripper_effort`` gives it.
+# The effort that the gripper motor of an arm reads, as ``State.gripper_effort`` gives it: in Nm on a YAM, and in N
+# along the finger joint on a Trossen.
 GRIPPER_EFFORT_SUFFIX = '.gripper_effort'
 POSE_SUFFIX = '.pose'
 STATUS_SUFFIX = '.status'
@@ -63,6 +64,9 @@ TARGET_GRIP = 'target_grip'
 ROBOT_SETPOINT = 'robot_setpoint'
 GRIP_SUFFIX = '.grip'
 FROM_SERVO_SUFFIX = '.from_servo'
+# The share of the joint speed of its servo that the motors of an arm got with the setpoint. The arm sends it beside its
+# setpoint.
+SENT_SPEED_SHARE = f'{ROBOT_SETPOINT}.speed_share'
 
 
 def is_robot_command(name: str) -> bool:
@@ -137,6 +141,8 @@ JOINT_VEL = f'{ROBOT_STATE}{JOINT_VEL_SUFFIX}'
 EE_POSE = f'{ROBOT_STATE}{EE_POSE_SUFFIX}'
 EE_WRENCH = f'{ROBOT_STATE}{EE_WRENCH_SUFFIX}'
 ROBOT_STATUS = f'{ROBOT_STATE}{STATUS_SUFFIX}'
+# How many commands the other arm of a shared work space held an arm short of. The arm sends it beside its state.
+GUARD_OTHER_ARM_BINDINGS = f'{ROBOT_STATE}.guard.other_arm_bindings'
 GRIP = 'grip'
 # The embodiment an observation came from, so a multi-embodiment policy can tell which robot it is driving.
 DESCRIPTOR = 'descriptor'
@@ -155,6 +161,8 @@ HANDCAM_RIGHT_IMAGE = f'{IMAGE_PREFIX}handcam_right'
 # keys of the outputs of a camera.
 DEPTH = 'depth'
 RIGHT_VIEW = 'right'
+# The harness numbers camera deliveries before any image transform or encoding.
+DELIVERY = 'delivery'
 # The dataset stores the frame index of a video signal ``<name>`` as ``<name>.frames``, so no output takes this name.
 FRAMES_INDEX_SUFFIX = '.frames'
 # The prefix of the meta of a camera, which the episode statics hold under the key of the camera.
@@ -204,6 +212,15 @@ def camera_of(name: str) -> str | None:
         return name
     camera, _, output = name.rpartition('.')
     return camera if is_camera(camera) and _is_output_name(output) else None
+
+
+def camera_delivery(image: str) -> str:
+    """The delivery number of the message that supplied this image, including an independently read output."""
+    camera = camera_of(image)
+    if camera is None:
+        raise ValueError(f'Touch needs a camera or a camera output, got {image!r}')
+    output = DELIVERY if camera == image else f'{DELIVERY}_{image.rpartition(".")[2]}'
+    return camera_output(camera, output)
 
 
 def travels_on_ask(name: str) -> bool:

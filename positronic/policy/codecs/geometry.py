@@ -10,6 +10,7 @@ from positronic.dataset.transforms.episode import EpisodeTransform, map_signals
 from positronic.drivers.roboarm.ik import change_frame
 from positronic.drivers.roboarm.models import EEFrame, ee_frames_entry
 from positronic.policy import training
+from positronic.policy.base import Capabilities, Obs, Signature
 
 from .base import Codec, CommandsPathCodec
 
@@ -42,6 +43,10 @@ class ChangeEEFrame(CommandsPathCodec):
         self._frame = frame
         self._keys = tuple(keys)
 
+    @property
+    def _frames(self) -> dict[str, EEFrame]:
+        return dict.fromkeys(self._keys, self._frame)
+
     @classmethod
     def from_spec_args(cls, **args: Any) -> Self:
         # A wire spec carries the frame as ``site`` and, as ``transform``, the ``offset`` vector of ``EEFrame``.
@@ -51,8 +56,17 @@ class ChangeEEFrame(CommandsPathCodec):
     def _moved(self, data: Mapping[str, Any], transform: geom.Transform3D) -> dict[str, Any]:
         return {key: change_frame(data[key], transform) for key in self._keys if key in data}
 
-    def encode(self, data):
-        moved = self._moved(data, self._frame.offset) | super().encode(data)
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        if child is not None and (both := child.ee_frames.keys() & self._keys):
+            raise ValueError(f'Only one component in a sequence may convert the frame of {sorted(both)}')
+        return Signature.merge(parent, Signature(ee_frames=self._frames), child)
+
+    def encode(self, data: Obs) -> Obs:
+        moved = self._moved(data, self._frame.offset)
+        moved.update(super().encode(data))
         return {**data, **moved} if moved else data
 
     def _encode_command(self, values: Mapping[str, Any]) -> dict[str, Any]:
@@ -66,9 +80,8 @@ class ChangeEEFrame(CommandsPathCodec):
     def training_encoder(self) -> EpisodeTransform:
         return training.ChangeEEFrame(self._frame, self._keys)
 
-    @property
     def meta(self):
-        return ee_frames_entry(dict.fromkeys(self._keys, self._frame))
+        return ee_frames_entry(self._frames)
 
     def to_spec(self):
         # Lists, not tuples, so the spec is identical before and after a wire round-trip.
@@ -114,7 +127,13 @@ class ConvertPose(Codec):
         converted = pose * geom.Transform3D(rotation=self._rotation_offset)
         return converted.as_vector(self._output_rotation).astype(np.float32)
 
-    def encode(self, data: dict[str, Any]) -> dict[str, Any]:
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature.merge(parent, Signature(required=self._keys), child)
+
+    def encode(self, data: Obs) -> dict[str, Any]:
         return {**data, **{key: self._convert(data[key]) for key in self._keys}}
 
     def decode(self, data: Any) -> Any:

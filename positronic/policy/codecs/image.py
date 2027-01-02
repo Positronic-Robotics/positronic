@@ -1,8 +1,9 @@
 import os
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import astuple
 from enum import Enum
 from functools import partial
 from typing import Any, Self, TypeVar
@@ -15,9 +16,9 @@ from positronic_model_server.tree import map_leaves, update_at
 
 from positronic import telemetry, telemetry_keys
 from positronic.dataset.transforms import image
-from positronic.dataset.transforms.image import Resample, ResizeMode, fitted_size, zero_padded
+from positronic.dataset.transforms.image import CropBox, Resample, ResizeMode, fitted_size, zero_padded
 from positronic.gui.video_stream import AnnexBEncoder
-from positronic.policy.base import Obs, ProcessorRun
+from positronic.policy.base import Capabilities, Obs, Processor, ProcessorGenerator, Runtime, Signature, prepare, select
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_positive_int
 
@@ -84,6 +85,15 @@ def _image_paths(paths: list[list[str | int]]) -> tuple[tuple[str | int, ...], .
     return tuple(tuple(path) for path in paths)
 
 
+def _image_inputs(
+    parent: Capabilities, paths: Iterable[tuple[str | int, ...]] | None, child: Signature | None
+) -> Signature | None:
+    if paths is None:
+        return child
+    names = {path[0] for path in paths if path and isinstance(path[0], str)}
+    return Signature.merge(parent, Signature(required=names), child) if names else child
+
+
 class EncodeImages(Codec):
     """JPEG-encode uint8 RGB observations recursively, or restrict encoding to explicit paths.
 
@@ -141,7 +151,13 @@ class EncodeImages(Codec):
             return encode_jpeg(image, self._quality)
         return encode_jpeg(image, self._quality, opencv_jpeg)
 
-    def encode(self, data: dict) -> dict:
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return _image_inputs(parent, self._paths, child)
+
+    def encode(self, data: Obs) -> Obs:
         images: list[np.ndarray] = []
 
         def collect(value: np.ndarray) -> np.ndarray:
@@ -187,7 +203,13 @@ class EncodeVideo(Codec):
             raise ValueError(f'Video path {list(path)!r} selects no uint8 RGB image of shape (H, W, 3)')
         return b''.join(unit.data for unit in self._encoders[path].encode(value))
 
-    def encode(self, data: dict) -> dict:
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return _image_inputs(parent, self._encoders, child)
+
+    def encode(self, data: Obs) -> Obs:
         for path in self._encoders:
             data = update_at(data, path, partial(self._encode_image, path))
         return data
@@ -238,16 +260,18 @@ class TransformImages(Codec):
 
     ``BOUND`` only shrinks to fit. ``PAD`` fits and pads to the exact size, preserving aspect ratio.
     ``STRETCH`` resizes to the exact size, allowing distortion. Width, height and mode are required.
+    ``crop`` cuts each frame to its box before the resize.
     ``paths=None`` finds arrays automatically. Each explicit path must select an RGB image or a stack
     of equally sized frames in the input. All selections must be valid before resizing; use separate
     codecs when one transformation depends on another.
     Other values, field names and decoded results pass through unchanged. ``Resample.LINEAR`` publishes
-    version 2. Around a run, the codec checks the selections of each input, and transforms the images at the first
-    read of a field that holds one.
+    version 2, and ``crop`` publishes version 3. Around a run, the codec checks the selections of each input, and
+    transforms the images at the first read of a field that holds one.
     """
 
     WIRE_NAME = 'transform_images'
-    WIRE_VERSION = 2
+    WIRE_VERSION = 3
+    LINEAR_VERSION = 2
     BILINEAR_OR_AREA_VERSION = 1
 
     def __init__(
@@ -258,6 +282,7 @@ class TransformImages(Codec):
         mode: ResizeMode,
         resample: Resample = Resample.BILINEAR,
         paths: list[list[str | int]] | None = None,
+        crop: CropBox | None = None,
     ):
         check_positive_int(width, 'width')
         check_positive_int(height, 'height')
@@ -266,26 +291,34 @@ class TransformImages(Codec):
         self._mode = mode
         self._resample = resample
         self._paths = None if paths is None else _image_paths(paths)
+        self._crop = crop
 
     @classmethod
     def from_spec_args(cls, **args: Any) -> Self:
         args['resample'] = Resample(args.get('resample', Resample.BILINEAR.value))
         if 'mode' in args:
             args['mode'] = ResizeMode(args['mode'])
+        if 'crop' in args:
+            args['crop'] = CropBox(*args['crop'])
         return cls(**args)
 
     def transform_frame(self, frame: np.ndarray) -> np.ndarray:
-        """``frame`` as ``encode`` transforms it. A frame that the transform already made comes back as it is."""
+        """``frame`` as ``encode`` transforms it. With no crop, a frame that the transform already made comes back as
+        it is."""
+        if self._crop is not None:
+            frame = self._crop.crop(frame)
         return image.transform_frame(
             frame, width=self._width, height=self._height, mode=self._mode, resample=self._resample
         )
 
     def transform_frames(self, frames: Sequence[np.ndarray]) -> list[np.ndarray]:
         """Each frame as ``encode`` transforms it, in order. Large frames are transformed on parallel threads."""
-        pixels = sum(frame.shape[0] * frame.shape[1] for frame in frames if self._needs_resize(frame))
+        pixels = sum(frame.shape[0] * frame.shape[1] for frame in frames if self._changes_frame(frame))
         return _map_on_threads(self.transform_frame, frames, pixels)
 
-    def _needs_resize(self, frame: np.ndarray) -> bool:
+    def _changes_frame(self, frame: np.ndarray) -> bool:
+        if self._crop is not None:
+            return True
         height, width = frame.shape[:2]
         if self._mode is ResizeMode.BOUND:
             return height > self._height or width > self._width
@@ -337,6 +370,12 @@ class TransformImages(Codec):
 
         return self._map_images(data, replace)
 
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return parent
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature | None:
+        return _image_inputs(parent, self._paths, child)
+
     def encode(self, data):
         _, frames = self._collect_frames(data)
         return self._replace_frames(data, frames)
@@ -350,23 +389,26 @@ class TransformImages(Codec):
             fields = frozenset(path[0] for path in self._paths)
         return _TransformedOnRead(unchanged, fields, partial(self._replace_frames, data, frames))
 
-    def _wrap_run(self, inner: ProcessorRun[Obs, Any]) -> ProcessorRun[Obs, Any]:
-        """Send each input to ``inner`` as ``_encode_on_read`` gives it, and each step back as ``inner`` yields it."""
+    @telemetry.instrument(profile=telemetry.Level.STEP)
+    def run(
+        self, runtime: Runtime, capabilities: Capabilities, child: Processor[Obs, Any]
+    ) -> ProcessorGenerator[Obs, Any]:
+        """Defer resizing until the inner run reads an image, also when a worker does the read."""
         encode = telemetry.traced(
             telemetry_keys.SPAN_POLICY_ENCODE, telemetry.Level.STEP, **{telemetry_keys.ATTR_CODEC: type(self).__name__}
         )(self._encode_on_read)
-
-        @telemetry.traced(telemetry.component_name(self), telemetry.Level.STEP)
-        def send(obs: Obs) -> Any:
-            return inner.send(encode(dict(obs)))
-
-        obs = yield
-        while True:
-            try:
-                step = send(obs)
-            except StopIteration as end:
-                return end.value
-            obs = yield step
+        offered = self.capabilities(capabilities)
+        with prepare(child.run(runtime, offered)) as inner:
+            if inner.signature is not None:
+                inner.signature.resolve(offered.observations)
+            obs = yield self.signature(capabilities, inner.signature)
+            while True:
+                encoded = select(encode(dict(obs)), inner.signature)
+                try:
+                    step = inner.send(encoded)
+                except StopIteration as end:
+                    return end.value
+                obs = yield step
 
     def decode(self, data):
         return data
@@ -376,15 +418,22 @@ class TransformImages(Codec):
         raise NotImplementedError('Training recipes transform full-resolution signals with image.transform_frame')
 
     def to_spec(self):
+        if self._crop is not None:
+            version = self.WIRE_VERSION
+        elif self._resample is Resample.LINEAR:
+            version = self.LINEAR_VERSION
+        else:
+            version = self.BILINEAR_OR_AREA_VERSION
         return {
             NAME: self.WIRE_NAME,
-            VERSION: self.WIRE_VERSION if self._resample is Resample.LINEAR else self.BILINEAR_OR_AREA_VERSION,
+            VERSION: version,
             ARGS: {
                 'width': self._width,
                 'height': self._height,
                 'mode': self._mode.value,
                 'resample': self._resample.value,
                 'paths': None if self._paths is None else [list(path) for path in self._paths],
+                **({} if self._crop is None else {'crop': list(astuple(self._crop))}),
             },
         }
 
@@ -441,21 +490,27 @@ class EncodeDepth(Codec):
             check_positive_int(width, f'{field} width')
             check_positive_int(height, f'{field} height')
         self._depths = dict(depths)
+        self._inputs = tuple(key for key, _ in self._depths.values())
 
     @classmethod
     def from_spec_args(cls, **args: Any) -> Self:
         depths = args.pop('depths')
         return cls({field: (key, (width, height)) for field, (key, (width, height)) in depths.items()}, **args)
 
-    def encode(self, data: dict) -> dict:
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return Capabilities(frozenset(field for field, (key, _) in self._depths.items() if key in parent.observations))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(required=self._inputs)
+
+    def encode(self, data: Obs) -> dict:
         return {
             field: encode_png16(fitted_depth(np.asarray(data[key]), width, height), opencv_png16)
             for field, (key, (width, height)) in self._depths.items()
         }
 
-    @property
     def meta(self) -> dict:
-        return observations_entry(key for key, _ in self._depths.values())
+        return observations_entry(self._inputs)
 
     def to_spec(self) -> dict[str, Any]:
         depths = {field: [key, [width, height]] for field, (key, (width, height)) in self._depths.items()}

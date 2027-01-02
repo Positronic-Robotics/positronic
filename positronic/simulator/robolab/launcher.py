@@ -1,8 +1,8 @@
 """Launches the RoboLab env server as a subprocess and owns its lifetime.
 
 The server runs ``serve.py`` in the interpreter of the pinned RoboLab checkout, through ``uv run --project``. The
-positronic-free ``env_server`` package and the directory of the robot module are on its ``PYTHONPATH``; positronic
-is not importable there.
+positronic-free ``env_server`` package, the directory of the robot module and the shared arm modules of
+``drivers/roboarm/standalone`` are on its ``PYTHONPATH``; positronic is not importable there.
 """
 
 import argparse
@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import configuronic as cfn
+from positronic_model_server import termination
 
 from positronic.simulator.env_server.launcher import ensure_pinned_checkout, serve_subprocess, setup_lock, terminate
 from positronic.simulator.env_server.server import DEFAULT_JOIN_DEADLINE
@@ -31,6 +32,7 @@ _ENV_SCRIPT = Path(__file__).parent / 'serve.py'
 ROBOT_DIR = Path(__file__).parent
 ROBOT_ENVS = {keys.DROID: 'droid_env:DroidEnv', keys.YAM: 'yam_env:YamEnv', keys.YAM_ABC: 'yam_env:YamAbcEnv'}
 _ENV_SERVER_DIR = Path(__file__).parents[1] / 'env_server'
+_ARM_MODULES_DIR = Path(__file__).parents[2] / 'drivers' / 'roboarm' / 'standalone'
 
 _ROBOLAB_REPO = 'https://github.com/NVLabs/RoboLab.git'
 _ROBOLAB_COMMIT = 'dc3383888b7279b4256312268a35a5f9046c44d3'  # v0.3.3
@@ -151,7 +153,7 @@ def _spawn(
         '--headless',
     ]
     # Isaac Sim prompts for its EULA on stdin at first launch; the server is headless, so accept it here.
-    python_path = os.pathsep.join((str(_ENV_SERVER_DIR), str(env_dir)))
+    python_path = os.pathsep.join((str(_ENV_SERVER_DIR), str(env_dir), str(_ARM_MODULES_DIR)))
     return subprocess.Popen(command, env={**uv_env(src, stack), 'PYTHONPATH': python_path, 'OMNI_KIT_ACCEPT_EULA': 'Y'})
 
 
@@ -214,10 +216,11 @@ def main() -> None:
         parser.error('--robot-env and --robot-dir go together')
     env, env_dir = _env_and_dir(args.robot) if args.robot_env is None else (args.robot_env, args.robot_dir)
     proc = _spawn(args.host, args.port, env, env_dir, args.max_envs, args.join_deadline, tuple(args.task_lib))
-    try:
-        sys.exit(proc.wait())
-    finally:
-        terminate(proc)
+    with termination.sigterm_calls(sys.exit):
+        try:
+            sys.exit(proc.wait())
+        finally:
+            terminate(proc)
 
 
 if __name__ == '__main__':

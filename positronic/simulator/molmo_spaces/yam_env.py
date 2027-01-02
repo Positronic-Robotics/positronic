@@ -135,9 +135,13 @@ class MolmoSpacesYamEnv(env.MolmoSpacesEnv):
             if joints != len(yam_spec.ARM_JOINTS):
                 raise ValueError(f'the {side} arm has {joints} joints, not the {len(yam_spec.ARM_JOINTS)} of the YAM')
 
-    def reset(self, token: dict[str, Any], slots: int | None = None) -> dict[str, Any]:
+    def reset(self, token: dict[str, Any], draws: dict[int, Any], slots: int | None = None) -> dict[str, Any]:
         self._grips[:] = 0.0  # The grippers start open.
-        return super().reset(token, slots)
+        return super().reset(token, draws, slots)
+
+    def _motion_fault(self) -> str | None:
+        """None: the stops of the guard come from the FR3 rig, and no YAM rig stops are counted yet."""
+        return None
 
     def _robot_meta(self) -> dict[str, Any]:
         # The client holds the arm model, so the meta holds only where each arm stands.

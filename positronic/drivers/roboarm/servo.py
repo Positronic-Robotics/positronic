@@ -12,6 +12,8 @@ guards of the driver let through.
 
 import enum
 import logging
+import math
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -40,15 +42,14 @@ class Reach:
 @dataclass(frozen=True)
 class ServoModel:
     """What an arm adapter gives the servo. ``model`` has the arm joints only, in the order of the driver, each with the
-    range that the driver sends. A step covers the time since the joints sent, up to ``max_step_s``: a late tick does
-    not catch up. A tick later than ``stall_after_s`` is a stall: the arm held the joints sent, so the plan starts again
-    from rest there."""
+    range that the driver sends. ``tick_s`` is the shortest tick of the loop of the driver. A tick later than
+    ``stall_after_s`` is a stall: the arm held the joints sent, so the plan starts again from rest there."""
 
     model: mj.MjModel
     site: str
     motion: Motion
     reach: Reach
-    max_step_s: float
+    tick_s: float
     stall_after_s: float
 
     @property
@@ -68,9 +69,8 @@ class ServoTuning:
     point lies on the line to the wrist point of the streamed target. In the IK, a turn of 1 rad about the tool axis
     (the z axis of the site) weighs as ``turn_cost_m_per_rad`` m, and a tilt of the tool axis by 1 rad weighs as
     ``tilt_cost_m_per_rad`` m. So the IK gives up the turn about the tool axis first, then the tilt, then the point.
-    While the target lies past the reach, both weigh ``past_reach_rotation_scale`` times as much, so the arm keeps the
-    grip and gives up the point. The IK state moves a joint no faster than ``ik_speed_rad_s`` and keeps each joint
-    ``limit_margin_rad`` inside its range.
+    The IK state moves a joint no faster than ``ik_speed_rad_s`` and keeps each joint ``limit_margin_rad`` inside its
+    range.
     """
 
     lead_m: float = 0.02
@@ -78,7 +78,6 @@ class ServoTuning:
     hold_after_s: float = 0.3
     turn_cost_m_per_rad: float = 0.05
     tilt_cost_m_per_rad: float = 0.1
-    past_reach_rotation_scale: float = 10.0
     posture_cost: float = 1e-3
     limit_margin_rad: float = 0.05
     ik_speed_rad_s: float = 30.0
@@ -129,11 +128,13 @@ class Servo:
     _SOLVER = 'daqp'
     # A joint state part below this is zero: Ruckig finds no plan for some states of residues near 1e-14
     _TINY = 1e-9
+    # The usual tick is the median of this many ticks, so fewer than half of them can be slow without a longer step
+    _USUAL_TICK_OF = 15
 
-    def _turn_weights(self, scale: float) -> np.ndarray:
+    def _turn_weights(self) -> np.ndarray:
         """The IK weight of a turn about each axis of the site frame: x and y tilt the tool axis, z turns about it."""
         tuning = self.tuning
-        return scale * np.array([tuning.tilt_cost_m_per_rad, tuning.tilt_cost_m_per_rad, tuning.turn_cost_m_per_rad])
+        return np.array([tuning.tilt_cost_m_per_rad, tuning.tilt_cost_m_per_rad, tuning.turn_cost_m_per_rad])
 
     def __init__(self, arm: ServoModel, tuning: ServoTuning):
         self.arm, self.tuning = arm, tuning
@@ -141,7 +142,7 @@ class Servo:
         self._dofs = model.nv
         self._config = mink.Configuration(model)
         self._frame = mink.FrameTask(
-            arm.site, 'site', position_cost=1.0, orientation_cost=self._turn_weights(1.0), lm_damping=1.0
+            arm.site, 'site', position_cost=1.0, orientation_cost=self._turn_weights(), lm_damping=1.0
         )
         self._posture = mink.PostureTask(model, cost=tuning.posture_cost)
         names = [model.joint(i).name for i in range(model.njnt)]
@@ -151,7 +152,7 @@ class Servo:
         ]
         self._site = model.site(arm.site).id
         self._jacobian = np.empty((6, model.nv))
-        self._weights = np.concatenate([np.ones(3), self._turn_weights(1.0)])[:, None]
+        self._weights = np.concatenate([np.ones(3), self._turn_weights()])[:, None]
         self._otg = ruckig.Ruckig(self._dofs)
         self._input = ruckig.InputParameter(self._dofs)
         self._input.max_velocity = arm.motion.speed.tolist()
@@ -161,6 +162,8 @@ class Servo:
         self._input.target_acceleration = [0.0] * self._dofs
         self._trajectory = ruckig.Trajectory(self._dofs)
         self._sent: _Sent | None = None  # None until the servo starts
+        self._ticks = deque([arm.tick_s] * self._USUAL_TICK_OF, maxlen=self._USUAL_TICK_OF)  # the last ticks, in s
+        self._longest_step_s = arm.tick_s
         self._ik = np.zeros(self._dofs)
         self._target: geom.Transform3D | None = None  # None until the stream sends a target
         self._aimed_at = -np.inf  # when the stream last sent a target, new or repeated
@@ -174,6 +177,13 @@ class Servo:
         self._ik = q.copy()
         self._posture.set_target(q)
         self._target, self._aimed_at = None, -np.inf
+
+    @property
+    def speed(self) -> np.ndarray:
+        """The joint speed of the plan at the joints sent last, after the guards of the driver cut the step."""
+        if self._sent is None:
+            raise RuntimeError('the servo has not started')
+        return self._sent.dq
 
     def aim(self, target: geom.Transform3D, now: float) -> None:
         """Take a streamed target, in the arm-base frame."""
@@ -217,16 +227,13 @@ class Servo:
         local[3:] = config.data.site_xmat[self._site].reshape(3, 3).T @ self._jacobian[3:]
         return float(np.linalg.svd(self._weights * local, compute_uv=False)[-1])
 
-    def _ik_step(self, target: geom.Transform3D, dt: float, past_reach: bool) -> Limit:
+    def _ik_step(self, target: geom.Transform3D, dt: float) -> Limit:
         """Take one QP step of the IK state toward ``target``, and return the limits of the new IK state."""
         config = self._config
         config.update(self._ik)
         matrix = np.eye(4)
         matrix[:3, :3], matrix[:3, 3] = target.rotation.as_rotation_matrix, target.translation
         self._frame.set_target(mink.SE3.from_matrix(matrix))
-        self._frame.set_orientation_cost(
-            self._turn_weights(self.tuning.past_reach_rotation_scale if past_reach else 1.0)
-        )
         # The speed limit of the IK lets a joint in the limit margin step out of it in one step
         dt = max(dt, self.tuning.limit_margin_rad / self.tuning.ik_speed_rad_s)
         velocity = mink.solve_ik(
@@ -308,7 +315,9 @@ class Servo:
 
     def step(self, now: float, guard: Callable[[np.ndarray, np.ndarray], np.ndarray] | None = None) -> ServoOutput:
         """One tick: the joints to send now. ``guard`` takes the joints sent last and the joint goal, and gives the
-        goal that the guards of the driver let through."""
+        goal that the guards of the driver let through. The step covers the time since the joints sent, up to the usual
+        tick, the median of the last ticks. The driver sends at the end of a tick, so the step after a slow tick goes
+        out about one usual tick after the last send, and a step that caught up would pass the motion limits."""
         sent = self._sent
         if sent is None:
             raise RuntimeError('the servo has not started')
@@ -316,12 +325,12 @@ class Servo:
         if stalled:
             rest = np.zeros(self._dofs)
             sent = self._sent = _Sent(sent.q, rest, rest, sent.at)
-        dt = min(now - sent.at, self.arm.max_step_s)
+        dt = min(now - sent.at, self._longest_step_s)
         if self._target is None or now - self._aimed_at > self.tuning.hold_after_s:
             limits = Limit.HELD
         else:
             target, limits = self._clamped(self._target, self.fk(self._ik))
-            limits |= self._ik_step(target, dt, past_reach=bool(limits & Limit.OUT_OF_REACH))
+            limits |= self._ik_step(target, dt)
         goal = self._ik if guard is None else guard(sent.q, self._ik)
         q, dq, ddq = self._plan(sent, goal, dt) if dt > 0 else (sent.q, sent.dq, sent.ddq)
         return ServoOutput(q, dq, ddq, goal, limits, dt, stalled)
@@ -343,6 +352,21 @@ class Servo:
             speed, rest = dq, cut
         return np.where(rest, 0.0, speed), np.where(rest, 0.0, ddq)
 
+    def _next_longest_step_s(self, dq: np.ndarray) -> float:
+        """The longest step that keeps the acceleration limit after a step at the joint speeds ``dq``, up to the usual
+        tick.
+
+        In ticks of ``usual`` s, a step of ``u`` s of the plan at the speed v moves the arm at the speed v * u / usual.
+        When ``u`` grows to ``u2``, that speed changes by v * (u2 - u) / usual, and by the acceleration of the plan
+        times u2**2 / usual at most. The sum stays within the limit times ``usual`` for u2**2 + k * u2 <= usual**2 +
+        k * u, where k is v over the acceleration limit."""
+        usual = max(self.arm.tick_s, float(np.median(self._ticks)))
+        longest = self._longest_step_s
+        if usual <= longest:
+            return usual
+        k = float(np.max(np.abs(dq) / self.arm.motion.accel))
+        return min(usual, (math.sqrt(k**2 + 4 * (usual**2 + k * longest)) - k) / 2)
+
     def record_sent(self, q: np.ndarray, out: ServoOutput, now: float) -> None:
         """Keep the joints ``q`` that the arm was sent for ``out``; a joint that a guard of the driver changed goes on
         at the state that ``_state_at`` gives."""
@@ -351,4 +375,7 @@ class Servo:
         if sent is None:
             raise RuntimeError('the servo has not started')
         dq, ddq = self._state_at(sent, out.q, out.dq, out.ddq, q, out.elapsed)
+        if now > sent.at and not out.stalled:
+            self._ticks.append(now - sent.at)
+            self._longest_step_s = self._next_longest_step_s(dq)
         self._sent = _Sent(q.copy(), dq, ddq, now)

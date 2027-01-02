@@ -501,8 +501,11 @@ class ReferenceStream:
     def commit(self, q_sent: np.ndarray) -> None:
         self._stream.commit(q_sent)
 
+    def step_bounds(self, now: float) -> 'sk.StepBounds':
+        return self._stream.step_bounds(now)
+
     def tick(self, goal: np.ndarray, q_read: np.ndarray, now: float) -> Tick:
-        sent, bounds = np.array(self._stream.sent), self._stream.step_bounds(now)
+        sent, bounds = np.array(self._stream.sent), self.step_bounds(now)
         out = self._stream.step(goal, now)
         step = np.asarray(out.q) - sent
         if not np.any(step):

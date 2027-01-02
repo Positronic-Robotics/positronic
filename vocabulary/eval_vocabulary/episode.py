@@ -19,6 +19,9 @@ TERMINATED = 'eval.terminated'
 ENDED_BY = 'eval.ended_by'
 # The `PolicyEnd` of a trial that the policy ended. It is the policy's claim, not a verdict.
 POLICY_END = 'eval.policy_end'
+# The fault of a trial that ended because it could not go on, as the env or the harness names it. Absent for any other
+# trial.
+FAULT = 'eval.fault'
 # The instruction that the policy got, as it was at the end of the trial.
 TASK = 'task'
 # The signal of each instruction that the policy got: a sample at the first observation, and one at each change.
@@ -72,6 +75,34 @@ ABC_REWARD_SIGNAL = f'{ABC_TASK_EVAL_SIGNAL}.reward'
 # `MOLMO_REWARD_SIGNAL` is the task's own reward at that step, which MolmoSpaces defines per task.
 MOLMO_TASK_METRICS_SIGNAL = 'task_metrics'
 MOLMO_REWARD_SIGNAL = f'{MOLMO_TASK_METRICS_SIGNAL}.reward'
+
+# RoboDojo's process score at each step, from 0 to `ROBODOJO_PROCESS_SCORE_MAX`. RoboDojo scores a failed episode as
+# its last value over that maximum.
+ROBODOJO_PROCESS_SCORE_SIGNAL = 'process_score'
+ROBODOJO_PROCESS_SCORE_MAX = 100.0
+# RoboDojo's counters of the task's checks at each step, one signal per counter: `<ROBODOJO_CHECKS_SIGNAL>.<counter>`.
+ROBODOJO_CHECKS_SIGNAL = 'checks'
+# The pose of each object of a RoboDojo layout at each step, as one signal per object:
+# `<ROBODOJO_OBJECT_POSE_SIGNAL>.<object>`, the [x, y, z, qw, qx, qy, qz] of the object in the env frame.
+ROBODOJO_OBJECT_POSE_SIGNAL = 'object_pose'
+# The last gripper command of each RoboDojo arm at each step, 1 for open: `<ROBODOJO_COMMANDED_GRIP_SIGNAL>.<arm>`.
+ROBODOJO_COMMANDED_GRIP_SIGNAL = 'commanded_grip'
+# The `FAULT` of a RoboDojo trial whose layout RoboDojo finds unstable. RoboDojo's own eval leaves such a layout out of
+# its count.
+ROBODOJO_UNSTABLE_LAYOUT_FAULT = 'unstable_layout'
+# The layout set of a RoboDojo trial (0, 1 or 2) and the number of its layout in that set, in the trial's params and in
+# its episode's statics.
+ROBODOJO_LAYOUT_SET = 'robodojo.layout_set'
+ROBODOJO_LAYOUT = 'robodojo.layout'
+# The attempt of its layout that an episode starts with, from 1, in the trial's params and in its episode's statics. An
+# episode that runs a layout again counts on from `ROBODOJO_LAYOUT_ATTEMPTS` of the episode before it.
+ROBODOJO_LAYOUT_ATTEMPT = 'robodojo.layout_attempt'
+# The attempts of the layout of a trial up to the end of an episode. A reset that RoboDojo finds unstable uses one
+# attempt too, so an episode can use more than one.
+ROBODOJO_LAYOUT_ATTEMPTS = 'eval.layout_attempts'
+# The most attempts of a layout in one trial. An episode with `ROBODOJO_UNSTABLE_LAYOUT_FAULT` and fewer attempts is run
+# again. With this many, the trial has no score.
+ROBODOJO_MAX_LAYOUT_ATTEMPTS = 3
 
 
 class EndedBy(StrEnum):

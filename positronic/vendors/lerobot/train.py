@@ -74,7 +74,7 @@ class PositronicEnvConfig(EnvConfig):
 
 
 def build_env_config_from_codec(codec: Codec) -> PositronicEnvConfig:
-    inference_meta = codec.meta
+    inference_meta = codec.meta()
     training_meta = codec.training_encoder.meta
 
     fps = int(inference_meta.get('action_fps', 15))

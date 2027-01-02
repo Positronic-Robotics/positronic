@@ -14,12 +14,12 @@ from positronic.dataset import Time
 from positronic.dataset.episode import META_UID
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.utilities.migrate_remote import migrate_dataset
-from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD
+from positronic.drivers.recording import HARNESS_STEP, HARNESS_WALL, HARNESS_WORLD, REQUESTED_JOINTS
 from positronic.eval import keys as eval_keys
 from positronic.policy import PolicyEnd
 from positronic.policy.control import CONTROL_END, CONTROL_SOURCE, MIX, NO_SOURCE
-from positronic.policy.dagger import BASE, HOLD, MANAGER, Dagger
-from positronic.policy.keys import LICENSE, OUTPUT_PREFIX, POLICY_META, SERVER, TYPE
+from positronic.policy.dagger import BASE, MANAGER, Dagger
+from positronic.policy.keys import LICENSE, LOG_PREFIX, OUTPUT_PREFIX, POLICY_META, SERVER, TYPE
 from positronic.teleop import protocol
 from positronic.utils import flatten_dict
 
@@ -38,7 +38,8 @@ FINISHED = {
 }
 LABELS = [keys.TARGET_EE_POSE, keys.TARGET_GRIP]
 TRUTH = f'{keys.ROBOT_STATE}.truth'
-HELD = f'{OUTPUT_PREFIX}{MANAGER}.{HOLD}'
+HELD = f'{OUTPUT_PREFIX}{MANAGER}.{protocol.HOLD}'
+HOLD_STATE = f'{LOG_PREFIX}{MANAGER}.{protocol.HOLD}'
 
 
 def write_record(
@@ -51,6 +52,7 @@ def write_record(
     skip_grip: int | None = None,
     repeat_at: int | None = None,
     held: Collection[int] = (),
+    hold_state: Mapping[int, bool] | None = None,
 ) -> str:
     instructions = {0: 'lift'} if instructions is None else instructions
     with LocalDatasetWriter(root) as writer, writer.new_episode() as episode:
@@ -71,6 +73,8 @@ def write_record(
             episode.append(SOURCE, source, observed)
             if i in held:
                 episode.append(HELD, True, observed)
+            if hold_state is not None and i in hold_state:
+                episode.append(HOLD_STATE, hold_state[i], observed)
             episode.append(keys.TARGET_EE_POSE, np.array([10.0 + i]), Time(**{HARNESS_STEP: i, HARNESS_WORLD: ns + 1}))
             if i != skip_grip:
                 episode.append(keys.TARGET_GRIP, i / 10, Time(**{HARNESS_STEP: i, HARNESS_WORLD: ns + 2}))
@@ -100,6 +104,13 @@ def test_a_hold_step_of_the_manager_is_no_correction_and_ends_its_run(tmp_path: 
     ds = DaggerDataset(LocalDataset(tmp_path), [keys.JOINTS], LABELS, TERMS)
 
     assert [list(ep[keys.JOINTS].timestamps(HARNESS_STEP)) for ep in ds] == [[2], [4]]
+
+
+def test_a_hold_lasts_until_a_reply_resumes_the_correction(tmp_path: Path):
+    write_record(tmp_path, [MANAGER] * 8, hold_state={1: True, 4: False, 6: True}, repeat_at=4)
+    ds = DaggerDataset(LocalDataset(tmp_path), [keys.JOINTS], LABELS, TERMS)
+
+    assert [list(ep[keys.JOINTS].timestamps(HARNESS_STEP)) for ep in ds] == [[0], [4, 5]]
 
 
 def test_camera_and_labels_stay_on_their_steps_through_migration(tmp_path):
@@ -186,6 +197,16 @@ def test_a_missing_sample_cannot_take_a_label_or_frame_from_another_step(tmp_pat
     write_record(tmp_path, [BASE, MANAGER, MANAGER], **options)
     with pytest.raises(ValueError, match=match):
         _ = DaggerDataset(LocalDataset(tmp_path), observations, LABELS, TERMS)[0]
+
+
+@pytest.mark.parametrize('signal', [REQUESTED_JOINTS, keys.arm_signal(REQUESTED_JOINTS, 'left')])
+def test_the_reader_refuses_a_joint_report_as_an_observation_or_a_label(tmp_path: Path, signal: str) -> None:
+    write_record(tmp_path, [BASE, MANAGER])
+    records = LocalDataset(tmp_path)
+    with pytest.raises(ValueError, match=signal):
+        DaggerDataset(records, [keys.JOINTS, signal], LABELS, TERMS)
+    with pytest.raises(ValueError, match=signal):
+        DaggerDataset(records, [keys.JOINTS], [*LABELS, signal], TERMS)
 
 
 def test_an_observation_name_does_not_include_child_signals(tmp_path):

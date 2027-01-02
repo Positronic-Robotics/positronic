@@ -30,6 +30,7 @@ _TOKEN = {
     mapping.TOKEN_CAMERA_VIEW: mapping.CameraView.ZED_X.value,
     mapping.TOKEN_EPISODE_STEPS: 3540,
 }
+_DRAWS = {0: {mapping.DRAW_SEED: 0}}
 
 
 _SCENE = (
@@ -65,6 +66,7 @@ class _FakeScene:
         # How many builds raise as ABC's unseeded build-time draw raises when it cannot lay out a scene.
         self.failed_layouts = 0
         self.builds = 0
+        self.seeds: list[int | None] = []  # the seed of each reset
         # How many observations were rendered after a reset, as a moved camera needs.
         self.renders = 0
         # The gripper width ABC reports per arm, in i2rt's aperture (1 open).
@@ -74,6 +76,7 @@ class _FakeScene:
         pass
 
     def reset(self, seed: int | None = None, randomize: bool = True) -> tuple[dict[str, Any], dict[str, Any]]:
+        self.seeds.append(seed)
         return self._obs(), {}
 
     def get_obs(self) -> dict[str, Any]:
@@ -179,7 +182,7 @@ def _hold_both() -> dict[str, Any]:
 
 
 def test_a_reset_answers_one_slot_beside_the_scene_meta_and_the_control_period(env):
-    frame = env.reset(_TOKEN)
+    frame = env.reset(_TOKEN, _DRAWS)
 
     assert set(frame) == {protocol.SLOTS, protocol.FRAME_META, protocol.FRAME_ROBOT_META, protocol.FRAME_CONTROL_DT}
     (slot,) = frame[protocol.SLOTS]
@@ -187,7 +190,7 @@ def test_a_reset_answers_one_slot_beside_the_scene_meta_and_the_control_period(e
     assert frame[protocol.FRAME_META] == {mapping.META_TASK: _PROMPT}
     assert frame[protocol.FRAME_CONTROL_DT] == pytest.approx(_TIMESTEP * _DECIMATION)
     assert slot[protocol.FRAME_GOAL] == _PROMPT
-    assert env.reset(_TOKEN)[protocol.SLOTS][0][protocol.FRAME_GOAL] == _PROMPT
+    assert env.reset(_TOKEN, _DRAWS)[protocol.SLOTS][0][protocol.FRAME_GOAL] == _PROMPT
 
 
 def test_the_listing_states_each_tasks_prompt_as_its_instruction(env):
@@ -197,14 +200,14 @@ def test_the_listing_states_each_tasks_prompt_as_its_instruction(env):
 def test_a_reset_that_draws_another_prompt_reports_it_as_the_goal(env, scene):
     scene.prompt = 'put all red objects in the bin'
 
-    (slot,) = env.reset(_TOKEN)[protocol.SLOTS]
+    (slot,) = env.reset(_TOKEN, _DRAWS)[protocol.SLOTS]
 
     assert slot[protocol.FRAME_GOAL] == 'put all red objects in the bin'
 
 
 def test_the_d405_view_keeps_abcs_own_cameras(env, scene):
     stock = {name: (scene.model.cam_pos[c].copy(), scene.model.cam_quat[c].copy()) for name, c in _camera_ids(scene)}
-    env.reset({**_TOKEN, mapping.TOKEN_CAMERA_VIEW: mapping.CameraView.D405.value})
+    env.reset({**_TOKEN, mapping.TOKEN_CAMERA_VIEW: mapping.CameraView.D405.value}, _DRAWS)
 
     for name, c in _camera_ids(scene):
         np.testing.assert_array_equal(scene.model.cam_pos[c], stock[name][0])
@@ -214,7 +217,7 @@ def test_the_d405_view_keeps_abcs_own_cameras(env, scene):
 
 
 def test_the_zed_x_view_places_the_top_camera_from_the_arm_mounts_and_renders_the_frame_again(env, scene):
-    frame = env.reset(_TOKEN)
+    frame = env.reset(_TOKEN, _DRAWS)
 
     top = _zed_x_fit().top
     position, rotation, fovy = _camera(scene, 'top')
@@ -229,7 +232,7 @@ def test_the_zed_x_view_places_the_top_camera_from_the_arm_mounts_and_renders_th
 
 
 def test_each_mount_is_where_the_bundled_yam_model_stands_under_its_abc_arm(env):
-    mounts = env.reset(_TOKEN)[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
+    mounts = env.reset(_TOKEN, _DRAWS)[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
 
     # The fake scene's arm bases stand at y = +-0.3 on the world axes.
     for arm, y in (('left', 0.3), ('right', -0.3)):
@@ -242,7 +245,7 @@ def test_each_mount_carries_the_rotation_of_its_abc_arm_base(env, scene):
     quarter_turn = [np.cos(np.pi / 4), np.sin(np.pi / 4), 0.0, 0.0]
     scene.model.body_quat[scene.model.body('right_base').id] = quarter_turn
 
-    mounts = env.reset(_TOKEN)[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
+    mounts = env.reset(_TOKEN, _DRAWS)[protocol.FRAME_ROBOT_META][protocol.MOUNTS]
 
     base_body = geom.Transform3D(np.array([0.0, -0.3, 0.0]), geom.Rotation.from_quat(quarter_turn))
     bundled_base = base_body * geom.Transform3D(np.array(mapping.BUNDLED_YAM_BASE))
@@ -254,7 +257,7 @@ def test_the_zed_x_view_turns_each_wrist_camera_from_abcs_pose_and_keeps_it_on_i
     mujoco.mj_kinematics(scene.model, scene.data)
     mujoco.mj_camlight(scene.model, scene.data)
     stock = {arm: _camera(scene, arm) for arm in ('left', 'right')}
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
 
     for arm, wrist in _zed_x_fit().wrists.items():
         position, rotation, fovy = _camera(scene, arm)
@@ -272,12 +275,12 @@ def test_a_reset_refuses_a_scene_whose_control_period_is_not_the_one_the_eval_co
     scene._control_decimation = _DECIMATION + 1
 
     with pytest.raises(RuntimeError, match='steps every 0.036'):
-        env.reset(_TOKEN)
+        env.reset(_TOKEN, _DRAWS)
 
 
 def test_a_reset_refuses_an_unknown_camera_view(env):
     with pytest.raises(ValueError, match='is not a valid CameraView'):
-        env.reset({**_TOKEN, mapping.TOKEN_CAMERA_VIEW: 'brunello'})
+        env.reset({**_TOKEN, mapping.TOKEN_CAMERA_VIEW: 'brunello'}, _DRAWS)
 
 
 _EVER_SUCCESS, _EVER_FAILED = mapping.ABC_EVAL_EVER_SUCCESS, mapping.ABC_EVAL_EVER_FAILED
@@ -317,7 +320,7 @@ _EVER_SUCCESS, _EVER_FAILED = mapping.ABC_EVAL_EVER_SUCCESS, mapping.ABC_EVAL_EV
 def test_a_step_ends_the_trial_and_gives_its_verdict_as_abcs_own_eval_does(
     env, scene, task_eval: dict[str, bool], truncated: bool, done: bool, success: bool
 ):
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     scene.task_eval, scene.truncated = task_eval, truncated
 
     frame = env.step({0: _hold_both()})
@@ -336,7 +339,7 @@ def test_a_step_ends_the_trial_and_gives_its_verdict_as_abcs_own_eval_does(
 
 
 def test_the_env_is_built_for_the_task_so_abc_attaches_that_tasks_evaluator(env, scene):
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
 
     # Several tasks share one scene (`env_task`): ABC picks the evaluator and the prompt by the task name.
     assert scene.task == _TOKEN[mapping.TOKEN_TASK]
@@ -345,7 +348,7 @@ def test_the_env_is_built_for_the_task_so_abc_attaches_that_tasks_evaluator(env,
 def test_a_build_whose_unseeded_layout_fails_is_built_again(env, scene):
     scene.failed_layouts = 1
 
-    frame = env.reset(_TOKEN)
+    frame = env.reset(_TOKEN, _DRAWS)
 
     # The seeded reset draws the trial's scene, so the scene the failed build drew was never the trial's.
     assert (scene.builds, len(frame[protocol.SLOTS])) == (2, 1)
@@ -355,19 +358,26 @@ def test_a_build_that_keeps_failing_raises_after_a_bounded_number_of_tries(env, 
     scene.failed_layouts = 100
 
     with pytest.raises(RuntimeError, match='could not place'):
-        env.reset(_TOKEN)
+        env.reset(_TOKEN, _DRAWS)
     assert scene.builds < 100
 
 
 def test_abc_truncates_a_trial_at_the_steps_the_token_names(env, scene):
-    env.reset({**_TOKEN, mapping.TOKEN_EPISODE_STEPS: 50})
+    env.reset({**_TOKEN, mapping.TOKEN_EPISODE_STEPS: 50}, _DRAWS)
 
     assert scene.max_episode_steps == 50
 
 
+def test_the_draw_seeds_the_scene_that_the_token_built(env: Any, scene: _FakeScene):
+    for seed in (3, 4, None):
+        env.reset(_TOKEN, {0: {mapping.DRAW_SEED: seed}})
+
+    assert (scene.builds, scene.seeds) == (1, [3, 4, None])
+
+
 def test_a_token_with_other_episode_steps_builds_the_env_again(env, scene):
-    env.reset(_TOKEN)
-    env.reset({**_TOKEN, mapping.TOKEN_EPISODE_STEPS: 50})
+    env.reset(_TOKEN, _DRAWS)
+    env.reset({**_TOKEN, mapping.TOKEN_EPISODE_STEPS: 50}, _DRAWS)
 
     assert (scene.builds, scene.max_episode_steps) == (2, 50)
 
@@ -377,9 +387,9 @@ def test_a_scene_hook_changes_each_built_env_once_before_its_reset(env, scene):
     hooked_env = type(env)(lambda built: hooked.append((built, scene.builds)))
     scene.failed_layouts = 1
 
-    hooked_env.reset(_TOKEN)
-    hooked_env.reset({**_TOKEN, mapping.TOKEN_SEED: 3})
-    hooked_env.reset({**_TOKEN, mapping.TOKEN_EPISODE_STEPS: 50})
+    hooked_env.reset(_TOKEN, _DRAWS)
+    hooked_env.reset(_TOKEN, {0: {mapping.DRAW_SEED: 3}})
+    hooked_env.reset({**_TOKEN, mapping.TOKEN_EPISODE_STEPS: 50}, _DRAWS)
 
     # The failed build is not hooked; a reset of the built env is not hooked again; a new build is.
     assert hooked == [(scene, 2), (scene, 3)]
@@ -449,7 +459,7 @@ def test_a_scene_hook_without_a_python_file_is_refused(env):
 @pytest.mark.parametrize(('truncated', 'done'), [(False, False), (True, True)], ids=['running', 'at_the_horizon'])
 def test_a_task_without_an_evaluator_runs_to_abcs_horizon_and_never_succeeds(env, scene, truncated: bool, done: bool):
     scene.task_eval = None
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     scene.truncated = truncated
 
     (slot,) = env.step({0: _hold_both()})[protocol.SLOTS]
@@ -458,7 +468,7 @@ def test_a_task_without_an_evaluator_runs_to_abcs_horizon_and_never_succeeds(env
 
 
 def test_a_step_of_a_scored_task_that_reports_no_metrics_raises(env, scene):
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     scene.drops_step_metrics = True
 
     # Run to its horizon, it would record a failure that hides the broken evaluator.
@@ -467,7 +477,7 @@ def test_a_step_of_a_scored_task_that_reports_no_metrics_raises(env, scene):
 
 
 def test_a_count_task_is_decided_by_its_count_at_the_limit_and_not_by_an_earlier_right_count(env, scene):
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     adapter = AbcAdapter(CAMERAS)
     scene.task_eval = {_EVER_SUCCESS: True, _EVER_FAILED: False}
     assert adapter.terminal(protocol.slot_frame(env.step({0: _hold_both()}), 0)) is None
@@ -479,7 +489,7 @@ def test_a_count_task_is_decided_by_its_count_at_the_limit_and_not_by_an_earlier
 
 
 def test_a_step_of_a_scored_task_whose_metrics_carry_no_verdict_raises(env, scene):
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     scene.task_eval = {'num_bottles_in_bin': 0}
 
     # ABC's own eval reads the verdict by its key; a default would record a failure that hides the broken evaluator.
@@ -488,7 +498,7 @@ def test_a_step_of_a_scored_task_whose_metrics_carry_no_verdict_raises(env, scen
 
 
 def test_a_step_reports_the_prompt_the_task_moved_to_as_the_goal_once(env, scene):
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     scene.prompt = 'find the red mug'
 
     moved = protocol.slot_frame(env.step({0: _hold_both()}), 0)
@@ -499,7 +509,7 @@ def test_a_step_reports_the_prompt_the_task_moved_to_as_the_goal_once(env, scene
 
 
 def test_the_client_reads_the_envs_own_verdict_from_its_slot(env, scene):
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     scene.task_eval = {_EVER_SUCCESS: True}
 
     result = protocol.slot_frame(env.step({0: _hold_both()}), 0)
@@ -508,7 +518,7 @@ def test_the_client_reads_the_envs_own_verdict_from_its_slot(env, scene):
 
 
 def test_a_pose_out_of_reach_holds_that_arm_and_moves_the_other(env, scene):
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     action = _hold_both()
     far = np.concatenate([[10.0, 0.0, 0.0], np.eye(3).reshape(-1)])
     action[protocol.arm_channel(protocol.ROBOT_COMMAND, 'left')] = {
@@ -529,7 +539,7 @@ def test_a_pose_out_of_reach_holds_that_arm_and_moves_the_other(env, scene):
 
 
 def test_a_pose_in_reach_moves_the_arm_to_it(env, scene):
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     site = mujoco.mj_name2id(scene.model, mujoco.mjtObj.mjOBJ_SITE, mapping.CONTROL_SITE.format(arm='left'))
     scene.data.qpos[: mapping.ARM_JOINTS] = 0.3
     mujoco.mj_kinematics(scene.model, scene.data)
@@ -574,7 +584,7 @@ def _joint_delta(delta: np.ndarray) -> dict:
     ids=['nan', 'infinite', 'too_few_joints', 'delta_nan', 'delta_too_few_joints'],
 )
 def test_a_joint_command_that_is_no_finite_pose_of_the_arm_holds_that_arm(env, scene, command: dict):
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     scene.data.qpos[: mapping.ARM_JOINTS] = 0.25
     action = _left_command(command)
     target = np.full(mapping.ARM_JOINTS, 0.2)
@@ -591,7 +601,7 @@ def test_a_joint_command_that_is_no_finite_pose_of_the_arm_holds_that_arm(env, s
 
 
 def test_a_finite_joint_target_at_the_joint_limit_is_stepped(env, scene):
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     limit = np.full(mapping.ARM_JOINTS, 3.0)
 
     env.step({0: _left_command({protocol.COMMAND_TYPE: protocol.JOINT_POS, protocol.COMMAND_JOINT_POS: limit})})
@@ -600,9 +610,29 @@ def test_a_finite_joint_target_at_the_joint_limit_is_stepped(env, scene):
     np.testing.assert_allclose(left[: mapping.ARM_JOINTS], limit)
 
 
+def test_each_gripper_opens_in_proportion_to_its_grip_target(env: Any, scene: _FakeScene):
+    env.reset(_TOKEN, _DRAWS)
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+    hold = {protocol.COMMAND_TYPE: protocol.HOLD}
+
+    opened = []
+    for grip in sweep:
+        env.step({
+            0: {
+                protocol.arm_channel(channel, arm): value
+                for arm in mapping.ARMS
+                for channel, value in ((protocol.ROBOT_COMMAND, hold), (protocol.TARGET_GRIP, float(grip)))
+            }
+        })
+        opened.append([hand[-1] for hand in np.split(scene.actions[-1], len(mapping.ARMS))])
+
+    np.testing.assert_allclose(opened, np.stack([1.0 - sweep] * len(mapping.ARMS), axis=1), rtol=0, atol=1e-6)
+
+
 def test_a_grip_target_that_is_not_finite_holds_the_grippers_measured_width(env, scene):
     scene.apertures = {'left': 0.6, 'right': 0.1}
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
 
     env.step({0: _left_command({protocol.COMMAND_TYPE: protocol.HOLD}, grip=np.nan)})
 
@@ -614,7 +644,7 @@ def test_a_grip_target_that_is_not_finite_holds_the_grippers_measured_width(env,
 def test_a_step_preserves_native_reward_terminated_and_truncated_separately_from_verdict(
     env: Any, scene: _FakeScene
 ) -> None:
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     scene.reward = 0.75
     scene.terminated = True
     scene.truncated = False
@@ -635,7 +665,7 @@ def test_a_step_preserves_native_reward_terminated_and_truncated_separately_from
 def test_a_step_keeps_the_task_evaluators_own_reward_separate_from_native_step_reward(
     env: Any, scene: _FakeScene
 ) -> None:
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     scene.reward = 0.25
     scene.terminated = False
     scene.truncated = True
@@ -657,7 +687,7 @@ def test_an_unscored_task_records_native_step_signals_without_synthesizing_task_
     env: Any, scene: _FakeScene
 ) -> None:
     scene.task_eval = None
-    env.reset(_TOKEN)
+    env.reset(_TOKEN, _DRAWS)
     scene.reward = -0.1
     scene.terminated = False
     scene.truncated = True

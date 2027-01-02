@@ -26,9 +26,10 @@ import numpy as np
 from pimm.logging import LogEvery
 from pimm.time import SystemClock
 from positronic.drivers import vendor_import
-from positronic.teleop.leader import LeaderReading
+from positronic.teleop.leader import DEFAULT_REST_CHECK, LeaderReading, RestCheck, RestOutcome, travel_to_rest
 
 from ..guard import clip_to_range
+from ..models import TROSSEN_REST_JOINTS
 from ..motion import quintic_time
 from .pace import MIN_MOVE_TIME_S
 
@@ -80,8 +81,8 @@ def _connect(ip: IPv4Address) -> trossen_arm.TrossenArmDriver:
 class TrossenLeader:
     """One WidowX AI arm that a person moves by hand, as a ``LeaderArm``.
 
-    The context opens the controller and frees the arm. Its exit sets the arm idle, where the arm falls unless it
-    rests, and closes the controller.
+    The context opens the controller and frees the arm. Its exit drives the arm to rest, then sets it idle and closes
+    the controller. The controller holds the arm only at rest, so an idle arm anywhere else falls.
     """
 
     joint_count = _ARM_JOINTS
@@ -93,6 +94,7 @@ class TrossenLeader:
         gripper_friction_constant: float | None = None,
         connect: Callable[[IPv4Address], trossen_arm.TrossenArmDriver] = _connect,
         hz: float = _HZ,
+        rest_check: RestCheck = DEFAULT_REST_CHECK,
     ):
         """
         :param ip: Address of the controller of the leader arm.
@@ -100,11 +102,13 @@ class TrossenLeader:
             cancels. None keeps the value of the arm. Too large, and the trigger moves by itself.
         :param connect: ``ip -> TrossenArmDriver`` factory. A test injects its own.
         :param hz: The read rate.
+        :param rest_check: How the arm checks its travel to rest.
         """
         self._ip = ip
         self._friction = gripper_friction_constant
         self._connect = connect
         self._period_s = 1.0 / hz
+        self._rest_check = rest_check
         self._reading: LeaderReading | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -133,6 +137,8 @@ class TrossenLeader:
         self._asked = joints
 
     def __enter__(self) -> 'TrossenLeader':
+        # A new connection starts free, with no target of an earlier one
+        self._asked, self._applied, self._travel_ends, self._failed_at = None, None, -math.inf, None
         with contextlib.ExitStack() as exits:
             driver = exits.enter_context(self._opened())
             limit = driver.get_joint_limits()[_GRIPPER_JOINT]
@@ -147,11 +153,22 @@ class TrossenLeader:
             )
             self._thread.start()
             exits.callback(self._join)
+            exits.callback(self.rest)
             self._exits = exits.pop_all()
         return self
 
     def __exit__(self, *exc: object) -> None:
         self._exits.close()
+
+    def travel_started(self) -> bool:
+        return self._applied is self._asked
+
+    def travel_ends(self) -> float:
+        return self._travel_ends
+
+    def rest(self) -> RestOutcome:
+        """Drive the arm to rest, and wait for it (`travel_to_rest`)."""
+        return travel_to_rest(self, f'The leader at {self._ip}', TROSSEN_REST_JOINTS, self._rest_check, self._period_s)
 
     def _join(self) -> None:
         self._stop.set()

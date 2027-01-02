@@ -21,8 +21,10 @@ box (the env server bootstraps the Isaac Lab stack via ``uv run --project`` on t
 """
 
 import argparse
+import sys
 
 import numpy as np
+from positronic_model_server import termination
 
 from positronic.cfg.eval import spec
 from positronic.eval import keys as eval_keys
@@ -136,6 +138,7 @@ def run_replay(fixture_path: str, *, task: str) -> float:
     return successes / len(episodes)
 
 
+@termination.sigterm_calls(sys.exit)
 def main() -> None:
     parser = argparse.ArgumentParser(description='Replay RoboLab demos through the env server over the socket.')
     parser.add_argument('--fixture', required=True, help='the .npz fixture from make_fixture.py')

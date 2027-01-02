@@ -22,6 +22,7 @@ from positronic.policy import keys as policy_keys
 from positronic.policy.codecs import ACTION, EncodeVideo
 from positronic.policy.executor import Executor, WaitStatus
 from positronic.policy.remote import RemotePolicy
+from positronic.policy.tests.fakes import start_policy
 from positronic.vendors import dream
 from positronic.vendors.dream import codecs, server
 from positronic.vendors.dream.limits import ChunkLimits, YamChunkLimiter
@@ -517,7 +518,9 @@ def _send_until_uploaded(run, video: _UploadLog, sample: dict, index: int) -> li
         time.sleep(1 / dream.FPS)
 
 
-def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(start_server, model, gateway, tmp_path):
+def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(
+    start_server, model, gateway, tmp_path, statics
+):
     predicting, release = threading.Event(), threading.Event()
     observations = []
 
@@ -535,8 +538,8 @@ def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(s
     wire, address = served.ws()
     clock = [0]
     runtime = Executor(lambda: clock[0], simulated=False, charge=InferenceCharge.WALL)
-    run = runtime.start(RemotePolicy(wire.NAME, address))
-    session_id = runtime.metadata_snapshot()[policy_keys.SESSION_ID]
+    run = start_policy(runtime, RemotePolicy(wire.NAME, address), offered=(*_sample(0), keys.TASK))
+    session_id = statics[policy_keys.SESSION_ID]
     cameras = (keys.EXTERIOR_IMAGE, keys.WRIST_LEFT_IMAGE, keys.WRIST_RIGHT_IMAGE)
     commands = []
     try:
@@ -584,7 +587,9 @@ def test_periodic_camera_history_and_commands_round_trip_through_the_dream_sdk(s
 
 
 @pytest.mark.parametrize('missed_sample', [None, 5])
-def test_video_keeps_arriving_while_dream_predicts_and_a_replan_discards_the_stale_chunk(start_server, missed_sample):
+def test_video_keeps_arriving_while_dream_predicts_and_a_replan_discards_the_stale_chunk(
+    start_server, missed_sample, statics
+):
     started, release = threading.Event(), threading.Event()
     requests = []
 
@@ -603,8 +608,8 @@ def test_video_keeps_arriving_while_dream_predicts_and_a_replan_discards_the_sta
     wire, address = served.ws()
     clock = [0]
     runtime = Executor(lambda: clock[0], simulated=False, charge=InferenceCharge.WALL)
-    run = runtime.start(RemotePolicy(wire.NAME, address))
-    session_id = runtime.metadata_snapshot()[policy_keys.SESSION_ID]
+    run = start_policy(runtime, RemotePolicy(wire.NAME, address), offered=(*_sample(0), policy_keys.REPLAN_NOW))
+    session_id = statics[policy_keys.SESSION_ID]
     try:
         for index in range(13):
             if index == missed_sample:
@@ -674,7 +679,7 @@ def test_another_session_can_upload_while_a_closing_session_finishes_its_predict
     predictor.end_session.assert_any_call(first.session_id)
 
 
-@pytest.mark.parametrize('charge', [InferenceCharge.NONE, InferenceCharge.SERVER])
+@pytest.mark.parametrize('charge', [InferenceCharge.ZERO, InferenceCharge.SERVER])
 def test_simulation_holds_until_dream_answers_without_another_camera_sample(start_server, charge):
     started, release = threading.Event(), threading.Event()
 
@@ -688,20 +693,22 @@ def test_simulation_holds_until_dream_answers_without_another_camera_sample(star
     wire, address = start_server(server.DreamVideoModel(predictor), server.pipeline).ws()
     clock = [0]
     runtime = Executor(lambda: clock[0], simulated=True, charge=charge)
-    run = runtime.start(RemotePolicy(wire.NAME, address))
+    run = start_policy(runtime, RemotePolicy(wire.NAME, address), offered=_sample(0))
     try:
-        assert not run.send(_sample(0)).commands
+        step = run.send(_sample(0))
+        assert not step.commands
         assert started.wait(5)
         assert runtime.wait(timeout_sec=0.15).status is WaitStatus.TIMED_OUT
         release.set()
-        status = runtime.wait(timeout_sec=5).status
+        result = runtime.wait(timeout_sec=5)
         if charge is InferenceCharge.SERVER:
-            assert status is WaitStatus.CAN_ADVANCE
+            assert result.status is WaitStatus.CAN_ADVANCE
             clock[0] = 100_000_000
             assert not run.send(_sample(0)).commands
             clock[0] = 1_000_000_000
         else:
-            assert status is WaitStatus.ANSWERS_READY
+            assert result.status is WaitStatus.ANSWERS_READY
+            assert result.wakes(step.wake)
         actions = run.send(_sample(0)).commands
         assert keys.arm_channel(keys.ROBOT_COMMAND, keys.LEFT_ARM) in actions
     finally:
@@ -710,7 +717,7 @@ def test_simulation_holds_until_dream_answers_without_another_camera_sample(star
         runtime.close()
 
 
-@pytest.mark.parametrize('charge', [InferenceCharge.NONE, InferenceCharge.SERVER])
+@pytest.mark.parametrize('charge', [InferenceCharge.ZERO, InferenceCharge.SERVER])
 def test_the_arm_plays_each_chunk_on_time_with_no_stop_between_chunks(charge):
     latency_ns, period_ns = 950_000_000, round(1e9 / dream.FPS)
     obs = _sample(0)
@@ -730,7 +737,7 @@ def test_the_arm_plays_each_chunk_on_time_with_no_stop_between_chunks(charge):
                 chunk[0][dream.PREDICTION_SECONDS] = latency_ns / 1e9
             return None
 
-        run = runtime.start(server.pipeline.instantiate().local, upload)
+        run = start_policy(runtime, server.pipeline.instantiate().local, upload, offered=obs)
         played = []
         try:
             for tick in range(600):

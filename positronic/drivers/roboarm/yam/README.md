@@ -1,4 +1,4 @@
-# YAM: the joint motion limits, the stream and the obstacles
+# YAM: the joint motion limits, the stream, the obstacles and the other arm
 
 `Motion` (`roboarm/motion.py`) sets the speed, acceleration and jerk limit of each joint of a YAM arm, on each streamed
 target. `StreamTuning` (`stream.py`) sets how a streamed target moves the arm within those limits. `Obstacles`
@@ -37,6 +37,15 @@ move, a hold or a park. So a run can switch the input between episodes, and each
 setpoint of the driver says whether the servo sent its joints. So an episode records the path of each stream in the
 `from_servo` signal of the setpoint of each arm, such as `robot_setpoint.from_servo`.
 
+The `servo_speed_share` input, from 0 to 1, sets how much of the joint speed of the servo each motor gets with its
+target. At 0, the default, each motor gets the speed 0, so its damping brakes each move, and a moving joint trails its
+target by about kd / kp seconds: 0.06 s on joints 1 to 3 and 0.15 s on joints 4 to 6 with the gains of i2rt. At 1, the
+damping acts on the speed error alone. When the driver sends no servo step for 40 ms, the control thread of i2rt goes
+back to the speed 0. The sim chain of i2rt takes no speed. The port `sent_speed_share` gives the share that the motors
+got. It sends the share when it changes. Each episode records the share at its start and each change, as
+`robot_setpoint.speed_share`, or as `robot_setpoint.{side}.speed_share` for an arm of a pair. No real arm has run a
+share above 0.
+
 ## Obstacle settings
 
 | Setting | Default | What it does |
@@ -68,7 +77,9 @@ the same capsules.
 `YAM_WRIST_CAMERA_BRACKET` in `positronic/cfg/hardware/roboarm/__init__.py`. The camera is on the -x side of the
 gripper housing, behind the fingers. The capsules come from recorded views, to about 10 mm. They keep clear of the
 base and of links 1 and 2 only, because the capsules of links 3 and 4 overlap them in poses that the arm takes.
-`yam_bimanual_yambox_d405` has no attachments: nobody measured its D405 mount, so nothing keeps that camera clear.
+`yam_bimanual_yambox_d405` gives each arm its D405 wrist camera and the bracket in three capsules, at the pose of the CAD
+model of the bracket: `YAM_D405_WRIST_CAMERA`, `YAM_D405_WRIST_CAMERA_BRACKET` and
+`YAM_D405_WRIST_CAMERA_BRACKET_BASE` in the same file. They keep clear of the same links.
 
 The obstacles apply to each command to the chain: Cartesian and joint targets, policies and teleop, the park, the
 start move and blocking moves. A streamed target inside an obstacle stops the arm at the obstacle. A blocking move
@@ -78,9 +89,54 @@ back keeps the limit, unless only a sharper stop keeps the arm clear.
 
 A streamed step keeps clear with the `GuardedStream` of `shared-kinematics`, and the servo with the same rule: a step
 that an obstacle cuts slides along the obstacle, with each joint within its own speed and acceleration limit over the
-time that the step counts: one control tick at most, for a streamed step and for a step of the servo.
+time that the step counts. A streamed step counts one control tick of 10 ms at most. A step of the servo counts one
+usual tick at most: the median of the last 15 ticks, 10 ms or longer. So the servo moves in real time also in a loop that
+runs slower than 100 Hz, and one slow tick does not make a step longer. When the loop slows down while the arm moves,
+the step grows to the new usual tick no faster than the joint acceleration limits allow.
 The approach to an obstacle counts the same time. A blocking move, a hold and the park slide within the farthest joint
 of their step.
+
+## Two arms in one work space
+
+With a `SharedSpace`, an arm keeps each of its parts away from each part of the other arm. The parts of a hand are the
+gripper body, the fingers and the `attachments` on link 6, which carries the gripper. An attachment on another link
+counts as a part of that link.
+
+| Pair | Gap |
+|---|---|
+| a link and a link | 25 mm (`arm_gap_m`) |
+| a part of a hand and a link | 5 mm (`hand_gap_m`) |
+| a gripper body or an attachment on link 6, and one of the other arm | 5 mm (`hand_gap_m`) |
+| a finger and a part of the other hand | none |
+
+So the arms can hand over a small object, and nothing keeps a finger off the gripper body or the wrist camera of the
+other arm. The guard checks each step to the chain at the joints sent and at the joints read. A step that takes a pair
+apart is always free.
+
+The two drivers send each other their parts in each tick, from `pose` of each arm to `other_pose` of the other arm.
+`wire_embodiment` connects the two arms of an embodiment that have a `SharedSpace`. Exactly one of them has
+`goes_back=True`. The guard is off without a `SharedSpace`. `cfg.embodiment.yam_bimanual` gives one to each arm with
+`keep_arms_apart=True`: the right arm goes back.
+
+- **Each arm holds the other for 0.3 s.** The arm that goes back returns along its own path, 0.5 rad at most. It then
+  waits 1 s at most for the other arm to move on, and takes its command again. The path back goes through each check of
+  the arm. An arm that a check stops on the path ends the way back and waits there.
+- **A slide along the other arm that ends.** The target of the servo stands still, and so does the other arm. The arm
+  then slides along the other arm toward its target. Where the joints turn `slide_rad` (0.03 rad) and the arm comes no nearer, the
+  slide is over and the arm rests. It then takes only a free step, a step that brings it nearer to its target, or a step
+  that moves a pair nearer than its gap clearly apart. A new target or a move of the other arm ends the rest. An arm
+  that does not run on the servo does not rest this way.
+- **No new pose of the other arm for 60 ms.** The arm holds still, and goes on with the next pose. A blocking move waits
+  30 s for the first pose, then fails. An arm that parked and let go says so, and its last pose stands.
+- **The park of a shutdown.** It does not wait for a silent arm. It keeps clear of the last pose of that arm.
+- **A blocking move that the other arm holds.** It gets 10 s more than a free move, then answers `BOUNDED`.
+
+The port `other_arm_bindings` of an arm counts the commands that the other arm held the arm short of, and each rest
+where a slide ended. A recording keeps the count as `robot_state.{side}.guard.other_arm_bindings`. The arm meta carries
+the gaps as `arm_gap` and `hand_gap`.
+
+A gap can be smaller than its value for a short time. The pose of the other arm is one tick old or more, so the gap loses
+the speed of approach times that age. At 0.5 m/s, a pose that is 10 ms old takes the whole 5 mm.
 
 ## Add or change a wall
 
@@ -103,3 +159,56 @@ the yambox eval, where the embodiment is `--eval.embodiment=@positronic.cfg.embo
 
 - `--eval.embodiment.obstacles.link_clearance_m=0.02` sets a setting.
 - `--eval.embodiment.obstacles.boxes.2.upper=[1.62,-0.805,1.0]` moves the top of the right wall, the third obstacle.
+
+## The sides of the workspace box
+
+The guard of an arm with a `box` keeps each command inside the sides of the box. `slide_along_sides` sets what a side
+does with a move toward it:
+
+| `slide_along_sides` | At a side |
+| --- | --- |
+| `False` (default) | The side stops or slows the whole move. A target far under the desk can also hold the motion along the desk. |
+| `True` | The side takes only the part of the move toward it. The gripper stops at the desk and goes on along it. |
+
+With `True`, a part nears a side at up to `slide_approach_per_s` times its distance to it: 4/s by default, against the
+2/s of an arm that does not slide. The command still stops at the desk, but the arm follows it late, so a higher rate
+takes the fingers to the desk sooner and touches it harder. In simulation, the arm passes the desk by 5 mm at 6/s.
+
+A streamed step that slides keeps each joint within its own speed and acceleration limit, except where a side or an
+obstacle stops the step. The arm also stays clear of the `obstacles`. On the servo, the gripper can leave the line of a
+target under the desk by some centimeters on the way, with each value.
+
+The arm refuses a box whose `side_rule` is `toward_part` while `slide_along_sides` is False.
+
+The guard also keeps the links, the gripper and the attachments of the arm clear of each other
+(`clip_self_collision`). Two such parts at the limit of their clearance stop the whole move, also a move along the own
+link. With `slide_along_own_links`, they take only the part of the move toward each other, so the arm goes on along its
+link or away from it. It is off by default, and it needs `slide_along_sides`.
+
+The follow of a Cartesian target holds two such parts at their limit as it holds a joint at the end of its range: the
+other joints take the hand on toward the target. A posture in which such parts are nearer than their limit is not an
+answer for a posture turn. Where the arm turns back and forth at such a limit and comes no nearer to a target that
+stands still, it rests until the target moves. The servo does not know these limits.
+
+The arm meta states `slide_along_sides` and `slide_along_own_links`, each False for an arm that runs no guard. With
+`slide_along_sides`, it also states `slide_approach_per_s`.
+
+## The range of joint 1
+
+`joint1_range` is the lowest and the highest angle of joint 1, the base joint, in radians. By default an arm has the
+range of the motor chain, -2.62 to 3.14 rad, so it can turn back past its own base. In a bimanual rig it can then touch
+the other arm, or a part that stands behind the bases. `yam_bimanual` takes one range for each arm. Toward the other
+arm, joint 1 of the left arm (+y) goes down and joint 1 of the right arm goes up. So this stops each arm 110 degrees
+toward the other one:
+
+```
+--eval.embodiment.joint1_range='{"left": [-1.92, 3.14], "right": [-2.62, 1.92]}'
+```
+
+Each target stops at the range: joint and Cartesian targets, policies and teleop, and blocking moves, which end
+`BOUNDED` there. The other joints of a joint target go on. An arm that starts past the range, for example after a person
+turned it by hand, comes back from where it is at the speed of its move. The driver refuses a range that leaves out the
+start pose or the parking pose, or that ends nearer to the parking pose than a park corrects joint 1 by. The range works with no `box`, and it looks at joint 1 only: it does not know where the
+other arm or an obstacle is.
+
+The arm meta states `joint1_range` where it is set.

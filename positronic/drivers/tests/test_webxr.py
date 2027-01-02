@@ -21,7 +21,7 @@ import time
 import types
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import aioice
 import aioice.ice
@@ -188,9 +188,10 @@ def test_the_headset_server_logs_through_the_process_handlers():
         assert root.handlers == handlers
 
 
-def test_the_phone_page_is_served_at_the_root():
+def test_the_phone_serves_the_page_and_touch_controls():
     with _served_webxr(Frontend.PHONE) as base:
-        assert httpx.get(base + '/', timeout=1.0).status_code == 200
+        for route in ('/', '/touch.js', '/touch.css', '/webrtc-video.js'):
+            assert httpx.get(base + route, timeout=1.0).status_code == 200
 
 
 @pytest.mark.parametrize(('preset', 'session'), [(cfg_webxr.oculus, 'immersive-ar'), (cfg_webxr.psvr2, 'immersive-vr')])
@@ -200,7 +201,7 @@ def test_the_headset_page_serves_the_session_mode_of_its_preset(preset, session)
         assert httpx.get(base + '/', timeout=1.0).status_code == 200
         script = httpx.get(base + '/session-mode.js', timeout=1.0)
         assert script.headers['content-type'].startswith('text/javascript')
-        assert script.text == f'export const SESSION_MODE = "{session}";\n'
+        assert script.text == f'export const SESSION_MODE = "{session}";\nexport const CONTROLLER_BUTTONS = 6;\n'
 
 
 @pytest.mark.parametrize('frontend', list(Frontend))
@@ -259,9 +260,37 @@ def test_the_page_input_emits_each_object_that_a_paired_page_posts_and_refuses_a
     assert [data for _, data in inputs.emitted] == [{'headset_camera': keys.WRIST_IMAGE}, {'x': 1}]
 
 
-def test_a_controller_message_parses_back_to_its_poses_and_buttons():
+@pytest.mark.parametrize('image', ['1', 1.5, -1, True])
+def test_a_touch_answer_needs_a_source_image_number(image: Any):
+    with pytest.raises(ValueError, match='A touch image must be'):
+        webxr.Touch('trial', 41, confirm_image=image)
+
+
+@pytest.mark.parametrize('views', [(1,) * 5, (True,) * 6, (-1,) * 6, (0.5,) * 6, ('1',) * 6])
+def test_a_page_needs_a_view_number_or_null_for_each_button(views: tuple[Any, ...]):
+    with pytest.raises(ValueError, match='view number'):
+        webxr.ControllerButtons((0.0,) * 6, (0,) * 6, press_views=views)
+
+
+@pytest.mark.parametrize('durations', [(0,) * 5, (0,) * 7, (0,) * 5 + (-1,), (0,) * 5 + (True,), (0,) * 5 + (1.5,)])
+def test_each_button_needs_a_nonnegative_duration_in_whole_milliseconds(durations: tuple[Any, ...]):
+    with pytest.raises(ValueError, match='duration'):
+        webxr.ControllerButtons((0.0,) * 6, (0,) * 6, held_ms=durations)
+
+
+def test_a_controller_message_keeps_the_view_shown_at_each_last_press():
+    sent = webxr.ControllerButtons(
+        (0.0,) * 6, (0, 0, 0, 2, 0, 1), press_views=(None, None, None, 9, None, 7), held_ms=(0, 0, 0, 100, 0, 440)
+    )
+    message = webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: sent})
+    _, buttons = webxr.parse_controller_message(json.loads(json.dumps(message)))
+    assert buttons[webxr.RIGHT] == sent
+
+
+@pytest.mark.parametrize('touch', [None, webxr.Touch('trial', 41, 20, 30), webxr.Touch('trial', None)])
+def test_a_controller_message_parses_back_to_its_poses_and_buttons(touch: webxr.Touch | None):
     pose = Transform3D(np.array([0.1, 1.0, -0.3]), Rotation.from_quat([0.0, 1.0, 0.0, 0.0]))
-    sent = webxr.ControllerButtons((0.5, 0.0, 1.0, 0.0, 1.0, 0.0), (0, 0, 3, 0, 7, 1), losses=2)
+    sent = webxr.ControllerButtons((0.5, 0.0, 1.0, 0.0, 1.0, 0.0), (0, 0, 3, 0, 7, 1), losses=2, touch=touch)
     message = webxr.controller_message({webxr.RIGHT: pose}, {webxr.RIGHT: sent})
     positions, buttons = webxr.parse_controller_message(json.loads(json.dumps(message)))
     assert positions[webxr.LEFT] is None and buttons[webxr.LEFT] is None
@@ -324,6 +353,46 @@ def _sample(x: float, sent_ms: float | None = None) -> str:
     """A page message of a right controller at ``x`` along x of the headset, sent at ``sent_ms``, or now."""
     pose = {webxr.RIGHT: Transform3D([x, 0, 0])}
     return json.dumps(webxr.controller_message(pose, {webxr.RIGHT: RELEASED}, sent_ms))
+
+
+@pytest.mark.parametrize('failed_signal', [False, True])
+def test_one_phone_controls_until_it_disconnects_and_sends_a_release(
+    world: pimm.World, monkeypatch: pytest.MonkeyPatch, failed_signal: bool
+):
+    if failed_signal:
+
+        async def failed_send(*args: object, **kwargs: object) -> None:
+            raise OSError('phone left while sending the ICE servers')
+
+        monkeypatch.setattr(webxr.WebSocket, 'send_json', failed_send)
+
+    served = WebXR(port=0, frontend=Frontend.PHONE, use_https=False, pairing_key=_KEY)
+    positions, buttons = RecordingEmitter(), RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(buttons, clock=world.clock)
+    with _served_webxr(webxr=served) as base:
+        url = base.replace('http', 'ws') + webxr.CONTROLLER_PATH + _PAIRED
+        with ws_client.connect(url) as first:
+            first.send(_sample(1.0))
+            with ws_client.connect(url) as second, pytest.raises(ws_exceptions.ConnectionClosed) as closed:
+                second.recv(timeout=5)
+            assert closed.value.rcvd is not None and closed.value.rcvd.code == webxr.PHONE_BUSY_CODE
+            first.send(_sample(2.0))
+        deadline = time.monotonic() + 5
+        while len(buttons.emitted) < 3:
+            assert time.monotonic() < deadline, 'the disconnected phone did not release control'
+            time.sleep(0.01)
+        with ws_client.connect(url) as replacement:
+            replacement.send(_sample(3.0))
+    assert [None if (pose := v[webxr.RIGHT]) is None else pose.translation[0] for _, v in positions.emitted] == [
+        1.0,
+        2.0,
+        None,
+        3.0,
+        None,
+    ]
+    assert buttons.emitted[2][1][webxr.RIGHT] is None
+    assert buttons.emitted[3][1][webxr.RIGHT].losses == 1
 
 
 def _assert_closed_as_not_paired(url: str) -> None:
@@ -984,7 +1053,8 @@ def test_a_press_at_the_end_of_a_long_connection_counts_while_the_page_clock_run
     seen = []
     for count, sent_ms, received_ms in zip(counts, sent, received, strict=True):
         state = webxr.ControllerButtons((0.0,) * 6, (0, 0, 0, 0, count, 0))
-        right = presses.counted({webxr.RIGHT: state}, sent_ms, received_ms)[webxr.RIGHT]
+        counted, _ = presses.counted({webxr.RIGHT: state}, sent_ms, received_ms)
+        right = counted[webxr.RIGHT]
         assert right is not None
         seen.append(right.presses[4])
     assert seen == counts
@@ -1038,6 +1108,32 @@ class _ManualClock:
 
     def __call__(self) -> float:
         return self.now
+
+
+@pytest.mark.parametrize('socket_path', [True, False], ids=['socket', 'channel'])
+def test_a_stale_touch_stream_loses_tracking_once_and_discards_the_press_during_the_delay(
+    world: pimm.World, socket_path: bool
+):
+    served = WebXR(port=0, frontend=Frontend.PHONE, stale_limit=0.05)
+    positions, buttons = RecordingEmitter(), RecordingEmitter()
+    served.controller_positions._bind(positions, clock=world.clock)
+    served.buttons._bind(buttons, clock=world.clock)
+    clock = _ManualClock()
+    stream = webxr._ControllerStream(served, clock)
+    messages = [(0, 0, 0), (33, 1, 0), (66, 2, 0), (99, 3, 1), (240, 3, 1), (300, 4, 1)]
+    for i, (sent_ms, count, losses) in enumerate(messages):
+        clock.now = i * 0.06
+        state = webxr.ControllerButtons((1.0,) * 6, (0, 0, 0, 0, count, 0), losses, webxr.Touch('trial', 1))
+        message = webxr.controller_message({webxr.RIGHT: Transform3D()}, {webxr.RIGHT: state}, sent_ms)
+        if socket_path:
+            stream.take_from_socket(message)
+        else:
+            stream.take_from_channel(json.dumps(message))
+    assert [sample[webxr.RIGHT] is None for _, sample in positions.emitted] == [False, False, True, True, False, False]
+    assert [
+        None if (right := sample[webxr.RIGHT]) is None else (right.presses[4], right.losses)
+        for _, sample in buttons.emitted
+    ] == [(0, 0), (1, 0), None, None, (0, 2), (1, 2)]
 
 
 def _arrival_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
@@ -1185,7 +1281,7 @@ async def _peer_of_page(
 async def _emit_frames(emitter: pimm.SignalEmitter, images: Iterator[np.ndarray]) -> None:
     """Emit each of ``images``, one each 20 ms."""
     for image in images:
-        emitter.emit(image)
+        emitter.emit(image, time=pimm.Time(**{webrtc.VIEW_IMAGE: 81, webrtc.VIEW_BUTTONS: 4}))
         await asyncio.sleep(0.02)
 
 
@@ -1266,12 +1362,24 @@ async def test_each_datagram_of_the_headset_video_fits_a_tunnel_with_the_minimum
 
 
 @pytest.mark.asyncio
-async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offset_and_answers_a_ping(world):
+@pytest.mark.parametrize('codec', ['video/VP8', 'video/H264'])
+async def test_the_timing_channel_identifies_the_frames_on_the_wire_and_answers_a_ping(
+    world: pimm.World, monkeypatch: pytest.MonkeyPatch, codec: str
+):
+    timestamps: list[int] = []
+    handle = RTCRtpReceiver._handle_rtp_packet
+
+    async def record(self: RTCRtpReceiver, packet: RtpPacket, arrival_time_ms: int) -> None:
+        if packet.marker:
+            timestamps.append(packet.timestamp)
+        await handle(self, packet, arrival_time_ms)
+
+    monkeypatch.setattr(RTCRtpReceiver, '_handle_rtp_packet', record)
     served = WebXR(port=0, use_https=False, pairing_key=_KEY)
     emitter, receiver = world.local_pipe()
     served.frame._bind(receiver)
     with _served_webxr(webxr=served) as base:
-        async with _page_peer(base) as (track, timing, _controllers):
+        async with _page_peer(base, codec=codec) as (track, timing, _controllers):
             messages: asyncio.Queue[str] = asyncio.Queue()
             timing.on('message', messages.put_nowait)
             await _open(timing)
@@ -1283,16 +1391,13 @@ async def test_the_timing_channel_gives_the_rtp_time_of_each_frame_less_one_offs
     parsed = [service_message.validate_json(messages.get_nowait()) for _ in range(messages.qsize())]
     pongs = [message for message in parsed if isinstance(message, webrtc.Pong)]
     assert [pong.pong for pong in pongs] == [12.5] and pongs[0].service_ms > 0
-    sent = [message.frame for message in parsed if isinstance(message, webrtc.FrameSent)]
-    # The page finds the offset of the RTP timestamps: the one difference that each shown frame has with a sent time
-    # One offset joins each received frame to a sent time. The decoder of aiortc rounds the RTP time by up to 1 tick.
-    first, *others = rtp_times
-    offsets = [
-        first - pts
-        for pts in sent
-        if all(any(abs(rtp - other - (first - pts)) <= 1 for other in sent) for rtp in others)
-    ]
-    assert len(offsets) == 1
+    frames = [message for message in parsed if isinstance(message, webrtc.FrameSent)]
+    assert {(message.image, message.button_view) for message in frames} == {(81, 4)}
+    assert len(frames) >= len(rtp_times)
+    assert [message.rtp for message in frames[: len(rtp_times)]] == timestamps[: len(rtp_times)]
+    # The receiver returns video time relative to its first frame. Decoding rounds by at most one tick.
+    for sent, received in zip(frames, rtp_times, strict=False):
+        assert abs((sent.frame - frames[0].frame) - (received - rtp_times[0])) <= 1
 
 
 @pytest.mark.asyncio

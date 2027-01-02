@@ -2,11 +2,13 @@
 
 import json
 import threading
+from collections.abc import Iterable
 from concurrent.futures import Future
 from contextlib import closing
 from datetime import date
+from pathlib import Path
 from sys import maxsize
-from typing import Any, cast
+from typing import Any, Literal, cast
 from unittest.mock import Mock
 
 import numpy as np
@@ -18,7 +20,7 @@ from positronic_model_server.spec import ARGS, LATEST, NAME, SEQ, VERSION, compo
 import pimm
 from pimm.time import Time
 from pimm.world import VirtualClock
-from positronic import keys
+from positronic import keys, telemetry, telemetry_keys
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.command import JointPosition, PositionControl
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
@@ -26,13 +28,25 @@ from positronic.eval import InferenceCharge
 from positronic.eval import keys as eval_keys
 from positronic.policy import keys as policy_keys
 from positronic.policy import spec
-from positronic.policy.base import Answer, NotAnswered, Policy, PolicyEnd, QueueFull, Step
+from positronic.policy.base import (
+    Answer,
+    At,
+    Capabilities,
+    NotAnswered,
+    OnAnswer,
+    Policy,
+    PolicyEnd,
+    QueueFull,
+    Sample,
+    Step,
+)
 from positronic.policy.codecs import (
     ACTION,
     BinarizeGripInference,
     BinarizeGripTraining,
     ChangeEEFrame,
     Codec,
+    CropBox,
     EncodeDepth,
     EncodeImages,
     EncodeVideo,
@@ -64,7 +78,7 @@ from positronic.policy.codecs.observation import (
 from positronic.policy.compatibility import CHUNKED_SCHEDULE, ObservationCodecV1, RTCScheduleV1
 from positronic.policy.episode_log import EpisodeLog
 from positronic.policy.executor import ExecutionRuntime, Executor, WaitStatus
-from positronic.policy.keys import CALL_ID, CALL_TIMINGS, ELAPSED_SEC, END, RTC, PlanLog
+from positronic.policy.keys import CALL_ID, CALL_TIMINGS, ELAPSED_SEC, END, OBS, RTC, PlanLog
 from positronic.policy.processors import (
     ChunkedSchedule,
     ConstantDuration,
@@ -83,7 +97,7 @@ from positronic.policy.processors import (
     Waypoint,
 )
 from positronic.policy.sequential import Sequential
-from positronic.policy.tests.fakes import DueAnswer
+from positronic.policy.tests.fakes import DueAnswer, ScriptedPolicy, start_policy
 from positronic.utils.versions import Deprecation, Version
 
 MOTOR = 'motor'
@@ -91,16 +105,16 @@ POSITION = 'position'
 
 
 class Echo(Policy):
-    def run(self, runtime):
+    def run(self, runtime, capabilities: Capabilities):
         obs = yield
         while True:
-            obs = yield Step(obs, runtime.time_ns + 100_000_000)
+            obs = yield Step(obs, At(obs[OBS.TIME_NS] + 100_000_000))
 
 
 @pytest.fixture
 def periodic_execution():
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
     try:
         yield runtime, now
     finally:
@@ -133,15 +147,16 @@ def test_periodic_samples_do_not_follow_action_waypoints_or_answer_wakeups(perio
         return [{MOTOR: i} for i in range(10)] if obs[policy_keys.SAMPLE_INDEX] == 0 else None
 
     definition = spec.from_spec(_sampled_policy(obs_time_key=obs_time_key).to_spec())
-    run = runtime.start(definition, infer)
+    run = start_policy(runtime, definition, infer, offered=('image',))
     image = np.array([0])
     try:
-        assert run.send({'image': image}) == Step({}, 100_000_000)
+        first = run.send({'image': image})
         release.set()
-        assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
+        (answer,) = runtime.wait(timeout_sec=2).completed
+        assert first == Step({}, At(100_000_000) | OnAnswer(answer))
         image[0] = 99
         now[0] = 30_000_000
-        assert run.send({'image': image}) == Step({MOTOR: 0}, 50_000_000)
+        assert run.send({'image': image}) == Step({MOTOR: 0}, At(50_000_000))
         for tick, motor in ((50_000_000, 1), (70_000_000, 2), (90_000_000, 3)):
             now[0] = tick
             assert run.send({'image': image}).commands == {MOTOR: motor}
@@ -162,7 +177,7 @@ def test_periodic_samples_do_not_follow_action_waypoints_or_answer_wakeups(perio
 
 def test_periodic_skips_missed_ticks_without_backdating_or_drifting(periodic_execution):
     runtime, now = periodic_execution
-    run = runtime.start(Periodic(fps=10), runtime.start(Echo()))
+    run = start_policy(runtime, Sequential(Periodic(fps=10), Echo()), offered=(POSITION,))
     try:
         for tick, index, next_tick in (
             (1_000_000_000, 0, 1_100_000_000),
@@ -174,14 +189,16 @@ def test_periodic_skips_missed_ticks_without_backdating_or_drifting(periodic_exe
             assert step.commands[policy_keys.SAMPLE_INDEX] == index
             assert step.commands[policy_keys.OBS_TIME_NS] == tick
             assert step.commands[POSITION] == tick
-            assert step.resume_at_ns == next_tick
+            assert step.wake.at_ns == next_tick
     finally:
         run.close()
 
 
 def test_answer_wakeup_keeps_sampled_plan_without_replaying_replan_signal(periodic_execution):
     runtime, now = periodic_execution
-    run = runtime.start(Sequential(Periodic(10), Echo()))
+    answer = runtime.submit(lambda: None)
+    child = ScriptedPolicy(lambda obs: Step(obs, OnAnswer(answer)))
+    run = start_policy(runtime, Sequential(Periodic(10), child), offered=(policy_keys.PLAN, policy_keys.REPLAN_NOW))
     command = {MOTOR: 1}
     plan = [Waypoint(command, 0)]
     try:
@@ -189,61 +206,75 @@ def test_answer_wakeup_keeps_sampled_plan_without_replaying_replan_signal(period
         assert first.commands[policy_keys.REPLAN_NOW]
         command[MOTOR] = 99
         plan.clear()
-        answer = runtime.submit(lambda: None)
         assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
         now[0] = 50_000_000
         step = run.send({policy_keys.PLAN: plan})
         assert step.commands[policy_keys.PLAN] == [Waypoint({MOTOR: 1}, 0)]
         assert step.commands[policy_keys.SAMPLE_INDEX] == 0
+        assert step.commands[policy_keys.OBS_TIME_NS] == 0
+        assert step.commands[OBS.TIME_NS] == 50_000_000
+        assert step.commands[OBS.TICK] == 1
         assert policy_keys.REPLAN_NOW not in step.commands
         answer.result()
     finally:
         run.close()
 
 
-class _RecordObservedTime(Policy):
-    def __init__(self) -> None:
-        self.observed_ns: list[int | None] = []
-
-    def run(self, runtime):
-        obs = yield
-        while True:
-            self.observed_ns.append(runtime.observed_ns)
-            obs = yield Step(obs, runtime.time_ns + 100_000_000)
-
-
-def test_answer_wakeup_gives_the_inner_run_the_capture_time_of_the_reused_sample(periodic_execution):
+def test_inference_age_uses_the_retained_periodic_sample_on_an_answer_wakeup(
+    periodic_execution: tuple[Executor, list[int]], tmp_path: Path
+):
     runtime, now = periodic_execution
-    inner = _RecordObservedTime()
-    run = runtime.start(Sequential(Periodic(10), inner))
-    try:
-        runtime.start_tick(5)
-        run.send({POSITION: 0})
-        answer = runtime.submit(lambda: None)
-        assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
-        now[0] = 50_000_000
-        runtime.start_tick(40_000_000)
-        run.send({POSITION: 1})
-        assert inner.observed_ns == [5, 5]
-        assert runtime.observed_ns == 40_000_000
-        answer.result()
-    finally:
-        run.close()
+    policy = Sequential(Periodic(10), HoldLatestCommands(20))
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'periodic-age'):
+        with closing(start_policy(runtime, policy, lambda obs: [{}])) as run:
+            for time_ns in (0, 50_000_000, 100_000_000):
+                now[0] = time_ns
+                run.send({})
+                assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    calls = sorted((s for s in spans if s.name == telemetry_keys.SPAN_POLICY_SUBMIT), key=lambda s: s.start_ns)
+    assert [s.attrs[telemetry_keys.ATTR_SAMPLE_AGE_MS] for s in calls] == [0, 50, 0]
 
 
-def test_sampling_tick_gives_the_inner_run_the_capture_time_of_the_new_sample(periodic_execution):
+@pytest.mark.parametrize('level', [telemetry.Level.CALL, telemetry.Level.STEP])
+def test_synchronous_inference_age_belongs_only_to_the_polling_step(
+    periodic_execution: tuple[Executor, list[int]], tmp_path: Path, level: telemetry.Level
+):
     runtime, now = periodic_execution
-    inner = _RecordObservedTime()
-    run = runtime.start(Sequential(Periodic(10), inner))
-    try:
-        runtime.start_tick(5)
-        run.send({POSITION: 0})
-        now[0] = 100_000_000
-        runtime.start_tick(90_000_000)
-        run.send({POSITION: 1})
-        assert inner.observed_ns == [5, 90_000_000]
-    finally:
-        run.close()
+    now[0] = 50_000_000
+    policy = HoldLatestCommands(10, synchronous=True)
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'sync-age', level), telemetry.span('outer'):
+        with closing(start_policy(runtime, policy, lambda obs: [{}], offered=(policy_keys.OBS_TIME_NS,))) as run:
+            run.send({policy_keys.OBS_TIME_NS: 20_000_000})
+            run.send({})
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    age = telemetry_keys.ATTR_SAMPLE_AGE_MS
+    ages = [(s.name, s.attrs[age]) for s in spans if age in s.attrs]
+    assert ages == ([(telemetry.component_name(policy), 30)] if level == telemetry.Level.STEP else [])
+
+
+def test_inference_age_uses_the_scheduled_sample_time_at_worker_entry(tmp_path: Path):
+    control = threading.current_thread()
+    runtime = Executor(
+        lambda: 40_000_000 if threading.current_thread() is control else 43_000_000,
+        simulated=True,
+        charge=InferenceCharge.ZERO,
+    )
+    time_key = 'selected_ns'
+    schedule = InferenceSchedule(
+        10,
+        request_timing=RequestTiming.every(0.1),
+        merge=TrajectoryMerge.at_observation(),
+        latency_estimate=DelayEstimate.max(),
+        obs_time_key=time_key,
+    )
+    with telemetry.bind(tmp_path, telemetry_keys.HARNESS_PROCESS, 'sample-age'), closing(runtime):
+        with closing(start_policy(runtime, schedule, lambda obs: None, offered=(time_key, POSITION))) as run:
+            run.send({time_key: 25_000_000, POSITION: Sample(1, 15_000_000, 23_000_000)})
+            assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
+    spans = telemetry.read_spans(telemetry.spans_path(tmp_path, telemetry_keys.HARNESS_PROCESS))
+    [call] = [s for s in spans if s.name == telemetry_keys.SPAN_POLICY_SUBMIT]
+    assert call.attrs[telemetry_keys.ATTR_SAMPLE_AGE_MS] == 18
 
 
 def test_overlapping_samples_preserve_data_and_deliver_trajectories_in_submission_order(periodic_execution):
@@ -259,7 +290,7 @@ def test_overlapping_samples_preserve_data_and_deliver_trajectories_in_submissio
         index = obs[policy_keys.SAMPLE_INDEX]
         return None if index == 1 else [{MOTOR: (index, i)} for i in range(10)]
 
-    run = runtime.start(_sampled_policy(), infer)
+    run = start_policy(runtime, _sampled_policy(), infer, offered=('image', 'state'))
     image = np.array([0])
     state = {'position': [0]}
     try:
@@ -278,12 +309,12 @@ def test_overlapping_samples_preserve_data_and_deliver_trajectories_in_submissio
             assert result.status is WaitStatus.ANSWERS_READY
             completed += len(result.completed)
         commands = []
-        while runtime.has_ready_answers():
+        while True:
             step = run.send({'image': image, 'state': state})
             if step.commands:
                 commands.append(step.commands[MOTOR])
-            if runtime.has_ready_answers():
-                assert step.resume_at_ns == now[0]
+            if not step.wake.ready(now[0]):
+                break
         assert commands == [(0, 0), (2, 2)]
         requests.sort(key=lambda obs: obs[policy_keys.SAMPLE_INDEX])
         assert [obs['image'][0] for obs in requests] == [0, 1, 2]
@@ -302,14 +333,16 @@ def test_periodic_ordinary_schedule_waits_for_a_new_sample(periodic_execution):
         requests.append(obs)
         return [{MOTOR: len(requests)}]
 
-    run = runtime.start(Sequential(TrajectoryPlayer(), Periodic(10), ChunkedSchedule(20)), infer)
+    run = start_policy(
+        runtime, Sequential(TrajectoryPlayer(), Periodic(10), ChunkedSchedule(20)), infer, offered=(POSITION,)
+    )
     try:
         run.send({POSITION: 0})
         assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
         now[0] = 10_000_000
         run.send({POSITION: 1})
         now[0] = 60_000_000
-        assert run.send({POSITION: 2}).resume_at_ns == 100_000_000
+        assert run.send({POSITION: 2}).wake.at_ns == 100_000_000
         assert len(requests) == 1
         now[0] = 100_000_000
         run.send({POSITION: 3})
@@ -338,7 +371,7 @@ def test_interval_requests_use_observation_time_and_keep_their_grid(periodic_exe
         obs_time_key=obs_time_key,
     )
     for origin in (1_000_000_000, 5_000_000_000):
-        run = runtime.start(policy, infer)
+        run = start_policy(runtime, policy, infer, offered=(obs_time_key, policy_keys.SAMPLE_INDEX))
         try:
             for offset, next_offset in ((0, 100), (250, 300), (300, 400), (650, 700), (700, 800)):
                 now[0] = origin + offset * 1_000_000
@@ -350,7 +383,7 @@ def test_interval_requests_use_observation_time_and_keep_their_grid(periodic_exe
                 count = len(requests)
                 now[0] += 250_000_000 if offset == 0 else 10_000_000
                 step = run.send(obs)
-                assert step.resume_at_ns == origin + next_offset * 1_000_000
+                assert step.wake.at_ns == origin + next_offset * 1_000_000
                 assert len(requests) == count
                 assert not runtime.has_pending
         finally:
@@ -377,7 +410,7 @@ def test_interval_requests_can_run_slower_than_observations(periodic_execution, 
     def infer(obs):
         requests.append(obs[POSITION])
 
-    run = runtime.start(policy, infer)
+    run = start_policy(runtime, policy, infer, offered=(POSITION,))
     try:
         for tick in range(9):
             now[0] = tick * 50_000_000
@@ -405,7 +438,7 @@ def test_matching_sampling_and_request_rates_deliver_every_observation(periodic_
     def infer(obs):
         requests.append(obs[POSITION])
 
-    run = runtime.start(_sampled_policy(sample_fps=fps), infer)
+    run = start_policy(runtime, _sampled_policy(sample_fps=fps), infer, offered=(POSITION,))
     next_sample_ns = 0
     previous_index = -1
     try:
@@ -414,16 +447,16 @@ def test_matching_sampling_and_request_rates_deliver_every_observation(periodic_
             run.send({POSITION: index})
             assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
             step = run.send({POSITION: index})
-            assert abs(step.resume_at_ns - round((index + 1) * 1e9 / fps)) <= 1
-            next_sample_ns, previous_index = step.resume_at_ns, index
+            assert abs(step.wake.at_ns - round((index + 1) * 1e9 / fps)) <= 1
+            next_sample_ns, previous_index = step.wake.at_ns, index
         assert requests == list(indices)
     finally:
         run.close()
 
 
-def test_periodic_capacity_skips_samples_and_preserves_recovery_intent():
+def test_periodic_capacity_skips_samples_and_preserves_recovery_intent(statics: dict[str, Any]):
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE, max_in_flight=2)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO, max_in_flight=2)
     started, release = threading.Event(), threading.Event()
     calls = []
 
@@ -432,7 +465,7 @@ def test_periodic_capacity_skips_samples_and_preserves_recovery_intent():
         started.set()
         assert release.wait(timeout=2)
 
-    run = runtime.start(_sampled_policy(), infer)
+    run = start_policy(runtime, _sampled_policy(), infer, offered=(policy_keys.REPLAN_NOW,))
     try:
         run.send({})
         assert started.wait(timeout=1)
@@ -440,15 +473,15 @@ def test_periodic_capacity_skips_samples_and_preserves_recovery_intent():
         run.send({})
         now[0] = 200_000_000
         run.send({policy_keys.REPLAN_NOW: True})
-        assert runtime.metadata_snapshot()[policy_keys.SKIPPED_SAMPLES] == 1
+        assert statics[policy_keys.SKIPPED_SAMPLES] == 1
         release.set()
         completed = 0
         while completed < 2:
             result = runtime.wait(timeout_sec=2)
             assert result.status is WaitStatus.ANSWERS_READY
             completed += len(result.completed)
-        while runtime.has_ready_answers():
-            run.send({})
+        while run.send({}).wake.ready(now[0]):
+            pass
         assert len(calls) == 2
         now[0] = 300_000_000
         run.send({})
@@ -486,15 +519,16 @@ def test_periodic_stack_spec_round_trip():
 def test_schedule_retries_after_another_branch_releases_runtime_capacity(rtc):
     now = [0]
     release = threading.Event()
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE, max_in_flight=1)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO, max_in_flight=1)
     occupied = runtime.submit(release.wait, 2)
     schedule = RTCSchedule(10, call_after_sec=0.5, latency_estimate=ConstantDuration()) if rtc else ChunkedSchedule(10)
     calls = []
-    run = runtime.start(schedule, lambda obs: calls.append(dict(obs)))
+    run = start_policy(runtime, schedule, lambda obs: calls.append(dict(obs)), offered=(policy_keys.REPLAN_NOW,))
     try:
         run.send({policy_keys.REPLAN_NOW: True})
         release.set()
         assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
+        runtime.start_resumption()
         occupied.result()
         now[0] = 100_000_000
         run.send({})
@@ -510,13 +544,8 @@ def test_schedule_retries_after_another_branch_releases_runtime_capacity(rtc):
 def test_end_on_field_returns_what_its_inner_run_returned(execution):
     runtime, _ = execution
 
-    def inner():
-        yield
-        return PolicyEnd.COMPLETE
-
-    inner_run = inner()
-    next(inner_run)
-    run = runtime.start(EndOnField(), inner_run)
+    child = ScriptedPolicy(Mock(side_effect=StopIteration(PolicyEnd.COMPLETE)))
+    run = start_policy(runtime, EndOnField(), child, offered=(MOTOR,))
     with pytest.raises(StopIteration) as end:
         run.send({MOTOR: 1})
     assert end.value.value is PolicyEnd.COMPLETE
@@ -525,13 +554,13 @@ def test_end_on_field_returns_what_its_inner_run_returned(execution):
 class _FutureAnswer(Answer):
     """An externally completed call measured on the test's controlled clock."""
 
-    def __init__(self, future, runtime):
+    def __init__(self, future: Future, clock: pimm.Clock):
         self._future = future
         self._elapsed_sec = 0.0
-        submitted_ns = runtime.time_ns
+        submitted_ns = clock.now_ns()
 
         def completed(_):
-            self._elapsed_sec = (runtime.time_ns - submitted_ns) / 1e9
+            self._elapsed_sec = (clock.now_ns() - submitted_ns) / 1e9
 
         future.add_done_callback(completed)
 
@@ -568,7 +597,7 @@ def test_call_timings_are_batched_without_loss_when_submission_is_full(execution
         requests.append(dict(obs))
         future = Future()
         futures.append(future)
-        return _FutureAnswer(future, runtime)
+        return _FutureAnswer(future, clock)
 
     monkeypatch.setattr(runtime, 'submit', submit)
     schedule = InferenceSchedule(
@@ -577,7 +606,7 @@ def test_call_timings_are_batched_without_loss_when_submission_is_full(execution
         merge=TrajectoryMerge.at_observation(),
         latency_estimate=ConstantDuration(),
     )
-    run = runtime.start(schedule, Mock())
+    run = start_policy(runtime, schedule, Mock())
     try:
         for now_ns in (0, 100_000_000, 200_000_000):
             clock.advance_to_ns(now_ns)
@@ -618,7 +647,7 @@ def test_replan_preserves_all_submitted_observations_but_discards_old_prediction
         requests.append(dict(obs))
         future = Future()
         futures.append(future)
-        return _FutureAnswer(future, runtime)
+        return _FutureAnswer(future, clock)
 
     monkeypatch.setattr(runtime, 'submit', submit)
     schedule = InferenceSchedule(
@@ -627,7 +656,7 @@ def test_replan_preserves_all_submitted_observations_but_discards_old_prediction
         merge=TrajectoryMerge.at_observation(),
         latency_estimate=ConstantDuration(),
     )
-    run = runtime.start(schedule, Mock())
+    run = start_policy(runtime, schedule, Mock(), offered=(POSITION, policy_keys.REPLAN_NOW))
     try:
         run.send({POSITION: 0})
         clock.advance_to_ns(100_000_000)
@@ -653,16 +682,17 @@ def test_replan_preserves_all_submitted_observations_but_discards_old_prediction
 @pytest.fixture
 def execution(monkeypatch):
     with pimm.World(virtual_time=True) as world:
-        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE)
+        clock = cast(VirtualClock, world.clock)
+        runtime = Executor(clock.now_ns, simulated=True, charge=InferenceCharge.ZERO)
 
         def submit(function, *args, **kwargs):
             future = Future()
             future.set_result(function(*args, **kwargs))
-            return _FutureAnswer(future, runtime)
+            return _FutureAnswer(future, clock)
 
         monkeypatch.setattr(runtime, 'submit', submit)
         try:
-            yield runtime, cast(VirtualClock, world.clock)
+            yield runtime, clock
         finally:
             runtime.close()
 
@@ -670,16 +700,18 @@ def execution(monkeypatch):
 def test_pending_inference_is_not_resubmitted_on_each_tick(execution, monkeypatch):
     runtime, clock = execution
     future = Future()
-    submit = Mock(return_value=_FutureAnswer(future, runtime))
+    submit = Mock(return_value=_FutureAnswer(future, clock))
     monkeypatch.setattr(runtime, 'submit', submit)
-    run = runtime.start(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)), lambda obs: [])
+    run = start_policy(
+        runtime, Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)), lambda obs: []
+    )
     try:
         for now in (0, 5_000_000, 10_000_000):
             clock.advance_to_ns(now)
-            assert run.send({}) == Step({}, now)
+            assert run.send({}) == Step({}, OnAnswer(submit.return_value))
         submit.assert_called_once()
         future.set_result([{MOTOR: 1}])
-        assert run.send({}) == Step({MOTOR: 1}, 110_000_000)
+        assert run.send({}) == Step({MOTOR: 1}, At(110_000_000))
         submit.assert_called_once()
     finally:
         run.close()
@@ -687,268 +719,221 @@ def test_pending_inference_is_not_resubmitted_on_each_tick(execution, monkeypatc
 
 def test_last_action_keeps_its_full_period(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)), Mock())
+    run = start_policy(runtime, Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)), Mock())
     try:
         run.send({})
         model.answer_with([{MOTOR: i} for i in (1, 2, 3)])
         for index in range(3):
             clock.advance_to_ns(index * PERIOD_NS)
-            assert run.send({}) == Step({MOTOR: index + 1}, (index + 1) * PERIOD_NS)
+            assert run.send({}) == Step({MOTOR: index + 1}, At((index + 1) * PERIOD_NS))
         assert len(model.calls) == 1
         clock.advance_to_ns(3 * PERIOD_NS)
         assert run.send({}).commands == {}
         assert [time for time, _ in model.calls] == [0, 3 * PERIOD_NS]
         clock.advance_to_ns(350_000_000)
         model.answer_with([{MOTOR: 4}])
-        assert run.send({}) == Step({MOTOR: 4}, 450_000_000)
+        assert run.send({}) == Step({MOTOR: 4}, At(450_000_000))
     finally:
         run.close()
 
 
-def test_late_wake_merges_due_channels_and_keeps_absolute_deadlines(execution):
+def _trajectory(values: Iterable[Any], start_ns: int = 0, *, fps: int = 10) -> dict[str, Any]:
+    commands = [{MOTOR: value} for value in values]
+    return asdict(Trajectory(commands, start_ns, fps, start_ns + round(len(commands) / fps * 1e9)), recurse=False)
+
+
+def _play_trajectories(
+    execution: tuple[Executor, VirtualClock], *updates: Step, ticks_ms: Iterable[int], record_stats: bool = True
+) -> list[Step]:
+    """Feed successive updates when the player asks for them, at the given control ticks."""
     runtime, clock = execution
+    inner = ScriptedPolicy(send=Mock(side_effect=updates))
+    steps = []
+    with closing(start_policy(runtime, TrajectoryPlayer(record_stats=record_stats), inner)) as run:
+        for now_ms in ticks_ms:
+            clock.advance_to_ns(now_ms * 1_000_000)
+            steps.append(run.send({}))
+    return steps
+
+
+def test_late_wake_merges_due_channels_and_keeps_absolute_deadlines(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
     chunk = [{MOTOR: 1}, {POSITION: 2}, {MOTOR: 3}, {MOTOR: 4}]
-    inner = Mock(
-        send=Mock(return_value=Step(asdict(Trajectory(chunk, 0, 10, 400_000_000), recurse=False), 400_000_000))
-    )
-    run = runtime.start(TrajectoryPlayer(), inner)
-    run.send({})
-    clock.advance_to_ns(225_000_000)
-    assert run.send({}) == Step({POSITION: 2, MOTOR: 3}, 300_000_000)
-    run.close()
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 1
+    update = Step(asdict(Trajectory(chunk, 0, 10, 400_000_000), recurse=False), At(400_000_000))
+    steps = _play_trajectories(execution, update, ticks_ms=[0, 225])
+    assert steps[-1] == Step({POSITION: 2, MOTOR: 3}, At(300_000_000))
+    assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 1
 
 
-def test_an_overrun_skips_all_but_the_last_due_waypoint_and_counts_the_skip(execution):
-    runtime, clock = execution
-    inner = Mock(send=Mock(return_value=Step(_trajectory(range(5)), 500_000_000)))
-    run = runtime.start(TrajectoryPlayer(), inner)
-    emitted = []
-    for now in (0, 100_000_000, 350_000_000, 400_000_000):
-        clock.advance_to_ns(now)
-        emitted.append(run.send({}).commands[MOTOR])
-    assert emitted == [0, 1, 3, 4]
-    prefix = eval_keys.SCHEDULE
-    assert runtime.metadata_snapshot() == {
-        f'{prefix}.{eval_keys.SCHEDULED}': 5,
-        f'{prefix}.{eval_keys.EMITTED}': 4,
-        f'{prefix}.{eval_keys.DROPPED}': 1,
-        f'{prefix}.{eval_keys.LATE_SUM_MS}': 50.0,
-        f'{prefix}.{eval_keys.LATE_P50_MS}': 0.0,
-        f'{prefix}.{eval_keys.LATE_P90_MS}': pytest.approx(35.0),
-        f'{prefix}.{eval_keys.LATE_MAX_MS}': 50.0,
-        f'{prefix}.{eval_keys.GAP_MAX_MS}': 250.0,
-        f'{prefix}.{eval_keys.HOLD_SUM_MS}': 0.0,
-        f'{prefix}.{eval_keys.HOLD_MAX_MS}': 0.0,
+def test_an_overrun_skips_all_but_the_last_due_waypoint_and_counts_the_skip(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    steps = _play_trajectories(execution, Step(_trajectory(range(5)), At(500_000_000)), ticks_ms=[0, 100, 350, 400])
+    assert [step.commands[MOTOR] for step in steps] == [0, 1, 3, 4]
+    assert statics[eval_keys.SCHEDULE] == {
+        eval_keys.SCHEDULED: 5,
+        eval_keys.EMITTED: 4,
+        eval_keys.DROPPED: 1,
+        eval_keys.LATE_SUM_MS: 50.0,
+        eval_keys.LATE_P50_MS: 0.0,
+        eval_keys.LATE_P90_MS: pytest.approx(35.0),
+        eval_keys.LATE_MAX_MS: 50.0,
+        eval_keys.GAP_MAX_MS: 250.0,
+        eval_keys.HOLD_SUM_MS: 0.0,
+        eval_keys.HOLD_MAX_MS: 0.0,
     }
-    run.close()
 
 
-def test_a_schedule_without_stats_writes_no_metadata(execution):
-    runtime, clock = execution
-    inner = Mock(send=Mock(return_value=Step(_trajectory(range(5)), 500_000_000)))
-    run = runtime.start(TrajectoryPlayer(record_stats=False), inner)
-    for now in (0, 100_000_000, 350_000_000):
-        clock.advance_to_ns(now)
-        run.send({})
-    run.close()
-    assert runtime.metadata_snapshot() == {}
-
-
-def test_a_new_chunk_counts_the_due_waypoints_it_replaces_as_dropped(execution):
-    runtime, clock = execution
-    inner = Mock(
-        send=Mock(
-            side_effect=[
-                Step(_trajectory(range(5)), 600_000_000),
-                Step(_trajectory(range(5), 600_000_000), 1_100_000_000),
-            ]
-        )
+def test_a_player_with_stats_disabled_omits_the_schedule(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    _play_trajectories(
+        execution, Step(_trajectory(range(5)), At(500_000_000)), ticks_ms=[0, 100, 350], record_stats=False
     )
-    run = runtime.start(TrajectoryPlayer(), inner)
-    emitted = []
-    try:
-        for now in (0, 600_000_000):
-            clock.advance_to_ns(now)
-            emitted.append(run.send({}).commands[MOTOR])
-    finally:
-        run.close()
-    assert emitted == [0, 0]
-    prefix = eval_keys.SCHEDULE
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.SCHEDULED}'] == 10
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.EMITTED}'] == 2
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.DROPPED}'] == 4
+    assert eval_keys.SCHEDULE not in statics
 
 
-def test_a_new_chunk_excludes_the_gap_from_the_previous_chunk(execution):
-    runtime, clock = execution
-    inner = Mock(
-        send=Mock(
-            side_effect=[
-                Step(_trajectory(range(3)), 300_000_000),
-                Step(_trajectory(range(3), 300_000_000), 600_000_000),
-            ]
-        )
+def test_a_new_chunk_counts_the_due_waypoints_it_replaces_as_dropped(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    steps = _play_trajectories(
+        execution,
+        Step(_trajectory(range(5)), At(600_000_000)),
+        Step(_trajectory(range(5), 600_000_000), At(1_100_000_000)),
+        ticks_ms=[0, 600],
     )
-    run = runtime.start(TrajectoryPlayer(), inner)
-    emitted = []
-    try:
-        for now in (0, 100_000_000, 300_000_000, 305_000_000):
-            clock.advance_to_ns(now)
-            emitted.append(run.send({}).commands.get(MOTOR))
-    finally:
-        run.close()
-    assert emitted == [0, 1, 0, None]
-    prefix = eval_keys.SCHEDULE
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.DROPPED}'] == 1
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.GAP_MAX_MS}'] == 100.0
+    assert [step.commands[MOTOR] for step in steps] == [0, 0]
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.SCHEDULED] == 10
+    assert schedule[eval_keys.EMITTED] == 2
+    assert schedule[eval_keys.DROPPED] == 4
 
 
-def test_a_chunk_that_starts_after_the_plan_end_counts_the_hold_from_that_end(execution):
-    runtime, clock = execution
-    inner = Mock(
-        send=Mock(
-            side_effect=[
-                Step(_trajectory(range(3)), 450_000_000),
-                Step(_trajectory(range(3), 450_000_000), 600_000_000),
-                Step(_trajectory(range(3), 600_000_000), 1_000_000_000),
-                Step(_trajectory(range(3), 1_000_000_000), 2_000_000_000),
-            ]
-        )
+def test_a_new_chunk_excludes_the_gap_from_the_previous_chunk(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    steps = _play_trajectories(
+        execution,
+        Step(_trajectory(range(3)), At(300_000_000)),
+        Step(_trajectory(range(3), 300_000_000), At(600_000_000)),
+        ticks_ms=[0, 100, 300, 305],
     )
-    run = runtime.start(TrajectoryPlayer(), inner)
-    try:
-        for now_ms in (0, 100, 200, 300, 450, 550, 600, 700, 800, 1000):
-            clock.advance_to_ns(now_ms * 1_000_000)
-            run.send({})
-    finally:
-        run.close()
+    assert [step.commands.get(MOTOR) for step in steps] == [0, 1, 0, None]
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.DROPPED] == 1
+    assert schedule[eval_keys.GAP_MAX_MS] == 100.0
+
+
+def test_a_chunk_that_starts_after_the_plan_end_counts_the_hold_from_that_end(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    _play_trajectories(
+        execution,
+        Step(_trajectory(range(3)), At(450_000_000)),
+        Step(_trajectory(range(3), 450_000_000), At(600_000_000)),
+        Step(_trajectory(range(3), 600_000_000), At(1_000_000_000)),
+        Step(_trajectory(range(3), 1_000_000_000), At(2_000_000_000)),
+        ticks_ms=[0, 100, 200, 300, 450, 550, 600, 700, 800, 1000],
+    )
     # The plan ends at 300 ms and 900 ms; the chunk that arrives at 600 ms replaces a plan that ends at 750 ms.
-    metadata = runtime.metadata_snapshot()
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}'] == 250.0
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_MAX_MS}'] == 150.0
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.HOLD_SUM_MS] == 250.0
+    assert schedule[eval_keys.HOLD_MAX_MS] == 150.0
 
 
-def test_a_chunk_that_replaces_the_plan_tail_counts_the_hold_from_its_start(execution):
-    runtime, clock = execution
-    inner = Mock(
-        send=Mock(
-            side_effect=[
-                Step(_trajectory(range(3)), 100_000_000),
-                Step(_trajectory(range(3), 200_000_000), 2_000_000_000),
-            ]
-        )
+def test_a_chunk_that_replaces_the_plan_tail_counts_the_hold_from_its_start(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    _play_trajectories(
+        execution,
+        Step(_trajectory(range(3)), At(100_000_000)),
+        Step(_trajectory(range(3), 200_000_000), At(2_000_000_000)),
+        ticks_ms=[0, 100, 350],
     )
-    run = runtime.start(TrajectoryPlayer(), inner)
-    try:
-        for now_ms in (0, 100, 350):
-            clock.advance_to_ns(now_ms * 1_000_000)
-            run.send({})
-    finally:
-        run.close()
     # The second chunk replaces the first from 200 ms, and its first round runs at 350 ms.
-    metadata = runtime.metadata_snapshot()
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}'] == 150.0
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.HOLD_SUM_MS] == 150.0
 
 
-def test_a_queued_chunk_whose_tail_is_replaced_counts_the_hold_from_the_new_start(execution):
-    runtime, clock = execution
-    inner = Mock(
-        send=Mock(
-            side_effect=[
-                Step(_trajectory(range(3)), 100_000_000),
-                Step(_trajectory(range(3), 300_000_000), 200_000_000),
-                Step(_trajectory(range(3), 400_000_000), 2_000_000_000),
-            ]
-        )
+def test_a_queued_chunk_whose_tail_is_replaced_counts_the_hold_from_the_new_start(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    _play_trajectories(
+        execution,
+        Step(_trajectory(range(3)), At(100_000_000)),
+        Step(_trajectory(range(3), 300_000_000), At(200_000_000)),
+        Step(_trajectory(range(3), 400_000_000), At(2_000_000_000)),
+        ticks_ms=[0, 100, 200, 300, 450],
     )
-    run = runtime.start(TrajectoryPlayer(), inner)
-    try:
-        for now_ms in (0, 100, 200, 300, 450):
-            clock.advance_to_ns(now_ms * 1_000_000)
-            run.send({})
-    finally:
-        run.close()
     # The third chunk replaces the queued second chunk from 400 ms, and its first round runs at 450 ms.
-    metadata = runtime.metadata_snapshot()
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}'] == 50.0
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.HOLD_SUM_MS] == 50.0
 
 
-def test_a_queued_chunk_counts_the_hold_from_the_end_of_the_chunk_before_it(execution):
-    runtime, clock = execution
-    inner = Mock(
-        send=Mock(
-            side_effect=[
-                Step(_trajectory(range(3)), 100_000_000),
-                Step(_trajectory(range(3), 300_000_000), 200_000_000),
-                Step(_trajectory(range(2), 700_000_000), 2_000_000_000),
-            ]
-        )
+def test_a_queued_chunk_counts_the_hold_from_the_end_of_the_chunk_before_it(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
+    _play_trajectories(
+        execution,
+        Step(_trajectory(range(3)), At(100_000_000)),
+        Step(_trajectory(range(3), 300_000_000), At(200_000_000)),
+        Step(_trajectory(range(2), 700_000_000), At(2_000_000_000)),
+        ticks_ms=[0, 100, 200, 300, 400, 500, 700, 800],
     )
-    run = runtime.start(TrajectoryPlayer(), inner)
-    try:
-        for now_ms in (0, 100, 200, 300, 400, 500, 700, 800):
-            clock.advance_to_ns(now_ms * 1_000_000)
-            run.send({})
-    finally:
-        run.close()
     # Both later chunks are queued at 200 ms; the arm holds from 600 ms until the third chunk starts at 700 ms.
-    metadata = runtime.metadata_snapshot()
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}'] == 100.0
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_MAX_MS}'] == 100.0
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.HOLD_SUM_MS] == 100.0
+    assert schedule[eval_keys.HOLD_MAX_MS] == 100.0
 
 
-def test_a_chunk_that_opens_with_an_empty_waypoint_counts_the_hold_to_its_first_command(execution):
-    runtime, clock = execution
+def test_a_chunk_that_opens_with_an_empty_waypoint_counts_the_hold_to_its_first_command(
+    execution: tuple[Executor, VirtualClock], statics: dict[str, Any]
+):
     opens_empty = asdict(Trajectory([{}, {MOTOR: 1}, {MOTOR: 2}], 400_000_000, 10, 700_000_000), recurse=False)
-    inner = Mock(send=Mock(side_effect=[Step(_trajectory(range(3)), 400_000_000), Step(opens_empty, 2_000_000_000)]))
-    run = runtime.start(TrajectoryPlayer(), inner)
-    try:
-        for now_ms in (0, 100, 200, 400, 500, 600):
-            clock.advance_to_ns(now_ms * 1_000_000)
-            run.send({})
-    finally:
-        run.close()
+    _play_trajectories(
+        execution,
+        Step(_trajectory(range(3)), At(400_000_000)),
+        Step(opens_empty, At(2_000_000_000)),
+        ticks_ms=[0, 100, 200, 400, 500, 600],
+    )
     # The plan ends at 300 ms; the empty waypoint at 400 ms sends nothing, so the arm holds until 500 ms.
-    metadata = runtime.metadata_snapshot()
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.HOLD_SUM_MS}'] == 200.0
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.GAP_MAX_MS}'] == 100.0
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.HOLD_SUM_MS] == 200.0
+    assert schedule[eval_keys.GAP_MAX_MS] == 100.0
 
 
 @pytest.mark.parametrize('late_ms', [[0], [0, 10], [0, 5, 30, 10, 20], list(range(0, 1000, 7))])
-def test_late_percentiles_match_numpy(execution, late_ms):
-    runtime, clock = execution
-    inner = Mock(send=Mock(return_value=Step(_trajectory(range(len(late_ms)), fps=1), len(late_ms) * 1_000_000_000)))
-    run = runtime.start(TrajectoryPlayer(), inner)
-    for index, late in enumerate(late_ms):
-        clock.advance_to_ns(index * 1_000_000_000 + late * 1_000_000)
-        run.send({})
-    run.close()
-    prefix = eval_keys.SCHEDULE
+def test_late_percentiles_match_numpy(
+    execution: tuple[Executor, VirtualClock], late_ms: list[int], statics: dict[str, Any]
+):
+    update = Step(_trajectory(range(len(late_ms)), fps=1), At(len(late_ms) * 1_000_000_000))
+    _play_trajectories(execution, update, ticks_ms=[index * 1000 + late for index, late in enumerate(late_ms)])
     p50, p90 = np.percentile(late_ms, (50, 90))
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.LATE_P50_MS}'] == pytest.approx(p50)
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.LATE_P90_MS}'] == pytest.approx(p90)
-    assert runtime.metadata_snapshot()[f'{prefix}.{eval_keys.LATE_MAX_MS}'] == max(late_ms)
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.LATE_P50_MS] == pytest.approx(p50)
+    assert schedule[eval_keys.LATE_P90_MS] == pytest.approx(p90)
+    assert schedule[eval_keys.LATE_MAX_MS] == max(late_ms)
 
 
 def test_horizon_cuts_commands_but_preserves_boundary(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10, horizon_sec=0.15)), Mock())
+    run = start_policy(runtime, Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10, horizon_sec=0.15)), Mock())
     try:
         run.send({})
         model.answer_with([{MOTOR: i} for i in range(5)])
-        assert run.send({}) == Step({MOTOR: 0}, 100_000_000)
+        assert run.send({}) == Step({MOTOR: 0}, At(100_000_000))
         clock.advance_to_ns(100_000_000)
-        assert run.send({}) == Step({MOTOR: 1}, 150_000_000)
+        assert run.send({}) == Step({MOTOR: 1}, At(150_000_000))
         clock.advance_to_ns(150_000_000)
         assert run.send({}).commands == {}
         assert [time for time, _ in model.calls] == [0, 150_000_000]
         model.answer_with([{MOTOR: i} for i in range(5)])
-        assert run.send({}) == Step({MOTOR: 0}, 250_000_000)
+        assert run.send({}) == Step({MOTOR: 0}, At(250_000_000))
     finally:
         run.close()
 
@@ -958,13 +943,14 @@ def test_empty_chunks_request_an_immediate_retry(execution):
     requests = []
 
     def infer(obs):
-        requests.append(runtime.time_ns)
+        requests.append(clock.now_ns())
         return []
 
-    run = runtime.start(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)), infer)
+    run = start_policy(runtime, Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)), infer)
     for now in (0, 0):
         clock.advance_to_ns(now)
-        assert run.send({}) == Step({}, now)
+        step = run.send({})
+        assert step.commands == {} and step.wake.ready(now)
     assert requests == [0, 0]
     run.close()
 
@@ -975,8 +961,8 @@ PERIOD_NS = 100_000_000
 class SlowModel:
     """Answers each call only when the test gives the answer, and records each call."""
 
-    def __init__(self, runtime):
-        self._runtime = runtime
+    def __init__(self, clock: pimm.Clock):
+        self._clock = clock
         self.calls: list[tuple[int, list]] = []
         self.prefixes: list[list] = []
         self.requests: list[dict] = []
@@ -985,10 +971,11 @@ class SlowModel:
     def submit(self, function, obs):
         self.requests.append(dict(obs))
         prefix = obs[RTC.ACTION_PREFIX][RTC.PREFIX_ACTIONS] if RTC.ACTION_PREFIX in obs else []
-        self.calls.append((self._runtime.time_ns, [c.get(MOTOR) for c in prefix]))
+        self.calls.append((self._clock.now_ns(), [c.get(MOTOR) for c in prefix]))
         self.prefixes.append(list(prefix))
         self._pending = Future()
-        return _FutureAnswer(self._pending, self._runtime)
+        self.pending = _FutureAnswer(self._pending, self._clock)
+        return self.pending
 
     def answer(self, name, length=10):
         self.answer_with([{MOTOR: f'{name}{i}'} for i in range(length)])
@@ -1007,23 +994,25 @@ def test_ordinary_polling_stays_compatible_with_version_one():
         spec.from_spec({**old, 'args': {'fps': 10, 'synchronous': True}})
 
 
-@pytest.mark.parametrize('charge', [InferenceCharge.WALL, InferenceCharge.SERVER])
-def test_charged_simulation_refuses_synchronous_polls_before_the_first_call(charge):
+def test_server_charging_refuses_synchronous_polls_before_the_first_call():
     infer = Mock(return_value=[{}])
     with (
-        closing(Executor(lambda: 0, simulated=True, charge=charge)) as runtime,
+        closing(Executor(lambda: 0, simulated=True, charge=InferenceCharge.SERVER)) as runtime,
         closing(ExecutionRuntime(runtime)) as source,
         closing(ExecutionRuntime(source)) as remote,
     ):
         for execution in (runtime, remote):
-            with pytest.raises(ValueError, match='InferenceCharge.NONE'):
-                execution.start(HoldLatestCommands(fps=10, synchronous=True), infer)
+            with pytest.raises(ValueError, match='InferenceCharge.ZERO'):
+                next(HoldLatestCommands(fps=10, synchronous=True).run(execution, Capabilities(), infer))
         infer.assert_not_called()
 
 
-def test_real_time_allows_synchronous_polls_with_the_default_charge():
-    with closing(Executor(lambda: 0, simulated=False, charge=InferenceCharge.WALL)) as runtime:
-        with closing(runtime.start(HoldLatestCommands(fps=10, synchronous=True), lambda obs: [{MOTOR: 1}])) as run:
+@pytest.mark.parametrize('simulated', [False, True])
+def test_wall_allows_synchronous_polls(simulated: bool):
+    with closing(Executor(lambda: 0, simulated=simulated, charge=InferenceCharge.WALL)) as runtime:
+        with closing(
+            start_policy(runtime, HoldLatestCommands(fps=10, synchronous=True), lambda obs: [{MOTOR: 1}])
+        ) as run:
             step = run.send({})
             assert step is not None and step.commands == {MOTOR: 1}
 
@@ -1032,11 +1021,11 @@ def test_a_required_first_reply_precedes_any_step(execution):
     runtime, _ = execution
     poll = HoldLatestCommands(fps=10, synchronous=True)
     infer = Mock(side_effect=ConnectionError('lost'))
-    run = runtime.start(poll, infer)
+    run = start_policy(runtime, poll, infer)
     with pytest.raises(ConnectionError, match='lost'):
         run.send({})
     infer.assert_called_once_with({})
-    run = runtime.start(poll, lambda obs: [{MOTOR: 1}])
+    run = start_policy(runtime, poll, lambda obs: [{MOTOR: 1}])
     assert run.send({}).commands == {MOTOR: 1}
     run.close()
 
@@ -1046,7 +1035,7 @@ def test_synchronous_polls_apply_each_switch_to_the_current_observation(executio
     poll = HoldLatestCommands(fps=10, synchronous=True)
     # A release lets another source change the target before the next press.
     infer = Mock(side_effect=lambda obs: [{MOTOR: obs[POSITION]} if obs else {}])
-    run = runtime.start(spec.from_spec(poll.to_spec()), infer)
+    run = start_policy(runtime, spec.from_spec(poll.to_spec()), infer, offered=(POSITION,))
     assert run.send({POSITION: 0.8}).commands == {MOTOR: 0.8}
     clock.advance_to_ns(100_000_000)
     assert run.send({}).commands == {}
@@ -1063,11 +1052,9 @@ def logged_execution(monkeypatch):
     """An episode runtime with a log, whose ``submit`` the test sets."""
     with pimm.World(virtual_time=True) as world:
         log = EpisodeLog(lambda: Time(world=world.clock.now_ns()))
-        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.NONE, log=log)
-        try:
+        runtime = Executor(world.clock.now_ns, simulated=True, charge=InferenceCharge.ZERO)
+        with telemetry.records_to(log), closing(runtime):
             yield runtime, cast(VirtualClock, world.clock), log
-        finally:
-            runtime.close()
 
 
 def _plan_series(log: EpisodeLog) -> dict[str, list]:
@@ -1080,9 +1067,9 @@ def _plan_series(log: EpisodeLog) -> dict[str, list]:
 
 def test_each_answer_records_its_plan_with_the_numeric_values_of_the_first_chunk_length(logged_execution, monkeypatch):
     runtime, clock, log = logged_execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)), Mock())
+    run = start_policy(runtime, Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)), Mock())
 
     def chunk(first, length):
         values = range(first, first + length)
@@ -1110,10 +1097,10 @@ def test_each_answer_records_its_plan_with_the_numeric_values_of_the_first_chunk
 
 
 def test_a_command_value_that_is_no_number_or_numeric_array_makes_no_chunk_series(logged_execution, monkeypatch):
-    runtime, _, log = logged_execution
-    model = SlowModel(runtime)
+    runtime, clock, log = logged_execution
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)), Mock())
+    run = start_policy(runtime, Sequential(TrajectoryPlayer(), ChunkedSchedule(fps=10)), Mock())
     try:
         run.send({})
         run.send({})
@@ -1135,7 +1122,7 @@ def test_a_chunk_that_a_replan_made_old_records_as_unused_with_no_start(logged_e
 
     def submit(function, obs):
         futures.append(Future())
-        return _FutureAnswer(futures[-1], runtime)
+        return _FutureAnswer(futures[-1], clock)
 
     monkeypatch.setattr(runtime, 'submit', submit)
     schedule = InferenceSchedule(
@@ -1144,7 +1131,7 @@ def test_a_chunk_that_a_replan_made_old_records_as_unused_with_no_start(logged_e
         merge=TrajectoryMerge.at_observation(),
         latency_estimate=ConstantDuration(),
     )
-    run = runtime.start(schedule, Mock())
+    run = start_policy(runtime, schedule, Mock(), offered=(policy_keys.REPLAN_NOW,))
     try:
         run.send({})
         clock.advance_to_ns(50_000_000)
@@ -1164,9 +1151,9 @@ def test_a_chunk_that_a_replan_made_old_records_as_unused_with_no_start(logged_e
 
 def test_hold_latest_commands_replaces_the_whole_reply(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(HoldLatestCommands(fps=10), Mock())
+    run = start_policy(runtime, HoldLatestCommands(fps=10), Mock(), offered=(keys.ROBOT_STATUS,))
 
     assert run.send({}).commands == {}
     model.answer_with([{MOTOR: 1, POSITION: 2}])
@@ -1191,34 +1178,32 @@ def test_hold_latest_commands_replaces_the_whole_reply(execution, monkeypatch):
 
 def test_hold_latest_commands_polls_a_pending_reply_on_its_own_deadlines(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(HoldLatestCommands(fps=10), Mock())
+    run = start_policy(runtime, HoldLatestCommands(fps=10), Mock())
 
     first = run.send({})
-    assert first == Step({}, PERIOD_NS)
+    (answer,) = first.wake.answers
+    assert first == Step({}, At(PERIOD_NS) | OnAnswer(answer))
     clock.advance_to_ns(PERIOD_NS // 2)
     assert run.send({}) == first
-    clock.advance_to_ns(first.resume_at_ns)
+    clock.advance_to_ns(first.wake.at_ns)
     waiting = run.send({})
-    assert waiting == Step({}, 2 * PERIOD_NS)
+    assert waiting == Step({}, At(2 * PERIOD_NS) | OnAnswer(answer))
     model.answer_with([{MOTOR: 1}])
-    clock.advance_to_ns(waiting.resume_at_ns)
+    clock.advance_to_ns(waiting.wake.at_ns)
     assert run.send({}).commands == {MOTOR: 1}
     run.close()
 
 
-def _trajectory(values, start_ns=0, *, fps=10):
-    commands = [{MOTOR: value} for value in values]
-    return asdict(Trajectory(commands, start_ns, fps, start_ns + round(len(commands) / fps * 1e9)), recurse=False)
-
-
 def test_player_waypoint_wakeups_do_not_advance_the_inner_run(execution):
     runtime, clock = execution
-    inner_run = Mock(send=Mock(return_value=Step(_trajectory([0, 1, 2]), 500_000_000, outputs={'sample': 42})))
-    run = runtime.start(TrajectoryPlayer(), inner_run)
+    inner_run = ScriptedPolicy(
+        send=Mock(return_value=Step(_trajectory([0, 1, 2]), At(500_000_000), outputs={'sample': 42}))
+    )
+    run = start_policy(runtime, TrajectoryPlayer(), inner_run)
     try:
-        assert run.send({}) == Step({MOTOR: 0}, 100_000_000, outputs={'sample': 42})
+        assert run.send({}) == Step({MOTOR: 0}, At(100_000_000), outputs={'sample': 42})
         for now, commands, deadline in [
             (50_000_000, {}, 100_000_000),
             (100_000_000, {MOTOR: 1}, 200_000_000),
@@ -1226,40 +1211,42 @@ def test_player_waypoint_wakeups_do_not_advance_the_inner_run(execution):
             (300_000_000, {}, 500_000_000),
         ]:
             clock.advance_to_ns(now)
-            assert run.send({}) == Step(commands, deadline)
-        inner_run.send.assert_called_once_with({})
+            assert run.send({}) == Step(commands, At(deadline))
+        inner_run.send.assert_called_once_with({OBS.TIME_NS: 0, OBS.TICK: 0})
         clock.advance_to_ns(500_000_000)
-        inner_run.send.return_value = Step({}, 600_000_000)
-        assert run.send({}) == Step({}, 600_000_000)
-        assert inner_run.send.call_count == 2
-    finally:
-        run.close()
-    inner_run.close.assert_not_called()
-
-
-def test_player_checks_global_readiness_once_without_spinning(execution, monkeypatch):
-    runtime, clock = execution
-    inner_run = Mock(send=Mock(return_value=Step({}, 500_000_000)))
-    run = runtime.start(TrajectoryPlayer(), inner_run)
-    try:
-        run.send({})
-        clock.advance_to_ns(50_000_000)
-        monkeypatch.setattr(runtime, 'has_ready_answers', lambda: True)
-        inner_run.send.return_value = Step(_trajectory([7], 50_000_000), 500_000_000)
-        assert run.send({}) == Step({MOTOR: 7}, 500_000_000)
+        inner_run.send.return_value = Step({}, At(600_000_000))
+        assert run.send({}) == Step({}, At(600_000_000))
         assert inner_run.send.call_count == 2
     finally:
         run.close()
 
 
-def test_player_preserves_earlier_commands_when_a_future_update_replaces_the_tail(execution):
+def test_player_wakes_for_its_childs_answer_but_not_an_unrelated_completion():
+    clock = VirtualClock()
+    runtime = Executor(clock.now_ns, simulated=True, charge=InferenceCharge.ZERO)
+    answer = DueAnswer(clock, 42, 150_000_000)
+    inner = ScriptedPolicy(send=Mock(return_value=Step(_trajectory([0, 1, 2]), OnAnswer(answer))))
+    with closing(runtime), closing(start_policy(runtime, TrajectoryPlayer(), inner)) as run:
+        assert run.send({}) == Step({MOTOR: 0}, At(100_000_000) | OnAnswer(answer))
+        other = runtime.submit(lambda: 1)
+        assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY
+        clock.advance_to_ns(100_000_000)
+        assert run.send({}) == Step({MOTOR: 1}, At(200_000_000) | OnAnswer(answer))
+        assert other.done() and inner.send.call_count == 1
+        clock.advance_to_ns(150_000_000)
+        inner.send.return_value = Step(_trajectory([7], 150_000_000), At(500_000_000))
+        assert run.send({}) == Step({MOTOR: 7}, At(500_000_000))
+        assert inner.send.call_count == 2
+
+
+def test_player_preserves_earlier_commands_when_a_future_update_replaces_the_tail(execution, statics: dict[str, Any]):
     runtime, clock = execution
     first = _trajectory(['a0', 'a1', 'a2', 'a3'])
     second = _trajectory(['b0', 'b1'], 200_000_000, fps=20)
-    inner_run = Mock(
-        send=Mock(side_effect=[Step(first, 50_000_000), Step(second, 250_000_000), Step({}, 1_000_000_000)])
+    inner_run = ScriptedPolicy(
+        send=Mock(side_effect=[Step(first, At(50_000_000)), Step(second, At(250_000_000)), Step({}, At(1_000_000_000))])
     )
-    run = runtime.start(TrajectoryPlayer(plan_key=policy_keys.PLAN), inner_run)
+    run = start_policy(runtime, TrajectoryPlayer(plan_key=policy_keys.PLAN), inner_run)
     try:
         assert run.send({}).commands == {MOTOR: 'a0'}
         clock.advance_to_ns(50_000_000)
@@ -1269,11 +1256,11 @@ def test_player_preserves_earlier_commands_when_a_future_update_replaces_the_tai
         clock.advance_to_ns(200_000_000)
         assert run.send({}).commands == {MOTOR: 'b0'}
         clock.advance_to_ns(250_000_000)
-        assert run.send({}) == Step({MOTOR: 'b1'}, 1_000_000_000)
+        assert run.send({}) == Step({MOTOR: 'b1'}, At(1_000_000_000))
         prefix = inner_run.send.call_args.args[0][policy_keys.PLAN]
         assert [point.commands[MOTOR] for point in prefix] == ['b1']
         assert [point.due_ns for point in prefix] == [250_000_000]
-        assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 2
+        assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 2
     finally:
         run.close()
 
@@ -1281,19 +1268,19 @@ def test_player_preserves_earlier_commands_when_a_future_update_replaces_the_tai
 @pytest.mark.parametrize('start_ns', [100_000_000, 0])
 def test_player_starts_late_trajectories_at_the_latest_due_command(execution, start_ns):
     runtime, clock = execution
-    inner_run = Mock(
+    inner_run = ScriptedPolicy(
         send=Mock(
             side_effect=[
-                Step(_trajectory(['a0', 'a1', 'a2', 'a3']), 350_000_000),
-                Step(_trajectory(['b0', 'b1', 'b2'], start_ns), 1_000_000_000),
+                Step(_trajectory(['a0', 'a1', 'a2', 'a3']), At(350_000_000)),
+                Step(_trajectory(['b0', 'b1', 'b2'], start_ns), At(1_000_000_000)),
             ]
         )
     )
-    run = runtime.start(TrajectoryPlayer(), inner_run)
+    run = start_policy(runtime, TrajectoryPlayer(), inner_run)
     try:
         run.send({})
         clock.advance_to_ns(350_000_000)
-        assert run.send({}) == Step({MOTOR: 'b2'}, 1_000_000_000)
+        assert run.send({}) == Step({MOTOR: 'b2'}, At(1_000_000_000))
     finally:
         run.close()
 
@@ -1301,8 +1288,10 @@ def test_player_starts_late_trajectories_at_the_latest_due_command(execution, st
 @pytest.mark.parametrize('update', [{}, _trajectory([], 200_000_000)])
 def test_player_distinguishes_no_update_from_removing_the_future_plan(execution, update):
     runtime, clock = execution
-    inner_run = Mock(send=Mock(side_effect=[Step(_trajectory([0, 1, 2]), 50_000_000), Step(update, 1_000_000_000)]))
-    run = runtime.start(TrajectoryPlayer(), inner_run)
+    inner_run = ScriptedPolicy(
+        send=Mock(side_effect=[Step(_trajectory([0, 1, 2]), At(50_000_000)), Step(update, At(1_000_000_000))])
+    )
+    run = start_policy(runtime, TrajectoryPlayer(), inner_run)
     try:
         run.send({})
         clock.advance_to_ns(50_000_000)
@@ -1310,7 +1299,7 @@ def test_player_distinguishes_no_update_from_removing_the_future_plan(execution,
         clock.advance_to_ns(100_000_000)
         assert run.send({}).commands == {MOTOR: 1}
         clock.advance_to_ns(200_000_000)
-        assert run.send({}) == Step({MOTOR: 2} if not update else {}, 1_000_000_000)
+        assert run.send({}) == Step({MOTOR: 2} if not update else {}, At(1_000_000_000))
     finally:
         run.close()
 
@@ -1319,11 +1308,11 @@ def test_player_context_is_one_remaining_plan_with_exact_replacement_times(execu
     runtime, clock = execution
     first = _trajectory([0, 1, 2, 3])
     second = _trajectory([4, 5], 250_000_000)
-    inner_run = Mock(
-        send=Mock(side_effect=[Step(first, 50_000_000), Step(second, 100_000_000), Step({}, 1_000_000_000)])
+    inner_run = ScriptedPolicy(
+        send=Mock(side_effect=[Step(first, At(50_000_000)), Step(second, At(100_000_000)), Step({}, At(1_000_000_000))])
     )
     player = TrajectoryPlayer(plan_key='remaining', record_stats=False)
-    run = runtime.start(spec.from_spec(player.to_spec()), inner_run)
+    run = start_policy(runtime, spec.from_spec(player.to_spec()), inner_run, offered=(POSITION,))
     try:
         run.send({POSITION: 42})
         assert inner_run.send.call_args.args[0]['remaining'] == []
@@ -1340,24 +1329,23 @@ def test_player_context_is_one_remaining_plan_with_exact_replacement_times(execu
         assert context[POSITION] == 44
         assert [point.commands[MOTOR] for point in context['remaining']] == [1, 2, 4, 5]
         assert [point.due_ns for point in context['remaining']] == [100_000_000, 200_000_000, 250_000_000, 350_000_000]
-        assert runtime.metadata_snapshot() == {}
     finally:
         run.close()
 
 
 def test_player_context_includes_the_current_action_without_reissuing_it(execution):
     runtime, clock = execution
-    inner_run = Mock(
+    inner_run = ScriptedPolicy(
         send=Mock(
             side_effect=[
-                Step(_trajectory([0, 1, 2]), 50_000_000),
-                Step({}, 150_000_000),
-                Step({}, 300_000_000),
-                Step({}, 1_000_000_000),
+                Step(_trajectory([0, 1, 2]), At(50_000_000)),
+                Step({}, At(150_000_000)),
+                Step({}, At(300_000_000)),
+                Step({}, At(1_000_000_000)),
             ]
         )
     )
-    run = runtime.start(TrajectoryPlayer(plan_key=policy_keys.PLAN), inner_run)
+    run = start_policy(runtime, TrajectoryPlayer(plan_key=policy_keys.PLAN), inner_run)
     try:
         assert run.send({}).commands == {MOTOR: 0}
         for now_ns, commands, context in [
@@ -1381,12 +1369,15 @@ def test_player_context_includes_the_current_action_without_reissuing_it(executi
 
 def test_player_context_keeps_the_plan_at_observation_time(execution):
     runtime, clock = execution
-    inner_run = Mock(
+    inner_run = ScriptedPolicy(
         send=Mock(
-            side_effect=[Step(_trajectory([0, 1, 2]), 50_000_000), Step(_trajectory([9], 100_000_000), 500_000_000)]
+            side_effect=[
+                Step(_trajectory([0, 1, 2]), At(50_000_000)),
+                Step(_trajectory([9], 100_000_000), At(500_000_000)),
+            ]
         )
     )
-    run = runtime.start(TrajectoryPlayer(plan_key=policy_keys.PLAN), inner_run)
+    run = start_policy(runtime, TrajectoryPlayer(plan_key=policy_keys.PLAN), inner_run, offered=(policy_keys.PLAN,))
     try:
         run.send({})
         first_obs = inner_run.send.call_args.args[0]
@@ -1403,23 +1394,23 @@ def test_player_context_keeps_the_plan_at_observation_time(execution):
 
 def test_player_context_holds_the_previous_command_across_a_gap(execution):
     runtime, clock = execution
-    inner_run = Mock(
+    inner_run = ScriptedPolicy(
         send=Mock(
             side_effect=[
-                Step(_trajectory([1]), 50_000_000),
-                Step(_trajectory([2], 300_000_000), 200_000_000),
-                Step({}, 400_000_000),
-                Step({}, 1_000_000_000),
+                Step(_trajectory([1]), At(50_000_000)),
+                Step(_trajectory([2], 300_000_000), At(200_000_000)),
+                Step({}, At(400_000_000)),
+                Step({}, At(1_000_000_000)),
             ]
         )
     )
-    run = runtime.start(TrajectoryPlayer(plan_key=policy_keys.PLAN), inner_run)
+    run = start_policy(runtime, TrajectoryPlayer(plan_key=policy_keys.PLAN), inner_run)
     try:
         assert run.send({}).commands == {MOTOR: 1}
         clock.advance_to_ns(50_000_000)
         assert run.send({}).commands == {}
         clock.advance_to_ns(200_000_000)
-        assert run.send({}) == Step({}, 300_000_000)
+        assert run.send({}) == Step({}, At(300_000_000))
         prefix = inner_run.send.call_args.args[0][policy_keys.PLAN]
         assert [point.commands[MOTOR] for point in prefix] == [1, 2]
         assert [point.due_ns for point in prefix] == [0, 300_000_000]
@@ -1435,9 +1426,11 @@ def test_player_context_holds_the_previous_command_across_a_gap(execution):
 
 def test_player_interprets_inner_commands_and_returns_its_end(execution):
     runtime, _ = execution
-    inner_run = Mock(send=Mock(side_effect=[Step(_trajectory([42]), 0), StopIteration(PolicyEnd.COMPLETE)]))
-    run = runtime.start(TrajectoryPlayer(), inner_run)
-    assert run.send({}) == Step({MOTOR: 42}, 0)
+    inner_run = ScriptedPolicy(
+        send=Mock(side_effect=[Step(_trajectory([42]), At(0)), StopIteration(PolicyEnd.COMPLETE)])
+    )
+    run = start_policy(runtime, TrajectoryPlayer(), inner_run)
+    assert run.send({}) == Step({MOTOR: 42}, At(0))
     with pytest.raises(StopIteration) as end:
         run.send({})
     assert end.value.value is PolicyEnd.COMPLETE
@@ -1449,8 +1442,8 @@ def test_trajectory_rejects_invalid_timing(execution, fps):
     update: dict[str, Any] = {'commands': [{MOTOR: 1}], 'start_ns': 0, 'fps': fps, 'end_ns': PERIOD_NS}
     with pytest.raises(ValueError):
         Trajectory(**update)
-    inner_run = Mock(send=Mock(return_value=Step(update, 0)))
-    run = runtime.start(TrajectoryPlayer(), inner_run)
+    inner_run = ScriptedPolicy(send=Mock(return_value=Step(update, At(0))))
+    run = start_policy(runtime, TrajectoryPlayer(), inner_run)
     with pytest.raises(ValueError):
         run.send({})
 
@@ -1461,14 +1454,18 @@ def test_trajectory_rejects_an_end_outside_its_duration(end_ns):
         Trajectory([{MOTOR: 1}, {MOTOR: 2}], 0, 10, end_ns)
 
 
-def test_chunked_history_only_answer_preserves_playback_and_updates_duration(execution, monkeypatch):
+def test_chunked_history_only_answer_preserves_playback_and_updates_duration(
+    execution: tuple[Executor, VirtualClock], monkeypatch: pytest.MonkeyPatch, statics: dict[str, Any]
+):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     estimate_run = Mock(update=Mock(return_value=0.1))
     estimate = Mock(run=Mock(return_value=estimate_run))
-    run = runtime.start(
-        Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=estimate)), Mock()
+    run = start_policy(
+        runtime,
+        Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=estimate)),
+        Mock(),
     )
     try:
         run.send({})
@@ -1480,7 +1477,7 @@ def test_chunked_history_only_answer_preserves_playback_and_updates_duration(exe
         model.answer_with(None)
         assert run.send({}).commands == {}
         assert estimate_run.update.call_args.args[0] == pytest.approx(0.05)
-        assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.SCHEDULED}'] == 3
+        assert statics[eval_keys.SCHEDULE][eval_keys.SCHEDULED] == 3
     finally:
         run.close()
 
@@ -1506,17 +1503,15 @@ def test_existing_codecs_decode_wire_arrays_and_timing_for_the_player(execution)
     }
     outputs = {'next_inference_ns': 1_000_000_000}
 
-    def predictions():
-        yield
-        yield Step(serialization.deserialise(serialization.serialise(response)), 1_000_000_000, outputs=outputs)
-
-    inner_run = predictions()
-    next(inner_run)
-    decoded_run = codec.wrap(inner_run)
-    run = runtime.start(TrajectoryPlayer(), decoded_run)
+    predictions = ScriptedPolicy(
+        lambda obs: Step(
+            serialization.deserialise(serialization.serialise(response)), At(1_000_000_000), outputs=outputs
+        )
+    )
+    run = start_policy(runtime, Sequential(TrajectoryPlayer(), codec, predictions))
     try:
         first_step = run.send({})
-        assert first_step == Step({}, 50_000_000, outputs=outputs)
+        assert first_step == Step({}, At(50_000_000), outputs=outputs)
         assert first_step.outputs is outputs
         clock.advance_to_ns(50_000_000)
         first = run.send({})
@@ -1526,11 +1521,9 @@ def test_existing_codecs_decode_wire_arrays_and_timing_for_the_player(execution)
         second = run.send({})
         np.testing.assert_array_equal(second.commands[keys.ROBOT_COMMAND].positions, [3, 4])
         assert second.commands[keys.TARGET_GRIP] == 0.2
-        assert second.resume_at_ns == 1_000_000_000
+        assert second.wake.at_ns == 1_000_000_000
     finally:
         run.close()
-        decoded_run.close()
-        inner_run.close()
     assert codec.wrap(lambda obs: None)({}) is None
 
 
@@ -1542,7 +1535,7 @@ class Rig:
 
     def __init__(self, runtime, clock, schedule):
         self._clock = clock
-        self.run = runtime.start(schedule, Mock())
+        self.run = start_policy(runtime, schedule, Mock(), offered=(POSITION,))
         self.position = '--'
         self.executed: list = []
 
@@ -1557,8 +1550,8 @@ class Rig:
 class ObservingModel(SlowModel):
     """A ``SlowModel`` that records the last command each call saw."""
 
-    def __init__(self, runtime):
-        super().__init__(runtime)
+    def __init__(self, clock: pimm.Clock):
+        super().__init__(clock)
         self.seen: list = []
 
     def submit(self, function, obs):
@@ -1569,13 +1562,25 @@ class ObservingModel(SlowModel):
 @pytest.mark.parametrize('status', list(RobotStatus))
 @pytest.mark.parametrize('arm', [None, *keys.BIMANUAL_ARMS])
 @pytest.mark.parametrize('replan_on_error', [False, True])
-def test_errors_bring_inference_and_playback_forward_when_enabled(execution, monkeypatch, status, arm, replan_on_error):
+def test_errors_bring_inference_and_playback_forward_when_enabled(
+    execution: tuple[Executor, VirtualClock],
+    monkeypatch: pytest.MonkeyPatch,
+    status: RobotStatus,
+    arm: str | None,
+    replan_on_error: bool,
+    statics: dict[str, Any],
+):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     channel = f'{keys.arm_channel(keys.ROBOT_STATE, arm)}{keys.STATUS_SUFFIX}'
 
-    run = runtime.start(Sequential(TrajectoryPlayer(replan_on_error=replan_on_error), ChunkedSchedule(fps=10)), Mock())
+    run = start_policy(
+        runtime,
+        Sequential(TrajectoryPlayer(replan_on_error=replan_on_error), ChunkedSchedule(fps=10)),
+        Mock(),
+        offered=(keys.ROBOT_STATUS, channel, POSITION),
+    )
     try:
         run.send({})
         model.answer_with([{MOTOR: (1, index)} for index in range(5)])
@@ -1587,25 +1592,35 @@ def test_errors_bring_inference_and_playback_forward_when_enabled(execution, mon
         if replan_on_error and status is RobotStatus.ERROR:
             model.answer_with([{MOTOR: (2, index)} for index in range(5)])
             step = run.send(obs)
-            assert step == Step({MOTOR: (2, 0)}, 2 * PERIOD_NS)
+            assert step == Step({MOTOR: (2, 0)}, At(2 * PERIOD_NS))
             assert model.requests == [
                 initial,
                 {**obs, policy_keys.REPLAN_NOW: True, CALL_ID: 1, CALL_TIMINGS: [{CALL_ID: 0, ELAPSED_SEC: 0.0}]},
             ]
-            assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 4
+            assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 4
         else:
-            assert step == Step({MOTOR: (1, 1)}, 2 * PERIOD_NS)
+            assert step == Step({MOTOR: (1, 1)}, At(2 * PERIOD_NS))
             assert model.requests == [initial]
     finally:
         run.close()
 
 
 @pytest.mark.parametrize('initial_status', [RobotStatus.AVAILABLE, RobotStatus.ERROR])
-def test_repeated_errors_keep_one_recovery_request_and_play_its_answer(execution, monkeypatch, initial_status):
+def test_repeated_errors_keep_one_recovery_request_and_play_its_answer(
+    execution: tuple[Executor, VirtualClock],
+    monkeypatch: pytest.MonkeyPatch,
+    initial_status: RobotStatus,
+    statics: dict[str, Any],
+):
     runtime, clock = execution
-    model = ObservingModel(runtime)
+    model = ObservingModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)), Mock())
+    run = start_policy(
+        runtime,
+        Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)),
+        Mock(),
+        offered=(POSITION, keys.ROBOT_STATUS),
+    )
     try:
         run.send({POSITION: 0, keys.ROBOT_STATUS: initial_status})
         model.answer('a', length=5)
@@ -1616,10 +1631,10 @@ def test_repeated_errors_keep_one_recovery_request_and_play_its_answer(execution
             step = run.send(fault)
             assert step.commands == {}
             assert len(model.calls) == 2
-        assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 4
+        assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 4
         assert model.seen == [0, 1]
         model.answer('b', length=5)
-        assert run.send(fault) == Step({MOTOR: 'b0'}, 3 * PERIOD_NS)
+        assert run.send(fault) == Step({MOTOR: 'b0'}, At(3 * PERIOD_NS))
         assert len(model.calls) == 2
         clock.advance_to_ns(3 * PERIOD_NS)
         run.send(fault)
@@ -1631,13 +1646,15 @@ def test_repeated_errors_keep_one_recovery_request_and_play_its_answer(execution
 @pytest.mark.parametrize('ready_at_error', [False, True])
 def test_errors_keep_an_existing_request_but_discard_its_prediction(execution, monkeypatch, ready_at_error):
     runtime, clock = execution
-    model = ObservingModel(runtime)
+    model = ObservingModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(
+    run = start_policy(
+        runtime,
         Sequential(
             TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=ConstantDuration(0.3))
         ),
         Mock(),
+        offered=(POSITION, keys.ROBOT_STATUS),
     )
     try:
         run.send({POSITION: 0})
@@ -1672,13 +1689,15 @@ def test_errors_keep_an_existing_request_but_discard_its_prediction(execution, m
 
 def test_errors_replace_a_prefetched_chunk_before_its_playback_starts(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(
+    run = start_policy(
+        runtime,
         Sequential(
             TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=ConstantDuration(0.3))
         ),
         Mock(),
+        offered=(keys.ROBOT_STATUS,),
     )
     try:
         run.send({})
@@ -1700,10 +1719,15 @@ def test_errors_replace_a_prefetched_chunk_before_its_playback_starts(execution,
 
 
 def test_a_failed_request_before_the_error_still_raises(execution, monkeypatch):
-    runtime, _ = execution
+    runtime, clock = execution
     future = Future()
-    monkeypatch.setattr(runtime, 'submit', Mock(return_value=_FutureAnswer(future, runtime)))
-    run = runtime.start(Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)), Mock())
+    monkeypatch.setattr(runtime, 'submit', Mock(return_value=_FutureAnswer(future, clock)))
+    run = start_policy(
+        runtime,
+        Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)),
+        Mock(),
+        offered=(keys.ROBOT_STATUS,),
+    )
     run.send({})
     future.set_exception(RuntimeError('inference failed'))
     with pytest.raises(RuntimeError, match='inference failed'):
@@ -1715,16 +1739,16 @@ def test_a_failed_request_before_the_error_still_raises(execution, monkeypatch):
 def test_schedulers_keep_one_pending_call_and_close_it(execution, monkeypatch, rtc, fail):
     runtime, clock = execution
     future = Future()
-    submit = Mock(return_value=_FutureAnswer(future, runtime))
+    submit = Mock(return_value=_FutureAnswer(future, clock))
     monkeypatch.setattr(runtime, 'submit', submit)
     schedule = (
         RTCSchedule(fps=10, call_after_sec=0, latency_estimate=ConstantDuration()) if rtc else ChunkedSchedule(fps=10)
     )
-    run = runtime.start(schedule, Mock())
+    run = start_policy(runtime, schedule, Mock(), offered=(policy_keys.PLAN,))
     try:
         for now_ns in (0, PERIOD_NS, 5 * PERIOD_NS):
             clock.advance_to_ns(now_ns)
-            assert run.send({policy_keys.PLAN: []}) == Step({}, now_ns)
+            assert run.send({policy_keys.PLAN: []}) == Step({}, OnAnswer(submit.return_value))
         assert submit.call_count == 1
         if fail:
             future.set_exception(RuntimeError('inference failed'))
@@ -1738,12 +1762,12 @@ def test_schedulers_keep_one_pending_call_and_close_it(execution, monkeypatch, r
 
 def test_chunked_schedule_starts_the_first_trajectory_when_the_answer_is_read(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     clock.advance_to_ns(250_000_000)
     obs = {POSITION: 42}
     chunk = [{MOTOR: 1}, {MOTOR: 2}]
-    run = runtime.start(ChunkedSchedule(fps=10), Mock())
+    run = start_policy(runtime, ChunkedSchedule(fps=10), Mock(), offered=obs)
     try:
         run.send(obs)
         clock.advance_to_ns(300_000_000)
@@ -1751,7 +1775,7 @@ def test_chunked_schedule_starts_the_first_trajectory_when_the_answer_is_read(ex
         clock.advance_to_ns(350_000_000)
         step = run.send({POSITION: 43})
         assert Trajectory(**step.commands) == Trajectory(chunk, 350_000_000, 10, 550_000_000)
-        assert step.resume_at_ns == 550_000_000
+        assert step.wake.at_ns == 550_000_000
         assert model.requests == [{**obs, CALL_ID: 0, CALL_TIMINGS: []}]
     finally:
         run.close()
@@ -1761,12 +1785,12 @@ def test_chunked_schedule_starts_the_first_trajectory_when_the_answer_is_read(ex
 @pytest.mark.parametrize('rtc', [False, True])
 def test_scheduler_replans_only_when_requested_by_the_observation(execution, monkeypatch, override, rtc):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     schedule = (
         RTCSchedule(fps=10, call_after_sec=0.5, latency_estimate=ConstantDuration()) if rtc else ChunkedSchedule(fps=10)
     )
-    run = runtime.start(schedule, Mock())
+    run = start_policy(runtime, schedule, Mock(), offered=(keys.ROBOT_STATUS, policy_keys.REPLAN_NOW))
     try:
         run.send({})
         model.answer('a', length=5)
@@ -1787,19 +1811,23 @@ def test_scheduler_replans_only_when_requested_by_the_observation(execution, mon
             assert Trajectory(**step.commands).start_ns == 2 * PERIOD_NS
         else:
             assert model.requests == [initial]
-            assert step == Step({}, 5 * PERIOD_NS)
+            assert step == Step({}, At(5 * PERIOD_NS))
     finally:
         run.close()
 
 
-def test_player_requests_replanning_only_at_the_start_of_recovery(execution):
+@pytest.mark.parametrize('status', [RobotStatus.ERROR, Sample(RobotStatus.ERROR, 1, 2)])
+def test_player_requests_replanning_only_at_the_start_of_recovery(
+    execution: tuple, status: RobotStatus | Sample[RobotStatus]
+):
     runtime, clock = execution
-    inner = Mock(send=Mock(return_value=Step({}, PERIOD_NS)))
-    run = runtime.start(TrajectoryPlayer(replan_on_error=True), inner)
-    fault = {keys.ROBOT_STATUS: RobotStatus.ERROR}
+    inner = ScriptedPolicy(send=Mock(return_value=Step({}, At(PERIOD_NS))))
+    run = start_policy(runtime, TrajectoryPlayer(replan_on_error=True), inner, offered=(keys.ROBOT_STATUS,))
+    fault = {keys.ROBOT_STATUS: status}
     try:
         run.send(fault)
         assert inner.send.call_args.args[0][policy_keys.REPLAN_NOW] is True
+        assert inner.send.call_args.args[0][keys.ROBOT_STATUS] is status
         clock.advance_to_ns(PERIOD_NS // 2)
         run.send(fault)
         assert inner.send.call_count == 1
@@ -1815,7 +1843,7 @@ def test_player_requests_replanning_only_at_the_start_of_recovery(execution):
 @pytest.mark.parametrize('replan_on_error', [False, True])
 def test_serialized_error_replanning_preserves_the_behavior(execution, monkeypatch, replan_on_error):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     definition = Sequential(TrajectoryPlayer(replan_on_error=replan_on_error), ChunkedSchedule(fps=10))
     encoded = json.loads(json.dumps(definition.to_spec()))
@@ -1823,7 +1851,7 @@ def test_serialized_error_replanning_preserves_the_behavior(execution, monkeypat
     assert encoded[SEQ][1][VERSION] == 1
     rebuilt = spec.from_spec(encoded)
     assert rebuilt.to_spec() == encoded
-    run = runtime.start(rebuilt, Mock())
+    run = start_policy(runtime, rebuilt, Mock(), offered=(keys.ROBOT_STATUS,))
     try:
         run.send({})
         model.answer('a', length=5)
@@ -1837,12 +1865,12 @@ def test_serialized_error_replanning_preserves_the_behavior(execution, monkeypat
 
 def test_v2_keeps_its_chunk_and_inference_deadline_on_error(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     declared = {NAME: CHUNKED_SCHEDULE, VERSION: 2, ARGS: {ChunkedSchedule.FPS_ARG: 10}}
     schedule = spec.from_spec(declared)
     assert schedule.to_spec() == Sequential(TrajectoryPlayer(replan_on_error=False), ChunkedSchedule(fps=10)).to_spec()
-    run = runtime.start(schedule, Mock())
+    run = start_policy(runtime, schedule, Mock(), offered=(keys.ROBOT_STATUS,))
     try:
         run.send({keys.ROBOT_STATUS: RobotStatus.ERROR})
         model.answer_with([{MOTOR: index} for index in range(5)])
@@ -1862,9 +1890,15 @@ def test_v2_keeps_its_chunk_and_inference_deadline_on_error(execution, monkeypat
     [{}, {'record_stats': False}, {'replan_on_error': False}, {'record_stats': False, 'replan_on_error': False}],
 )
 @pytest.mark.parametrize('version', [3, LATEST])
-def test_v3_specs_preserve_playback_and_recovery_options(execution, monkeypatch, options, version):
+def test_v3_specs_preserve_playback_and_recovery_options(
+    execution: tuple[Executor, VirtualClock],
+    monkeypatch: pytest.MonkeyPatch,
+    options: dict[str, bool],
+    version: int | Literal['latest'],
+    statics: dict[str, Any],
+):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     declared = component(CHUNKED_SCHEDULE, version=version, fps=10, horizon_sec=0.15, inference_lead=0.05, **options)
     schedule = spec.from_spec(declared)
@@ -1875,11 +1909,11 @@ def test_v3_specs_preserve_playback_and_recovery_options(execution, monkeypatch,
         ChunkedSchedule(fps=10, horizon_sec=0.15, inference_lead=ConstantDuration(0.05)),
     )
     assert schedule.to_spec() == expected.to_spec()
-    run = runtime.start(schedule, Mock())
+    run = start_policy(runtime, schedule, Mock(), offered=(keys.ROBOT_STATUS,))
     try:
         run.send({})
         model.answer_with([{MOTOR: index} for index in range(5)])
-        assert run.send({}) == Step({MOTOR: 0}, PERIOD_NS)
+        assert run.send({}) == Step({MOTOR: 0}, At(PERIOD_NS))
         clock.advance_to_ns(PERIOD_NS // 2)
         step = run.send({keys.ROBOT_STATUS: RobotStatus.ERROR})
         replans = options.get('replan_on_error', True)
@@ -1888,9 +1922,7 @@ def test_v3_specs_preserve_playback_and_recovery_options(execution, monkeypatch,
             step = run.send({keys.ROBOT_STATUS: RobotStatus.ERROR})
         assert step.commands == ({MOTOR: 0} if replans else {})
         assert len(model.calls) == (2 if replans else 1)
-        assert (f'{eval_keys.SCHEDULE}.{eval_keys.SCHEDULED}' in runtime.metadata_snapshot()) == options.get(
-            'record_stats', True
-        )
+        assert (eval_keys.SCHEDULE in statics) == options.get('record_stats', True)
     finally:
         run.close()
 
@@ -1903,7 +1935,7 @@ def test_legacy_rtc_reports_measured_delays_and_resets_its_estimate_between_runs
     def submit(function, obs):
         future = Future()
         pending.append((future, function, obs))
-        return _FutureAnswer(future, runtime)
+        return _FutureAnswer(future, clock)
 
     def infer(obs):
         seen.append(dict(obs))
@@ -1920,13 +1952,13 @@ def test_legacy_rtc_reports_measured_delays_and_resets_its_estimate_between_runs
     )
     for _ in range(2):
         seen.clear()
-        run = runtime.start(stack, infer)
+        run = start_policy(runtime, stack, infer)
         try:
             run.send({})
             for delay in (0.1, 0.6, 0.2, 0.1, 0.1):
                 future, function, obs = pending.pop(0)
                 commands = function(obs)
-                clock.advance_to_ns(runtime.time_ns + round(delay * 1e9))
+                clock.advance_to_ns(clock.now_ns() + round(delay * 1e9))
                 future.set_result(commands)
                 run.send({})
             assert [obs[RTCScheduleV1.MEASURED_LATENCY_SEC] for obs in seen] == [None, 0.1, 0.6, 0.2, 0.1]
@@ -1942,9 +1974,9 @@ def test_legacy_rtc_reports_measured_delays_and_resets_its_estimate_between_runs
             pending.clear()
 
 
-def test_a_slow_answer_is_asked_for_when_the_last_waypoint_is_due(execution, monkeypatch):
+def test_a_slow_answer_is_asked_for_when_the_last_waypoint_is_due(execution, monkeypatch, statics: dict[str, Any]):
     runtime, clock = execution
-    model = ObservingModel(runtime)
+    model = ObservingModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     rig = Rig(
         runtime,
@@ -1965,12 +1997,12 @@ def test_a_slow_answer_is_asked_for_when_the_last_waypoint_is_due(execution, mon
     # Inference starts on the final waypoint's tick, using the observation read before that command.
     assert [command for command in rig.executed if command != '--'] == ['a0', 'a1', 'a2', 'b0', 'b1', 'b2', 'c0', 'c1']
     assert model.seen == ['--', 'a1', 'b1']
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 0
+    assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 0
 
 
 def test_a_fast_answer_is_asked_for_its_delay_before_the_chunk_ends(execution, monkeypatch):
     runtime, clock = execution
-    model = ObservingModel(runtime)
+    model = ObservingModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     rig = Rig(
         runtime,
@@ -1984,15 +2016,15 @@ def test_a_fast_answer_is_asked_for_its_delay_before_the_chunk_ends(execution, m
         rig.tick(0)
         clock.advance_to_ns(50_000_000)
         model.answer('a', length=3)
-        assert rig.tick(50_000_000) == Step({MOTOR: 'a0'}, 150_000_000)
-        assert rig.tick(250_000_000) == Step({MOTOR: 'a2'}, 300_000_000)
+        assert rig.tick(50_000_000) == Step({MOTOR: 'a0'}, At(150_000_000))
+        assert rig.tick(250_000_000) == Step({MOTOR: 'a2'}, At(300_000_000))
         # The chunk ends at 350 ms and the last call took 50 ms, so the next call starts at 300 ms, after a2 went
         # out.
         rig.tick(300_000_000)
         model.answer('b', length=3)
         # The answer is early: the last waypoint keeps its full period.
-        assert rig.tick(320_000_000) == Step({}, 350_000_000)
-        assert rig.tick(350_000_000) == Step({MOTOR: 'b0'}, 450_000_000)
+        assert rig.tick(320_000_000) == Step({}, At(350_000_000))
+        assert rig.tick(350_000_000) == Step({MOTOR: 'b0'}, At(450_000_000))
     finally:
         rig.run.close()
     assert [time_ns for time_ns, _ in model.calls] == [0, 300_000_000]
@@ -2001,7 +2033,7 @@ def test_a_fast_answer_is_asked_for_its_delay_before_the_chunk_ends(execution, m
 
 def test_a_lead_of_the_whole_chunk_calls_again_in_the_round_that_reads_the_answer(execution, monkeypatch):
     runtime, clock = execution
-    model = ObservingModel(runtime)
+    model = ObservingModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     # One command for each call, played at once, as the teleop service declares.
     rig = Rig(
@@ -2023,7 +2055,9 @@ def test_a_lead_of_the_whole_chunk_calls_again_in_the_round_that_reads_the_answe
     assert model.seen == ['--', '--', 'a0']
 
 
-def test_an_early_answer_keeps_a_late_final_waypoint_and_observes_the_previous_one(execution, monkeypatch):
+def test_an_early_answer_keeps_a_late_final_waypoint_and_observes_the_previous_one(
+    execution: tuple[Executor, VirtualClock], monkeypatch: pytest.MonkeyPatch, statics: dict[str, Any]
+):
     runtime, clock = execution
     first = Future()
     answers = iter([first, None])
@@ -2035,7 +2069,7 @@ def test_an_early_answer_keeps_a_late_final_waypoint_and_observes_the_previous_o
         if pending is None:
             pending = Future()
             pending.set_result([{MOTOR: f'b{i}'} for i in range(3)])
-        return _FutureAnswer(pending, runtime)
+        return _FutureAnswer(pending, clock)
 
     monkeypatch.setattr(runtime, 'submit', submit)
     rig = Rig(
@@ -2057,18 +2091,20 @@ def test_an_early_answer_keeps_a_late_final_waypoint_and_observes_the_previous_o
     # The late tick requests inference before emitting a2; the ready answer waits until the chunk ends.
     assert seen == ['--', 'a1']
     assert [command for command in rig.executed if command != '--'] == ['a0', 'a1', 'a2', 'b0', 'b1', 'b2']
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 0
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.GAP_MAX_MS}'] == 150.0
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.DROPPED] == 0
+    assert schedule[eval_keys.GAP_MAX_MS] == 150.0
 
 
 @pytest.mark.parametrize('first_new_ms, new_index', [(500, 0), (650, 1)])
 def test_prefetched_chunk_resets_gap_when_execution_crosses_its_boundary(
-    execution, monkeypatch, first_new_ms, new_index
+    execution, monkeypatch, first_new_ms, new_index, statics: dict[str, Any]
 ):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(
+    run = start_policy(
+        runtime,
         Sequential(
             TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=ConstantDuration(0.2))
         ),
@@ -2087,18 +2123,19 @@ def test_prefetched_chunk_resets_gap_when_execution_crosses_its_boundary(
     finally:
         run.close()
     assert [time for time, _ in model.calls] == [0, 300_000_000]
-    metadata = runtime.metadata_snapshot()
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.GAP_MAX_MS}'] == 100.0
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.SCHEDULED}'] == 10
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.EMITTED}'] == 6
-    assert metadata[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == new_index
+    schedule = statics[eval_keys.SCHEDULE]
+    assert schedule[eval_keys.GAP_MAX_MS] == 100.0
+    assert schedule[eval_keys.SCHEDULED] == 10
+    assert schedule[eval_keys.EMITTED] == 6
+    assert schedule[eval_keys.DROPPED] == new_index
 
 
-def test_answer_between_emits_keeps_the_old_chunk_gap_history(execution, monkeypatch):
+def test_answer_between_emits_keeps_the_old_chunk_gap_history(execution, monkeypatch, statics: dict[str, Any]):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(
+    run = start_policy(
+        runtime,
         Sequential(
             TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=ConstantDuration(0.15))
         ),
@@ -2120,14 +2157,17 @@ def test_answer_between_emits_keeps_the_old_chunk_gap_history(execution, monkeyp
         assert run.send({}).commands == {MOTOR: 'a2'}
     finally:
         run.close()
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.GAP_MAX_MS}'] == 150.0
+    assert statics[eval_keys.SCHEDULE][eval_keys.GAP_MAX_MS] == 150.0
 
 
-def test_an_early_answer_keeps_every_remaining_action_and_wakes_between_waypoints(execution, monkeypatch):
+def test_an_early_answer_keeps_every_remaining_action_and_wakes_between_waypoints(
+    execution: tuple[Executor, VirtualClock], monkeypatch: pytest.MonkeyPatch, statics: dict[str, Any]
+):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(
+    run = start_policy(
+        runtime,
         Sequential(
             TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=ConstantDuration(0.25))
         ),
@@ -2137,31 +2177,32 @@ def test_an_early_answer_keeps_every_remaining_action_and_wakes_between_waypoint
         run.send({})
         clock.advance_to_ns(100_000_000)
         model.answer('a', length=5)
-        assert run.send({}) == Step({MOTOR: 'a0'}, 200_000_000)
+        assert run.send({}) == Step({MOTOR: 'a0'}, At(200_000_000))
         clock.advance_to_ns(200_000_000)
-        assert run.send({}) == Step({MOTOR: 'a1'}, 300_000_000)
+        assert run.send({}) == Step({MOTOR: 'a1'}, At(300_000_000))
         clock.advance_to_ns(300_000_000)
-        assert run.send({}) == Step({MOTOR: 'a2'}, 350_000_000)
+        assert run.send({}) == Step({MOTOR: 'a2'}, At(350_000_000))
         clock.advance_to_ns(350_000_000)
-        assert run.send({}) == Step({}, 350_000_000)
+        assert run.send({}) == Step({}, At(400_000_000) | OnAnswer(model.pending))
         clock.advance_to_ns(360_000_000)
         model.answer('b', length=3)
-        assert run.send({}) == Step({}, 400_000_000)
+        assert run.send({}) == Step({}, At(400_000_000))
         for now, action, wake in [(400, 'a3', 500), (500, 'a4', 600), (600, 'b0', 650)]:
             clock.advance_to_ns(now * 1_000_000)
-            assert run.send({}) == Step({MOTOR: action}, wake * 1_000_000)
+            assert run.send({}) == Step({MOTOR: action}, At(wake * 1_000_000))
     finally:
         run.close()
     assert [time for time, _ in model.calls] == [0, 350_000_000]
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 0
+    assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 0
 
 
 @pytest.mark.parametrize('lead_sec', [0.3, 10.0, 1e308])
 def test_a_lead_cannot_queue_more_than_the_next_chunk(execution, monkeypatch, lead_sec):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(
+    run = start_policy(
+        runtime,
         Sequential(
             TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=ConstantDuration(lead_sec))
         ),
@@ -2170,10 +2211,10 @@ def test_a_lead_cannot_queue_more_than_the_next_chunk(execution, monkeypatch, le
     try:
         run.send({})
         model.answer_with([{MOTOR: (1, i)} for i in range(3)])
-        assert run.send({}) == Step({MOTOR: (1, 0)}, 0)
+        assert run.send({}) == Step({MOTOR: (1, 0)}, At(PERIOD_NS) | OnAnswer(model.pending))
         model.answer_with([{MOTOR: (2, i)} for i in range(3)])
-        assert run.send({}) == Step({}, PERIOD_NS)
-        assert run.send({}) == Step({}, PERIOD_NS)
+        assert run.send({}) == Step({}, At(PERIOD_NS))
+        assert run.send({}) == Step({}, At(PERIOD_NS))
         assert [time for time, _ in model.calls] == [0, 0]
         for index in range(1, 9):
             clock.advance_to_ns(index * PERIOD_NS)
@@ -2190,10 +2231,12 @@ def test_a_lead_cannot_queue_more_than_the_next_chunk(execution, monkeypatch, le
 )
 def test_delay_based_leads_use_completed_calls(execution, monkeypatch, lead, call_ns):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(
-        Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=lead)), Mock()
+    run = start_policy(
+        runtime,
+        Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=lead)),
+        Mock(),
     )
     try:
         run.send({})
@@ -2207,7 +2250,7 @@ def test_delay_based_leads_use_completed_calls(execution, monkeypatch, lead, cal
         model.answer('b', length=5)
         run.send({})
         clock.advance_to_ns(call_ns - 1)
-        assert run.send({}).resume_at_ns == call_ns
+        assert run.send({}).wake.at_ns == call_ns
         assert len(model.calls) == 2
         clock.advance_to_ns(call_ns)
         run.send({})
@@ -2233,7 +2276,7 @@ class PeakDuration(DurationEstimate):
 @pytest.mark.parametrize('rtc', [False, True])
 def test_estimator_histories_are_episode_local(execution, monkeypatch, rtc, estimate_factory):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     estimate = estimate_factory()
     estimate.run().update(0.4)
@@ -2247,7 +2290,7 @@ def test_estimator_histories_are_episode_local(execution, monkeypatch, rtc, esti
     )
     for start_ns, delay_ns in ((0, 300_000_000), (2_000_000_000, 100_000_000)):
         clock.advance_to_ns(start_ns)
-        run = runtime.start(schedule, Mock())
+        run = start_policy(runtime, schedule, Mock())
         try:
             run.send({})
             clock.advance_to_ns(start_ns + delay_ns)
@@ -2267,9 +2310,10 @@ def test_estimator_histories_are_episode_local(execution, monkeypatch, rtc, esti
 
 def test_an_empty_chunk_resumes_inference_without_using_the_lead_as_a_delay(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(
+    run = start_policy(
+        runtime,
         Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=ConstantDuration(1))),
         Mock(),
     )
@@ -2277,18 +2321,21 @@ def test_an_empty_chunk_resumes_inference_without_using_the_lead_as_a_delay(exec
         run.send({})
         clock.advance_to_ns(PERIOD_NS)
         model.answer('a', length=0)
-        assert run.send({}) == Step({}, PERIOD_NS)
+        assert run.send({}) == Step({}, OnAnswer(model.pending))
         run.send({})
         assert [time for time, _ in model.calls] == [0, PERIOD_NS]
     finally:
         run.close()
 
 
-def test_an_early_empty_answer_retries_while_the_old_chunk_keeps_running(execution, monkeypatch):
+def test_an_early_empty_answer_retries_while_the_old_chunk_keeps_running(
+    execution: tuple[Executor, VirtualClock], monkeypatch: pytest.MonkeyPatch, statics: dict[str, Any]
+):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
-    run = runtime.start(
+    run = start_policy(
+        runtime,
         Sequential(
             TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=ConstantDuration(0.25))
         ),
@@ -2306,41 +2353,41 @@ def test_an_early_empty_answer_retries_while_the_old_chunk_keeps_running(executi
         run.send({})
         clock.advance_to_ns(360_000_000)
         model.answer('empty', length=0)
-        assert run.send({}) == Step({}, 360_000_000)
+        assert run.send({}) == Step({}, At(400_000_000) | OnAnswer(model.pending))
         run.send({})
         clock.advance_to_ns(370_000_000)
         model.answer('b', length=5)
-        assert run.send({}) == Step({}, 400_000_000)
+        assert run.send({}) == Step({}, At(400_000_000))
         for now, action in ((400, 'a3'), (500, 'a4'), (600, 'b0')):
             clock.advance_to_ns(now * 1_000_000)
             assert run.send({}).commands == {MOTOR: action}
     finally:
         run.close()
     assert [time for time, _ in model.calls] == [0, 350_000_000, 360_000_000]
-    assert runtime.metadata_snapshot()[f'{eval_keys.SCHEDULE}.{eval_keys.DROPPED}'] == 0
+    assert statics[eval_keys.SCHEDULE][eval_keys.DROPPED] == 0
 
 
 def test_lead_and_handoff_use_the_horizon_truncated_end(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     schedule = Sequential(
         TrajectoryPlayer(replan_on_error=True),
         ChunkedSchedule(fps=10, horizon_sec=0.15, inference_lead=ConstantDuration(0.1)),
     )
-    run = runtime.start(schedule, Mock())
+    run = start_policy(runtime, schedule, Mock())
     try:
         run.send({})
         model.answer_with([{MOTOR: i} for i in range(5)])
-        assert run.send({}) == Step({MOTOR: 0}, 50_000_000)
+        assert run.send({}) == Step({MOTOR: 0}, At(50_000_000))
         clock.advance_to_ns(50_000_000)
         run.send({})
         model.answer_with([{MOTOR: i} for i in range(5)])
-        assert run.send({}) == Step({}, 100_000_000)
+        assert run.send({}) == Step({}, At(100_000_000))
         clock.advance_to_ns(100_000_000)
-        assert run.send({}) == Step({MOTOR: 1}, 150_000_000)
+        assert run.send({}) == Step({MOTOR: 1}, At(150_000_000))
         clock.advance_to_ns(150_000_000)
-        assert run.send({}) == Step({MOTOR: 0}, 200_000_000)
+        assert run.send({}) == Step({MOTOR: 0}, At(200_000_000))
         assert [time for time, _ in model.calls] == [0, 50_000_000]
     finally:
         run.close()
@@ -2348,13 +2395,13 @@ def test_lead_and_handoff_use_the_horizon_truncated_end(execution, monkeypatch):
 
 def _rtc(execution, monkeypatch, call_after_sec, latency_estimate):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     schedule = Sequential(
         TrajectoryPlayer(plan_key=policy_keys.PLAN, record_stats=False),
         RTCSchedule(fps=10, call_after_sec=call_after_sec, latency_estimate=latency_estimate),
     )
-    run = runtime.start(schedule, Mock())
+    run = start_policy(runtime, schedule, Mock())
 
     def step(index):
         clock.advance_to_ns(index * PERIOD_NS)
@@ -2374,7 +2421,7 @@ def test_rtc_executes_old_plan_until_the_answer_then_skips_elapsed_new_actions(e
             result = step(index)
             executed.append(result.commands.get(MOTOR, '--'))
             if index == 3:
-                assert result.resume_at_ns == 4 * PERIOD_NS
+                assert result.wake.at_ns == 4 * PERIOD_NS
     finally:
         run.close()
     assert executed == ['--'] * 3 + [f'o{i}' for i in range(8)] + [f'n{i}' for i in range(3, 10)]
@@ -2446,14 +2493,14 @@ def test_rtc_history_only_answer_keeps_playback_and_reports_timing(execution, mo
 @pytest.mark.parametrize('rtc', [False, True])
 def test_scheduler_accepts_shared_waypoints_without_a_player(execution, monkeypatch, rtc):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     schedule = (
         RTCSchedule(fps=10, call_after_sec=0.2, latency_estimate=ConstantDuration())
         if rtc
         else ChunkedSchedule(fps=10, inference_lead=ConstantDuration(0.25))
     )
-    run = runtime.start(schedule, Mock())
+    run = start_policy(runtime, schedule, Mock(), offered=(policy_keys.PLAN,))
     try:
         run.send({policy_keys.PLAN: []})
         clock.advance_to_ns(100_000_000)
@@ -2476,13 +2523,13 @@ def test_scheduler_accepts_shared_waypoints_without_a_player(execution, monkeypa
 
 def test_rtc_uses_the_players_plan_and_consumes_its_key(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     definition = Sequential(
         TrajectoryPlayer(plan_key=policy_keys.PLAN, record_stats=False),
         RTCSchedule(fps=10, call_after_sec=0.2, latency_estimate=ConstantDuration()),
     )
-    run = runtime.start(spec.from_spec(definition.to_spec()), Mock())
+    run = start_policy(runtime, spec.from_spec(definition.to_spec()), Mock(), offered=(POSITION,))
     try:
         clock.advance_to_ns(1_000_000_000)
         run.send({POSITION: 42})
@@ -2498,7 +2545,6 @@ def test_rtc_uses_the_players_plan_and_consumes_its_key(execution, monkeypatch):
         assert model.calls[-1] == (1_200_000_000, [f'old{i}' for i in range(2, 10)])
         assert all(policy_keys.PLAN not in request for request in model.requests)
         assert model.requests[-1][POSITION] == 43
-        assert runtime.metadata_snapshot() == {}
     finally:
         run.close()
 
@@ -2586,12 +2632,12 @@ def test_constant_durations_refuse_invalid_seconds(seconds):
 @pytest.mark.parametrize('seconds', [-0.1, float('nan'), float('inf')])
 @pytest.mark.parametrize('chunk', [None, []])
 def test_invalid_lead_is_rejected_even_without_a_new_trajectory(execution, monkeypatch, seconds, chunk):
-    runtime, _ = execution
-    model = SlowModel(runtime)
+    runtime, clock = execution
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     estimate = Mock(spec=DurationEstimate)
     estimate.run.return_value.update.return_value = seconds
-    run = runtime.start(ChunkedSchedule(fps=10, inference_lead=estimate), lambda obs: chunk)
+    run = start_policy(runtime, ChunkedSchedule(fps=10, inference_lead=estimate), lambda obs: chunk)
     try:
         run.send({})
         model.answer_with(chunk)
@@ -2630,13 +2676,13 @@ def test_rtc_accepts_a_constant_duration(execution, monkeypatch):
 )
 def test_serialized_inference_leads_preserve_the_request_deadline(execution, monkeypatch, lead, call_ns):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     schedule = Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=lead))
     encoded = json.loads(json.dumps(schedule.to_spec(), allow_nan=False))
     rebuilt = spec.from_spec(encoded)
     assert rebuilt.to_spec() == encoded
-    run = runtime.start(rebuilt, Mock())
+    run = start_policy(runtime, rebuilt, Mock())
     try:
         run.send({})
         clock.advance_to_ns(100_000_000)
@@ -2687,20 +2733,20 @@ def test_local_duration_strategies_refuse_wire_serialization():
 
 def test_a_spec_without_a_lead_waits_until_the_chunk_end_even_after_a_slow_answer(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     declared = ChunkedSchedule(fps=10).to_spec()
     schedule = spec.from_spec(declared)
     assert schedule.to_spec() == declared
-    run = runtime.start(Sequential(TrajectoryPlayer(), schedule), Mock())
+    run = start_policy(runtime, Sequential(TrajectoryPlayer(), schedule), Mock())
     try:
         run.send({})
         clock.advance_to_ns(2 * PERIOD_NS)
         model.answer('a', length=3)
-        assert run.send({}) == Step({MOTOR: 'a0'}, 3 * PERIOD_NS)
+        assert run.send({}) == Step({MOTOR: 'a0'}, At(3 * PERIOD_NS))
         for tick in (3, 4):
             clock.advance_to_ns(tick * PERIOD_NS)
-            assert run.send({}) == Step({MOTOR: f'a{tick - 2}'}, (tick + 1) * PERIOD_NS)
+            assert run.send({}) == Step({MOTOR: f'a{tick - 2}'}, At((tick + 1) * PERIOD_NS))
             assert len(model.calls) == 1
         clock.advance_to_ns(5 * PERIOD_NS)
         run.send({})
@@ -2765,13 +2811,15 @@ def test_wire_names_match_the_registered_components():
         'binarize_grip_inference': BinarizeGripInference(close_only=True),
         'flip_grip': FlipGrip(arms=keys.BIMANUAL_ARMS),
         'metadata': Metadata({'action_fps': 15}),
-        'transform_images': TransformImages(640, 640, mode=ResizeMode.BOUND, resample=Resample.LINEAR),
+        'transform_images': TransformImages(640, 640, mode=ResizeMode.BOUND, crop=CropBox(0.0, 0.0, 1.0, 0.5)),
         'observation_codec': ObservationCodecV1(state={}, images={}),
         'pack_fields': PackFields(encode_layout={'state': ['input']}),
         'split_action_chunk': SplitActionChunk(),
         'rtc_schedule': RTCScheduleV1(fps=10, call_after_sec=0.5, latency_estimate=DelayEstimate.max().to_spec()),
         'state_observation': StateObservationCodec(state={}),
-        'select_observation_fields': SelectObservationFields(mapping={}),
+        'select_observation_fields': SelectObservationFields(
+            mapping={policy_keys.REPLAN_NOW: policy_keys.REPLAN_NOW}, optional=[policy_keys.REPLAN_NOW]
+        ),
         'changes_only': ChangesOnly(['prompt']),
         'rename_observation_fields': RenameObservationFields({'state': 'input'}),
         'absolute_position_action': AbsolutePositionAction(keys.TARGET_EE_POSE, keys.TARGET_GRIP),
@@ -2900,8 +2948,8 @@ class _EndingModel:
     ``on`` says which elements of such an answer carry it: ``'first'`` or ``'every'``.
     """
 
-    def __init__(self, runtime, first, on='every', length=10):
-        self._runtime = runtime
+    def __init__(self, clock: pimm.Clock, first: list[dict[str, Any]], on: str = 'every', length: int = 10):
+        self._clock = clock
         self._first = first
         self._on = on
         self._length = length
@@ -2912,7 +2960,7 @@ class _EndingModel:
     def __call__(self, obs):
         prefix = obs[RTC.ACTION_PREFIX][RTC.PREFIX_ACTIONS] if RTC.ACTION_PREFIX in obs else []
         call = len(self.calls)
-        self.calls.append(self._runtime.time_ns)
+        self.calls.append(self._clock.now_ns())
         self.prefixes.append(list(prefix))
         chunk: list[dict[str, Any]] = (
             [dict(e) for e in self._first] if call == 0 else [{MOTOR: (call, i)} for i in range(self._length)]
@@ -2925,14 +2973,14 @@ class _EndingModel:
         return chunk
 
 
-def _answer_after(runtime, monkeypatch, *latencies_ns):
+def _answer_after(runtime: Executor, clock: pimm.Clock, monkeypatch: pytest.MonkeyPatch, *latencies_ns: int):
     """Make call k answer ``latencies_ns[k]`` after its submission; later calls take the last latency."""
     calls = []
 
     def submit(function, *args):
         latency_ns = latencies_ns[min(len(calls), len(latencies_ns) - 1)]
         calls.append(latency_ns)
-        return DueAnswer(runtime, function(*args), runtime.time_ns + latency_ns)
+        return DueAnswer(clock, function(*args), clock.now_ns() + latency_ns)
 
     monkeypatch.setattr(runtime, 'submit', submit)
 
@@ -2940,7 +2988,12 @@ def _answer_after(runtime, monkeypatch, *latencies_ns):
 def _play(execution, schedule, model, times_ns, observations=None):
     """The motor commands sent at each time, and the ``PolicyEnd`` the run returned, or ``None``."""
     runtime, clock = execution
-    run = runtime.start(Sequential(EndOnField(), schedule), model)
+    run = start_policy(
+        runtime,
+        Sequential(EndOnField(), schedule),
+        model,
+        offered={name for obs in (observations or {}).values() for name in obs},
+    )
     sent = []
     try:
         for time_ns in times_ns:
@@ -2962,12 +3015,12 @@ def _ending(motor):
 def test_end_on_field_sends_the_other_commands_and_returns_at_the_next_observation(execution):
     runtime, clock = execution
     trajectory = Trajectory([{MOTOR: 1}, _ending(2)], 0, 10, 2 * PERIOD_NS)
-    inner = Mock(send=Mock(return_value=Step(asdict(trajectory, recurse=False), 2 * PERIOD_NS)))
-    run = runtime.start(Sequential(EndOnField(), TrajectoryPlayer()), inner)
+    inner = ScriptedPolicy(send=Mock(return_value=Step(asdict(trajectory, recurse=False), At(2 * PERIOD_NS))))
+    run = start_policy(runtime, Sequential(EndOnField(), TrajectoryPlayer()), inner)
     try:
         assert run.send({}).commands == {MOTOR: 1}
         clock.advance_to_ns(PERIOD_NS)
-        assert run.send({}) == Step({MOTOR: 2}, PERIOD_NS)
+        assert run.send({}) == Step({MOTOR: 2}, At(PERIOD_NS))
         with pytest.raises(StopIteration) as end:
             run.send({})
         assert end.value.value is PolicyEnd.COMPLETE
@@ -2976,30 +3029,25 @@ def test_end_on_field_sends_the_other_commands_and_returns_at_the_next_observati
 
 
 def test_end_on_field_preserves_auxiliary_outputs_on_the_final_step(execution):
-    runtime, _ = execution
+    runtime, clock = execution
     outputs = {'sample': object()}
 
-    def inner():
-        yield
-        yield Step(_ending(42), 123, outputs=outputs)
-
-    inner_run = inner()
-    next(inner_run)
-    run = runtime.start(EndOnField(), inner_run)
+    child = ScriptedPolicy(Mock(return_value=Step(_ending(42), At(123), outputs=outputs)))
+    run = start_policy(runtime, EndOnField(), child)
     try:
-        assert run.send({}) == Step({MOTOR: 42}, runtime.time_ns, outputs=outputs)
+        assert run.send({}) == Step({MOTOR: 42}, At(clock.now_ns()), outputs=outputs)
         with pytest.raises(StopIteration) as end:
             run.send({})
         assert end.value.value is PolicyEnd.COMPLETE
     finally:
         run.close()
-        inner_run.close()
 
 
 def test_a_schedule_passes_end_up_as_a_command(execution, monkeypatch):
     runtime, clock = execution
-    _answer_after(runtime, monkeypatch, PERIOD_NS)
-    run = runtime.start(
+    _answer_after(runtime, clock, monkeypatch, PERIOD_NS)
+    run = start_policy(
+        runtime,
         Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10)),
         lambda obs: [{MOTOR: 1}, {MOTOR: 2, END: 'complete'}],
     )
@@ -3017,7 +3065,7 @@ def test_a_schedule_passes_end_up_as_a_command(execution, monkeypatch):
 
 def test_a_declared_end_on_field_ends_a_declared_stack(execution, monkeypatch):
     runtime, clock = execution
-    _answer_after(runtime, monkeypatch, PERIOD_NS)
+    _answer_after(runtime, clock, monkeypatch, PERIOD_NS)
     pose = np.array([0.1, -0.2, 0.3, 1.0, 0.0, 0.0, 0.0, 0.5])
     declared = sequence(
         component(EndOnField.WIRE_NAME),
@@ -3029,7 +3077,7 @@ def test_a_declared_end_on_field_ends_a_declared_stack(execution, monkeypatch):
         ),
     )
     model = lambda obs: [{ACTION: pose}, {ACTION: pose, END: 'give_up'}]  # noqa: E731
-    run = runtime.start(cast(Policy, spec.from_spec(declared)), model)
+    run = start_policy(runtime, cast(Policy, spec.from_spec(declared)), model)
     try:
         run.send({})
         clock.advance_to_ns(PERIOD_NS)
@@ -3046,8 +3094,8 @@ def test_a_declared_end_on_field_ends_a_declared_stack(execution, monkeypatch):
 
 def test_end_on_field_refuses_a_malformed_end_when_its_element_plays(execution):
     runtime, _ = execution
-    inner = Mock(send=Mock(return_value=Step({MOTOR: 1, END: 'done'}, 0)))
-    run = runtime.start(EndOnField(), inner)
+    inner = ScriptedPolicy(send=Mock(return_value=Step({MOTOR: 1, END: 'done'}, At(0))))
+    run = start_policy(runtime, EndOnField(), inner)
     try:
         with pytest.raises(ValueError):
             run.send({})
@@ -3057,9 +3105,9 @@ def test_end_on_field_refuses_a_malformed_end_when_its_element_plays(execution):
 
 @pytest.mark.parametrize(('latency_ns', 'sent'), [(PERIOD_NS, [None, 1, 3, (1, 0)]), (4 * PERIOD_NS, [None, 1, 3, 5])])
 def test_a_late_round_ends_the_run_on_the_next_end_that_plays(execution, monkeypatch, latency_ns, sent):
-    runtime, _ = execution
-    model = _EndingModel(runtime, [{MOTOR: 1}, {MOTOR: 2}, {MOTOR: 3}, _ending(4), {MOTOR: 5}])
-    _answer_after(runtime, monkeypatch, PERIOD_NS, latency_ns)
+    runtime, clock = execution
+    model = _EndingModel(clock, [{MOTOR: 1}, {MOTOR: 2}, {MOTOR: 3}, _ending(4), {MOTOR: 5}])
+    _answer_after(runtime, clock, monkeypatch, PERIOD_NS, latency_ns)
     times_ns = [0, PERIOD_NS, 3 * PERIOD_NS, 6 * PERIOD_NS, 7 * PERIOD_NS]
     assert _play(
         execution,
@@ -3095,18 +3143,18 @@ def test_a_late_round_ends_the_run_on_the_next_end_that_plays(execution, monkeyp
     ids=['chunked', 'rtc'],
 )
 def test_a_queued_end_plays_on_its_own_element(execution, monkeypatch, schedule, calls):
-    runtime, _ = execution
-    _answer_after(runtime, monkeypatch, PERIOD_NS)
-    model = _EndingModel(runtime, [{MOTOR: 1}, _ending(2)])
+    runtime, clock = execution
+    _answer_after(runtime, clock, monkeypatch, PERIOD_NS)
+    model = _EndingModel(clock, [{MOTOR: 1}, _ending(2)])
     sent, end = _play(execution, schedule(), model, [i * PERIOD_NS for i in range(5)])
     assert (sent[-1], end) == (2, PolicyEnd.COMPLETE)
     assert model.calls == calls
 
 
 def test_an_end_past_the_horizon_plays_on_the_next_chunk(execution, monkeypatch):
-    runtime, _ = execution
-    _answer_after(runtime, monkeypatch, PERIOD_NS)
-    model = _EndingModel(runtime, [{MOTOR: 1}, _ending(2)], on='first')
+    runtime, clock = execution
+    _answer_after(runtime, clock, monkeypatch, PERIOD_NS)
+    model = _EndingModel(clock, [{MOTOR: 1}, _ending(2)], on='first')
     schedule = Sequential(
         TrajectoryPlayer(replan_on_error=True, record_stats=False), ChunkedSchedule(fps=10, horizon_sec=0.1)
     )
@@ -3117,9 +3165,9 @@ def test_an_end_past_the_horizon_plays_on_the_next_chunk(execution, monkeypatch)
 
 
 def test_a_replan_after_an_arm_error_ends_on_the_replanned_chunk(execution, monkeypatch):
-    runtime, _ = execution
-    _answer_after(runtime, monkeypatch, PERIOD_NS)
-    model = _EndingModel(runtime, [{MOTOR: i} for i in range(3)] + [_ending(3), {MOTOR: 4}], on='first')
+    runtime, clock = execution
+    _answer_after(runtime, clock, monkeypatch, PERIOD_NS)
+    model = _EndingModel(clock, [{MOTOR: i} for i in range(3)] + [_ending(3), {MOTOR: 4}], on='first')
     error = {2 * PERIOD_NS: {keys.ROBOT_STATUS: RobotStatus.ERROR}}
     sent, end = _play(
         execution,
@@ -3134,9 +3182,9 @@ def test_a_replan_after_an_arm_error_ends_on_the_replanned_chunk(execution, monk
 # Answers arrive 2.5 periods late, so RTC skips each new chunk's first two elements.
 @pytest.mark.parametrize(('on', 'end'), [('every', PolicyEnd.COMPLETE), ('first', None)])
 def test_rtc_plays_an_end_only_from_an_element_that_it_does_not_skip(execution, monkeypatch, on, end):
-    runtime, _ = execution
-    model = _EndingModel(runtime, [_ending(i) if i == 6 else {MOTOR: i} for i in range(10)], on=on)
-    _answer_after(runtime, monkeypatch, 5 * PERIOD_NS // 2)
+    runtime, clock = execution
+    model = _EndingModel(clock, [_ending(i) if i == 6 else {MOTOR: i} for i in range(10)], on=on)
+    _answer_after(runtime, clock, monkeypatch, 5 * PERIOD_NS // 2)
     schedule = Sequential(
         TrajectoryPlayer(plan_key=policy_keys.PLAN, record_stats=False),
         RTCSchedule(fps=10, call_after_sec=0.1, latency_estimate=ConstantDuration(0.25)),
@@ -3148,8 +3196,9 @@ def test_rtc_plays_an_end_only_from_an_element_that_it_does_not_skip(execution, 
 
 def test_the_rtc_prefix_carries_end_like_any_other_command(execution):
     runtime, clock = execution
-    model = _EndingModel(runtime, [{MOTOR: 1}, _ending(2), {MOTOR: 3}])
-    run = runtime.start(
+    model = _EndingModel(clock, [{MOTOR: 1}, _ending(2), {MOTOR: 3}])
+    run = start_policy(
+        runtime,
         Sequential(
             TrajectoryPlayer(plan_key=policy_keys.PLAN, record_stats=False),
             RTCSchedule(fps=10, call_after_sec=0, latency_estimate=ConstantDuration(0.3)),
@@ -3167,13 +3216,13 @@ def test_the_rtc_prefix_carries_end_like_any_other_command(execution):
 
 def test_rtc_sends_completed_call_timings_with_the_remaining_plan(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     schedule = Sequential(
         TrajectoryPlayer(plan_key=policy_keys.PLAN, record_stats=False),
         RTCSchedule(fps=10, call_after_sec=0.5, latency_estimate=ConstantDuration(0.2)),
     )
-    run = runtime.start(schedule, Mock())
+    run = start_policy(runtime, schedule, Mock())
     try:
         run.send({})
         clock.advance_to_ns(100_000_000)
@@ -3196,7 +3245,7 @@ def test_rtc_sends_completed_call_timings_with_the_remaining_plan(execution, mon
 @pytest.mark.parametrize('rtc', [False, True])
 def test_late_answer_reads_do_not_inflate_duration_estimates(execution, monkeypatch, rtc):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     estimate = DelayEstimate.mean(last=1, max_sec=1.0)
     schedule = (
@@ -3207,7 +3256,7 @@ def test_late_answer_reads_do_not_inflate_duration_estimates(execution, monkeypa
         if rtc
         else Sequential(TrajectoryPlayer(replan_on_error=True), ChunkedSchedule(fps=10, inference_lead=estimate))
     )
-    run = runtime.start(schedule, Mock())
+    run = start_policy(runtime, schedule, Mock())
     try:
         run.send({})
         clock.advance_to_ns(100_000_000)
@@ -3231,7 +3280,7 @@ def test_late_answer_reads_do_not_inflate_duration_estimates(execution, monkeypa
 
 def test_rtc_description_preserves_commands_without_a_model_codec(execution, monkeypatch):
     runtime, clock = execution
-    model = SlowModel(runtime)
+    model = SlowModel(clock)
     monkeypatch.setattr(runtime, 'submit', model.submit)
     description = Sequential(
         TrajectoryPlayer(plan_key=policy_keys.PLAN, record_stats=False),
@@ -3239,7 +3288,7 @@ def test_rtc_description_preserves_commands_without_a_model_codec(execution, mon
     ).to_spec()
     restored = spec.from_spec(description)
     assert restored.to_spec() == description
-    run = runtime.start(restored, Mock())
+    run = start_policy(runtime, restored, Mock())
     try:
         run.send({})
         model.answer_with([

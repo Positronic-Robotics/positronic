@@ -1,9 +1,17 @@
-"""The motion limits of the joints of an arm, and the time of a quintic move or of a travel within them."""
+"""The motion limits of the joints of an arm, the time of a quintic move or of a travel within them, and the range of a
+step that a check turns."""
 
 import math
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
+
+if TYPE_CHECKING:
+    import shared_kinematics as sk  # pyright: ignore[reportMissingImports]
+
+# The least and the most turn of each joint in one step, in rad
+StepRange = tuple[np.ndarray, np.ndarray]
 
 
 @dataclass(frozen=True)
@@ -41,3 +49,15 @@ def travel_s(start: np.ndarray, goal: np.ndarray, speed: float, least_s: float) 
     """The time of a travel from the joints ``start`` to ``goal`` with the joint that travels farthest at ``speed``, in
     rad/s, and ``least_s`` at least."""
     return max(least_s, float(np.max(np.abs(goal - start))) / speed)
+
+
+def turned_step_range(
+    asked: np.ndarray, sent: np.ndarray, joint_range: tuple[np.ndarray, np.ndarray], bounds: 'sk.StepBounds | None'
+) -> StepRange:
+    """How far each joint may turn from ``sent`` in a step that a check turns in place of the step ``asked``: inside the
+    joint range, and inside ``bounds`` where the step has them. Rest and ``asked`` itself are always inside."""
+    lower, upper = joint_range
+    least, most = lower - sent, upper - sent
+    if bounds is not None:
+        least, most = np.maximum(least, bounds.least), np.minimum(most, bounds.most)
+    return np.minimum(least, np.minimum(asked, 0.0)), np.maximum(most, np.maximum(asked, 0.0))

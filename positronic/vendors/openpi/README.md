@@ -63,6 +63,26 @@ docker compose run --rm -v ~/datasets:/data lerobot-0_3_3-convert convert \
 - `--output_dir`: Destination for the converted LeRobot dataset (can be local or `s3://bucket/path`)
 - `--fps`: (Optional) Override frames per second (defaults to codec's `training_fps`)
 
+### Bimanual YAM recordings in the ABC-130k layout
+
+The `yam_abc` [training recipe](recipes.py) writes the columns of the ABC-130k dataset at 30 fps, so that a
+checkpoint trained on ABC-130k can train on your recordings too. It needs recordings that hold the setpoints of
+both arms (`robot_setpoint.{side}.q` and `robot_setpoint.{side}.grip`).
+
+```bash
+docker compose run --rm -v ~/datasets:/data lerobot-convert convert \
+  --dataset=@positronic.cfg.ds.transform \
+  --dataset.base=@positronic.cfg.ds.local \
+  --dataset.base.path=/data/recordings \
+  --dataset.transforms='["@positronic.vendors.openpi.recipes.yam_abc"]' \
+  --output_dir=/data/my_yam_data
+```
+
+- State: per arm, left first, the 6 measured joints and the gripper width (1 is open).
+- Action: the setpoint one frame later, in the same order.
+- Images: each whole view, padded to 224x224.
+- The still time before the first motion and after the last one is cut.
+
 ## 2. Generate Assets
 
 Before training, you must compute dataset statistics (normalization constants). The `openpi-stats` service handles this.

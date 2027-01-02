@@ -95,7 +95,7 @@ How the client fills the delay and merges successive predictions is a swappable 
 
 ## The pieces
 
-A `Policy` is a reusable processor definition. Each episode starts its `run(runtime)`
+A `Policy` is a reusable processor definition. Each episode starts its `run(runtime, capabilities)`
 generator, which receives observations and yields commands plus the next requested
 wake-up time. Generator locals hold episode state.
 
@@ -121,10 +121,11 @@ The client sends the full raw robot state as a dict. Keys are flat strings (the 
 | `robot_state.q` | float32 | (7,) | Joint positions (radians) |
 | `robot_state.dq` | float32 | (7,) | Joint velocities (radians/s) |
 | `robot_state.ee_wrench` | float32 | (6,) | External force and torque on the end effector: `fx, fy, fz` (N), `tx, ty, tz` (N·m). A Franka rig sends the libfranka estimate `K_F_ext_hat_K`, in the libfranka end-effector frame. That frame can differ from the `robot_state.ee_pose` point. libfranka sets all six values to zero when the arm is near or in a singularity ([`robot_state.h`](https://github.com/frankarobotics/libfranka/blob/0.21.3/include/franka/robot_state.h#L341-L349)), and the driver sends them unchanged. An all-zero wrench from a Franka rig, live or recorded, means that libfranka has no estimate. An arm that does not measure the wrench sends no such key |
-| `robot_state.guard.bindings` | int64 | (5,) | Only while the arm holds a workspace box. Per side of the box, in the order `desk`, `front`, `left`, `right`, `back`: how many moves the guard shortened or braked at that side since the box was set. An arm with no box sends no `robot_state.guard.*` key |
-| `robot_state.guard.self_bindings` | int | scalar | Only while the arm holds a workspace box. How many moves the guard shortened or braked to keep the arm links apart since the box was set |
+| `robot_state.guard.bindings` | int64 | (5,) | Only while the arm holds a workspace box. Per side of the box, in the order `desk`, `front`, `left`, `right`, `back`: how many commands the box kept the arm short of at that side since the box was set. A command counts once at each side that holds it, on however many ticks, whether the pose solver, the cut of the target or a brake held it. A target out of reach or past a joint limit does not count. A recording made with a `positronic` release before this rule does not count a command that the pose solver of a Franka held, so its 0 does not show that the box held nothing. `writer.version` in the `meta.json` of the episode states the release, and the [changelog](CHANGELOG.md) names the first release with this rule. An arm with no box sends no `robot_state.guard.*` key, except `robot_state.{side}.guard.other_arm_bindings` |
+| `robot_state.guard.self_bindings` | int | scalar | Only while the arm holds a workspace box. How many commands ended short to keep the arm links apart since the box was set, by the same rule as `robot_state.guard.bindings` |
 | `robot_state.guard.deepest` | float64 | (5,) | Only while the arm holds a workspace box. Per side, in the order of `robot_state.guard.bindings`: the deepest that a bounded part of the arm went past its floor at that side since the box was set (m). 0 when no part went past |
 | `robot_state.guard.committed_target` | float32 | (7,) | Only while the arm holds a workspace box. The joint target of the last move after the guard (radians). The arm moves to it in place of the commanded target. No key before the first move |
+| `robot_state.{side}.guard.other_arm_bindings` | int | scalar | Only from an arm of a pair that keeps clear of the other arm, with a workspace box or without one. How many commands the other arm held this arm short of since the driver opened the arm. A command counts once, on however many ticks. An arm that hears nothing from the other arm holds still, and the commands that it then gets count too. Each time that a slide along the other arm ends and the arm rests, the count goes up by one more |
 | `robot_state.joint_brake.braked_ticks` | int64 | (7,) | Only from a Franka arm. Per joint: how many 1 ms control ticks the joint range brake slowed the reference toward a limit of the joint since the connection to the arm. A rise between two samples is a brake event of that joint, and the rise in ticks is its length in ms. Every other arm sends no `robot_state.joint_brake.*` key |
 | `robot_state.joint_brake.clamps` | int64 | (7,) | Only from a Franka arm. Per joint: how many targets the brake moved inside the range where it can stop the joint since the connection to the arm. Such a move ends short of its target |
 | `robot_state.joint_brake.margin` | float32 | (7,) | Only from a Franka arm. Per joint: the distance from the measured position to the nearer limit of the joint range of the brake (radians) |
@@ -133,7 +134,7 @@ The client sends the full raw robot state as a dict. Keys are flat strings (the 
 | `grip` | float32 | scalar | Gripper closure in `[0, 1]`: 0 = open, 1 = closed |
 | `image.<name>` | uint8 | (H, W, 3) | Camera RGB. Every eval target — PhAIL and each sim — sends `image.exterior` and `image.wrist`, whatever the underlying benchmark calls those cameras, so one codec reads them all; a target with more views adds its own names beside them (the MuJoCo sim adds `image.agent_view`) |
 | `image.<name>.<output>` | — | — | Another output of the camera `image.<name>`, such as its depth image `image.exterior.depth` (uint16 millimetres, (H, W)) or its right stereo view `image.exterior.right` (uint8, (H, W, 3)). The server gets an output only when its `needs` entry names the key of the output ([Signals of a camera](../positronic/CAMERA_OUTPUTS.md)) |
-| `camera_meta.<name>` | dict | — | The meta of the camera `image.<name>` that the episode records in its static meta, such as `camera_matrix` (3x3, in pixels of the image) and, for a stereo camera, `baseline` (m). It is not a recorded signal. The server gets it only when its `needs` entry names its key |
+| `camera_meta.<name>` | dict | — | The meta of the camera `image.<name>`, which the episode records in its static meta, such as `camera_matrix` (3x3, in pixels of the image) and, for a stereo camera, `baseline` (m). Only for a camera that the policy observes: a camera that is only recorded sends no such key. It is not a recorded signal. The server gets it only when its `needs` entry names its key |
 | `task` | str | — | Language instruction for the episode: the instruction of the catalogue task, or the `prompt` that a task of an eval plan sets ([Eval plans](../client/README.md#eval-plans)) |
 | `descriptor` | str | — | Embodiment the observation came from (e.g. `mujoco.franka`); empty string when unset. Lets a multi-embodiment policy adapt to the current robot |
 | `workspace_bounds` | dict | — | The workspace box of each arm that holds one, keyed by the joint signal of the arm (`robot_state.q` on a single-arm rig). A box has `hash` (16 hex digits), `base_pose` (4x4, the arm base in the rig frame) and `sides`. Each side has `name`, `kind` (`surface` or `virtual`), `normal`, `offset` (a point `x` is inside when `normal · x + offset >= 0`), `pad_allowance` and `rigid_allowance` (m). The value is the box that the episode records in its static meta. It is not a recorded signal. A rig with no box sends no such key |
@@ -231,11 +232,10 @@ A `PolicyServer` sends `Model.meta()` in its metadata. A protocol v3 `Model` tak
 - `PolicyServer` copies the frames of its client stack into its metadata. A server of another kind puts the same
   frames in its metadata too.
 
-A `needs` entry in the server metadata, such as `"needs": {"observations": ["image.wrist"]}`, makes the run stop
-with `UnmetNeeds` before the first command when it lacks an observation that the entry names
-([What a policy needs](../positronic/policy/docs/needs.md)). An entry that names a camera also makes the client send
-only the cameras that it names. An entry that names no camera keeps every camera. The client sends an output of a
-camera, such as `image.exterior.depth`, only when the entry names its key.
+List required observations in the server metadata. For example, `"needs": {"observations": ["image.wrist"]}`
+requires the wrist image. If the rig cannot supply it, the client raises `UnmetNeeds` before the first
+command. The server and its client stack together determine
+[which cameras and outputs the client selects](../positronic/offboard/README.md#observation-requirements).
 
 A server that states no frame gets no `robot_state.ee_pose`. A codec of its client stack that reads the pose fails at
 the first observation:
@@ -485,7 +485,7 @@ endpoint in `--policy.wire`.
 
 ## See Also
 
-- [Offboard Protocol](../positronic/offboard/README.md) – full Protocol v1 specification
+- [Offboard Protocol](../positronic/offboard/README.md) – full protocol specification
 - [Codecs Guide](../positronic/policy/codecs/README.md) – reusable codecs and vendor recipes
 - [Inference Guide](inference.md) – local and remote inference patterns
 - [Training Workflow](training-workflow.md) – training with public datasets

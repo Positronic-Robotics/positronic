@@ -11,6 +11,7 @@ from positronic.drivers import pedal
 from positronic.drivers.pedal import KeysDown, Pedal, PedalKey, PedalPosition
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.teleop.controls import Control, ControlSample
+from positronic.teleop.service import ControlMap, Event
 from positronic.tests.testing_coutils import RecordingEmitter
 
 PATH = Path('/dev/input/teleop-pedal')
@@ -22,8 +23,10 @@ PEDALS = (
 CLUTCH, CONFIRM, CANCEL = Control.CLUTCH, Control.CONFIRM, Control.CANCEL
 
 
-def _sample(*down: Control, clutch: int = 0, confirm: int = 0) -> ControlSample:
-    return ControlSample(frozenset(down), {CANCEL: 0, CLUTCH: clutch, CONFIRM: confirm})
+def _sample(*down: Control, clutch: int = 0, confirm: int = 0, elapsed_ms: int = 0) -> ControlSample:
+    return ControlSample(
+        frozenset(down), {CANCEL: 0, CLUTCH: clutch, CONFIRM: confirm}, held_ms=dict.fromkeys(down, elapsed_ms)
+    )
 
 
 class FakePedal:
@@ -75,7 +78,7 @@ def test_a_key_gives_one_press_of_its_control_and_holds_it_down_while_it_is_down
     fake.down = {'KEY_B'}
     reader.step()
     reader.step()
-    assert reader.last() == _sample(CLUTCH, clutch=1)
+    assert reader.last() == _sample(CLUTCH, clutch=1, elapsed_ms=10)
     fake.down = set()
     reader.step()
     fake.down = {'KEY_B', 'KEY_C', 'KEY_Z'}
@@ -147,3 +150,27 @@ def test_each_control_has_the_position_of_its_pedal():
         CLUTCH: PedalPosition.CENTRE,
         CONFIRM: PedalPosition.RIGHT,
     }
+
+
+@pytest.mark.parametrize(('last_up', 'first_down', 'hand_back'), [(0, 10, False), (0, 350, False), (340, 350, True)])
+def test_only_a_short_pedal_tap_hands_back_when_the_bridge_misses_samples(
+    last_up: int, first_down: int, hand_back: bool
+):
+    fake = FakePedal()
+    reader = Reader(fake)
+    controls = ControlMap(0.4)
+    events = []
+    for ms, down, deliver in [
+        (0, False, True),
+        (last_up, False, False),
+        (first_down, True, False),
+        (350, True, True),
+        (450, False, False),
+        (460, False, True),
+    ]:
+        reader.clock.set(ms / 1000)
+        fake.down = {'KEY_C'} if down else set()
+        reader.step()
+        if deliver:
+            events.extend(controls.events(reader.last(), ms * 1_000_000, hand_back=True))
+    assert events == ([Event.HAND_BACK] if hand_back else [])

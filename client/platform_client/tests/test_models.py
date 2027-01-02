@@ -38,6 +38,7 @@ from platform_client.enums import (
     ReasonCode,
     RigShape,
     StartPose,
+    StationName,
     SubmissionStatus,
     TeleopOperator,
     Wire,
@@ -387,6 +388,7 @@ MODELS: list[BaseModel] = [
     FinishedSubmissionView(
         id=SUB,
         resumes=SubmissionId(0x2A),
+        station=StationName('bench-b'),
         evals=[
             EvalView(
                 status=SubmissionStatus.finished,

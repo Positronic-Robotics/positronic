@@ -8,13 +8,14 @@ import numpy as np
 from positronic import keys
 from positronic.cfg import codecs
 from positronic.drivers.roboarm.models import YAM_JOINTS
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import Codec, FlipGrip
 from positronic.policy.needs import observations_entry
 from positronic.utils import check_rgb_frame
 from positronic.vendors import molmoact2
 
 
-def _image(key: str, inputs: dict[str, Any]) -> np.ndarray:
+def _image(key: str, inputs: Obs) -> np.ndarray:
     frame = np.asarray(inputs[key])
     check_rgb_frame(frame, f"image '{key}'")
     return frame
@@ -35,11 +36,16 @@ class MolmoAct2ObservationCodec(Codec):
         self._camera_keys = camera_keys
         self._state_keys = state_keys
 
-    @property
     def meta(self) -> dict[str, Any]:
         return observations_entry(self._camera_keys)
 
-    def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        return Capabilities(frozenset({molmoact2.IMAGES, molmoact2.STATE, molmoact2.TASK}))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(required=(*self._camera_keys, *self._state_keys), optional=(keys.TASK,))
+
+    def encode(self, inputs: Obs) -> dict[str, Any]:
         return {
             molmoact2.IMAGES: [_image(k, inputs) for k in self._camera_keys],
             molmoact2.STATE: np.concatenate([

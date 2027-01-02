@@ -18,6 +18,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import configuronic as cfn
 import mujoco as mj
 import numpy as np
 import pytest
@@ -33,10 +34,13 @@ from positronic.cfg.eval.real import yam as yam_eval
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.faults import DeviceFault, FaultKind
+from positronic.drivers.gripper.grasp import Grasp, GraspTuning
+from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm import MotorTemperatures, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm import yam as yam_package
 from positronic.drivers.roboarm.arm_state import SixJointState
+from positronic.drivers.roboarm.arm_to_arm import SharedSpace
 from positronic.drivers.roboarm.guard import Attachment
 from positronic.drivers.roboarm.ik import ee_frames, run_to_end
 from positronic.drivers.roboarm.mjcf_kinematics import FOLLOW_STEPS, IK_POS_TOL
@@ -50,14 +54,15 @@ from positronic.drivers.roboarm.models import (
 )
 from positronic.drivers.roboarm.motion import Motion
 from positronic.drivers.roboarm.obstacles import NO_OBSTACLES, Box, Obstacles
+from positronic.drivers.roboarm.servo import Servo, ServoOutput
 from positronic.drivers.roboarm.tests import yam_obstacle_reference as ref
 from positronic.drivers.roboarm.tests.earlier_yam_model import EARLIER_MODEL_POSES, SAME_POSE_M, SAME_POSE_RAD
 from positronic.drivers.roboarm.tests.fakes import StopFlag
 from positronic.drivers.roboarm.tests.yam_obstacle_reference import bounded_step, distances
 from positronic.drivers.roboarm.yam import driver as yam
 from positronic.drivers.roboarm.yam import heat as yam_heat
-from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade
-from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, Grasp, GraspTuning
+from positronic.drivers.roboarm.yam.compensation import I2RT_COMPENSATION, Compensation, FrictionFade, GravityModel
+from positronic.drivers.roboarm.yam.grasp import DEFAULT_GRASP, MAX_GRASP_STEP_S
 from positronic.drivers.roboarm.yam.kinematics import (
     CLEAR_BODIES,
     FINGER_JOINT_NAMES,
@@ -65,12 +70,14 @@ from positronic.drivers.roboarm.yam.kinematics import (
     FINGERTIP_BODIES,
     YamKinematics,
 )
+from positronic.drivers.roboarm.yam.speed_feed import SpeedFeed, checked_speed_share
 from positronic.drivers.roboarm.yam.stream import DEFAULT_STREAM, StreamTuning
 from positronic.drivers.utils import MoveStatus, RecoveryOutcome
 from positronic.eval import Embodiment, Task, mount_pose
 from positronic.eval import keys as eval_keys
-from positronic.policy.base import Policy, PolicyRun, Step
+from positronic.policy.base import At, Capabilities, Policy, PolicyGenerator, Step
 from positronic.policy.harness import Harness, Rollout
+from positronic.policy.keys import OBS
 from positronic.simulator.amazon_abc import mapping as abc_mapping
 from positronic.telemetry_keys import ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver, RecordingEmitter
@@ -133,6 +140,11 @@ STATION_ARM_META = {
     roboarm_keys.COULOMB_FRICTION: [*STATION_COULOMB_FRICTION, 0.0],
     roboarm_keys.COULOMB_FRICTION_FADE: None,
     roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
+    roboarm_keys.CLIP_SELF_COLLISION: False,
+    roboarm_keys.SLIDE_ALONG_SIDES: False,
+    roboarm_keys.ARM_GAP: None,
+    roboarm_keys.HAND_GAP: None,
+    roboarm_keys.SLIDE_ALONG_OWN_LINKS: False,
 }
 I2RT_ARM_META = {
     roboarm_keys.ATTACHMENTS: [],
@@ -142,6 +154,11 @@ I2RT_ARM_META = {
     roboarm_keys.COULOMB_FRICTION: [*I2RT_COULOMB_FRICTION, 0.0],
     roboarm_keys.COULOMB_FRICTION_FADE: None,
     roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
+    roboarm_keys.CLIP_SELF_COLLISION: False,
+    roboarm_keys.SLIDE_ALONG_SIDES: False,
+    roboarm_keys.ARM_GAP: None,
+    roboarm_keys.HAND_GAP: None,
+    roboarm_keys.SLIDE_ALONG_OWN_LINKS: False,
 }
 
 
@@ -244,11 +261,13 @@ class Site(Enum):
     STATE_EMIT = ('state', '_emit')
     GRIP_EMIT = ('grip', '_emit')
     SETPOINT_EMIT = ('setpoint', '_emit')
+    SENT_SPEED_SHARE_EMIT = ('sent_speed_share', '_emit')
     COMMANDS_READ = ('commands', 'read')
     TARGET_GRIP_READ = ('target_grip', 'read')
     IDLE_PARK_READ = ('idle_park_on', 'read')
     POWER_OFF_READ = ('power_off', 'read')
     SERVO_ON_READ = ('servo_on', 'read')
+    SERVO_SPEED_SHARE_READ = ('servo_speed_share', 'read')
     GRIPPER_FORCE_CAP_READ = ('gripper_force_cap_n', 'read')
 
 
@@ -306,6 +325,7 @@ class Rig:
         base_pose=None,
         driver: yam.Robot | None = None,
         attachments: tuple[Attachment, ...] = (),
+        joint1_range: tuple[float, float] | None = None,
     ):
         if obstacles.boxes:
             pytest.importorskip('shared_kinematics', reason='the YAM obstacle check needs shared_kinematics')
@@ -315,6 +335,7 @@ class Rig:
         self.idle_park_on = ManualCommandReceiver()
         self.power_off = ManualCommandReceiver()
         self.servo_on = ManualCommandReceiver()
+        self.servo_speed_share = ManualCommandReceiver()
         self.gripper_force_cap = ManualCommandReceiver()
         self.states = RecordingEmitter()
         ports: dict[str, Any] = {
@@ -324,17 +345,20 @@ class Rig:
             'idle_park_on': self.idle_park_on,
             'power_off': self.power_off,
             'servo_on': self.servo_on,
+            'servo_speed_share': self.servo_speed_share,
             'gripper_force_cap_n': self.gripper_force_cap,
             'state': self.states,
         }
         self.grips = RecordingEmitter()
         self.arm_metas = RecordingEmitter()
         self.setpoints = RecordingEmitter()
+        self.speed_shares = RecordingEmitter()
         ports |= {
             'grip': self.grips,
             'robot_meta': RecordingEmitter(),
             'arm_meta': self.arm_metas,
             'setpoint': self.setpoints,
+            'sent_speed_share': self.speed_shares,
         }
         if watch is not None:
             ports = {port: Watched(target, port, watch) for port, target in ports.items()}
@@ -351,6 +375,7 @@ class Rig:
             obstacles=obstacles,
             attachments=attachments,
             base_pose=base_pose,
+            joint1_range=joint1_range,
         )
         self.clock = MockClock()
         self.driver.commands._bind(ports['commands'])
@@ -358,12 +383,14 @@ class Rig:
         self.driver.idle_park_on._bind(ports['idle_park_on'])
         self.driver.power_off._bind(ports['power_off'])
         self.driver.servo_on._bind(ports['servo_on'])
+        self.driver.servo_speed_share._bind(ports['servo_speed_share'])
         self.driver.gripper_force_cap_n._bind(ports['gripper_force_cap_n'])
         self.driver.state._bind(ports['state'], clock=self.clock)
         self.driver.grip._bind(ports['grip'], clock=self.clock)
         self.driver.robot_meta._bind(ports['robot_meta'], clock=self.clock)
         self.driver.arm_meta._bind(ports['arm_meta'], clock=self.clock)
         self.driver.setpoint._bind(ports['setpoint'], clock=self.clock)
+        self.driver.sent_speed_share._bind(ports['sent_speed_share'], clock=self.clock)
         self.stop = StopFlag()
         self.loop = self.driver.run(self.stop, self.clock)
 
@@ -1151,6 +1178,21 @@ def test_the_setpoint_is_the_joints_and_the_grip_that_the_chain_received_last(ri
     assert _last(rig.setpoints).grip == pytest.approx(0.6)
 
 
+def test_the_chain_receives_a_streamed_grip_in_proportion(rig: Rig):
+    rig.raise_arm()
+    levels = np.linspace(0.0, 1.0, 101)
+    sweep = np.concatenate([levels, levels[::-1]])
+
+    opened = []
+    for grip in sweep:
+        rig.commands.push(command.JointPosition(RAISED))
+        rig.grip.push(float(grip))
+        rig.tick()
+        opened.append(rig.vendor.targets[-1][6])
+
+    np.testing.assert_allclose(opened, 1.0 - sweep, rtol=0, atol=1e-6)  # the chain's 1 is open
+
+
 def test_the_driver_sends_a_setpoint_with_each_state_it_publishes(rig):
     rig.raise_arm()
     rig.commands.push(command.JointPosition(RAISED + 0.3))
@@ -1645,15 +1687,17 @@ def _stream_on_ticks(rig, pose: geom.Transform3D, gaps: np.ndarray) -> tuple[np.
 
 # A tick longer than this counts as a hold: the chain kept the joints, so a stream starts again from rest
 CATCH_UP_S = yam._Arm._MAX_CATCH_UP_S
-# A streamed step and a step of the servo count this long at most: a late tick does not catch up
+# A streamed step counts this long at most: a late tick does not catch up
 STEP_S = yam._Arm._MAX_STEP_S
 
 
-def _capped_speed_changes(times: np.ndarray, joints: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _capped_speed_changes(
+    times: np.ndarray, joints: np.ndarray, longest: np.ndarray | float = STEP_S
+) -> tuple[np.ndarray, np.ndarray]:
     """The change of each joint speed from each tick to the next, and the time of the later tick that the cap allows
-    it in. A tick counts its time up to ``STEP_S``; after one longer than ``CATCH_UP_S`` the joints start from rest."""
+    it in. A tick counts its time up to ``longest``; after one longer than ``CATCH_UP_S`` the joints start from rest."""
     intervals = np.diff(times)
-    counted = np.minimum(intervals, STEP_S)
+    counted = np.minimum(intervals, longest)
     speeds = np.diff(joints, axis=0) / counted[:, None]
     before = np.where((intervals[1:] > CATCH_UP_S)[:, None], 0.0, speeds[:-1])
     return np.abs(speeds[1:] - before), counted[1:]
@@ -1666,22 +1710,38 @@ def _uneven_ticks(count: int) -> np.ndarray:
     return np.where(rng.random(count) < 0.1, rng.uniform(0.01, 0.04, count), even)
 
 
+def _record_servo_steps(monkeypatch: pytest.MonkeyPatch) -> dict[float, float]:
+    """The time that the servo steps sent at each time cover, filled as the servo steps."""
+    covered, record_sent = {}, Servo.record_sent
+
+    def record(servo: Servo, q: np.ndarray, out: ServoOutput, now: float) -> None:
+        covered[now] = covered.get(now, 0.0) + out.elapsed
+        record_sent(servo, q, out, now)
+
+    monkeypatch.setattr(Servo, 'record_sent', record)
+    return covered
+
+
 # From 0.3 s on, at speed, each third tick is 16 ms
 _THIRD_TICK_LATE = np.where((np.arange(200) >= 30) & (np.arange(200) % 3 == 0), 0.016, 0.01)
 
 
 @pytest.mark.parametrize('ticks', [_THIRD_TICK_LATE, _uneven_ticks(200)], ids=['third-late', 'uneven'])
 @STREAMS
-def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(ticks, servo_on):
+def test_a_late_tick_does_not_let_a_capped_cartesian_move_change_its_speed_faster_than_the_cap(
+    ticks: np.ndarray, servo_on: bool, monkeypatch: pytest.MonkeyPatch
+):
     accel = 12.0
     rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(accel))
     rig.servo_on.push(servo_on)
+    servo_steps = _record_servo_steps(monkeypatch)
     try:
         rig.ready()
         start = YamKinematics().fk(RAISED)
         there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
         times, joints = _stream_on_ticks(rig, there, ticks)  # the move speeds up, slows down and stops
-        changes, counted = _capped_speed_changes(times, joints)
+        longest = np.array([servo_steps[t] for t in times[1:]]) if servo_on else STEP_S
+        changes, counted = _capped_speed_changes(times, joints, longest)
         assert np.all(changes <= accel * counted[:, None] * (1 + 1e-6))
         assert np.linalg.norm(YamKinematics().fk(joints[-1]).translation - there.translation) < 0.002
     finally:
@@ -1707,6 +1767,167 @@ def test_a_servo_step_after_a_late_tick_moves_each_joint_one_tick_at_most_within
         assert np.all(change <= motion.accel * STEP_S**2 * (1 + 1e-6)), 'the step passed the acceleration cap'
     finally:
         rig.loop.close()
+
+
+class MotorLoopYam(FakeYam):
+    """A ``FakeYam`` whose arm joints run the P-D law of i2rt's motors each millisecond of ``clock``, on the target
+    joints and the speeds that its ``_update_joint_state`` gets. It keeps those speeds."""
+
+    KP = np.array([80.0, 80.0, 80.0, 10.0, 10.0, 10.0])
+    KD = np.array([5.0, 5.0, 5.0, 1.5, 1.5, 1.5])
+    INERTIA = np.array([0.2, 0.2, 0.2, 0.02, 0.02, 0.02])  # kg m^2, assumed
+    CYCLE_S = 0.001
+
+    def __init__(self, clock: MockClock):
+        super().__init__()
+        self._clock = clock
+        self._ran_until = clock.now()
+        self._target = self._pos.copy()
+        self.speeds: list[np.ndarray] = []
+
+    def command_joint_pos(self, joint_pos: np.ndarray) -> None:
+        self.targets.append(joint_pos.copy())
+        self._target = joint_pos.copy()
+
+    def _update_joint_state(self, motor_torques: np.ndarray, joint_commands: Any) -> None:
+        self.speeds.append(joint_commands.vel.copy())
+        q, v, dt = self._pos[:6], self._vel[:6], self.CYCLE_S
+        # Implicit in the damping, so a light joint stays stable
+        push = self.KP * (joint_commands.pos[:6] - q) + self.KD * joint_commands.vel[:6]
+        v = (v + push * dt / self.INERTIA) / (1 + self.KD * dt / self.INERTIA)
+        self._pos[:6], self._vel[:6] = q + v * dt, v
+        self._pos[6] = joint_commands.pos[6]
+
+    def get_observations(self) -> dict[str, np.ndarray]:
+        while self._ran_until < self._clock.now() - self.CYCLE_S / 2:
+            self._ran_until += self.CYCLE_S
+            self._update_joint_state(np.zeros(7), types.SimpleNamespace(pos=self._target.copy(), vel=np.zeros(7)))
+        return super().get_observations()
+
+
+def _connect_motors(rig: Rig) -> MotorLoopYam:
+    """Give ``rig`` a chain with motors that run i2rt's P-D law, before the driver opens one."""
+    motors = MotorLoopYam(rig.clock)
+    rig.vendor = motors
+    rig.driver._connect = lambda channel, sim, compensation: motors
+    return motors
+
+
+def _stream_on_motors(share: float) -> tuple[Rig, MotorLoopYam, np.ndarray]:
+    """Stream a servo move of 32 cm with ``share`` to motors that run i2rt's P-D law, and return the rig, the motors and
+    the gap in rad between the joints sent and the joints of the arm in each tick."""
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(30.0))
+    motors = _connect_motors(rig)
+    rig.servo_on.push(True)
+    rig.servo_speed_share.push(share)
+    rig.ready()
+    start = YamKinematics().fk(RAISED)
+    there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
+    motors.speeds.clear()
+    gaps = []
+    for _ in range(150):
+        _stream_on_ticks(rig, there, np.array([0.01]))
+        gaps.append(np.abs(motors._target[:6] - motors._pos[:6]))
+    return rig, motors, np.array(gaps)
+
+
+def test_the_speed_of_the_servo_takes_most_of_the_trail_off_the_arm():
+    trails = {}
+    for share in (0.0, 1.0):
+        rig, motors, gaps = _stream_on_motors(share)
+        rig.loop.close()
+        trails[share] = float(np.max(np.sum(gaps, axis=1)))
+        assert np.max(gaps[-1]) < 0.01, 'the arm did not come to rest at its target'
+        assert _last(rig.speed_shares) == share
+    assert trails[1.0] < 0.5 * trails[0.0]
+
+
+def test_the_motors_get_the_share_of_the_servo_speed_and_no_speed_from_another_command():
+    rig, motors, _ = _stream_on_motors(0.5)
+    try:
+        speeds = np.array(motors.speeds)
+        assert np.max(np.abs(speeds[:, :6])) > 0.25 * MAX_JOINT_SPEED
+        assert np.max(np.abs(speeds[:, :6])) <= 0.5 * MAX_JOINT_SPEED * (1 + 1e-6)
+        assert np.all(speeds[:, 6] == 0.0), 'the gripper motor got a speed'
+        motors.speeds.clear()
+        rig.commands.push(command.JointPosition(RAISED))
+        rig.tick(0.5)
+        assert motors.speeds and not np.any(motors.speeds)
+        assert [share for _, share in rig.speed_shares.emitted] == [0.0, 0.5, 0.0], 'a share went out with no change'
+    finally:
+        rig.loop.close()
+
+
+def test_a_stream_on_the_servo_takes_a_new_share_also_while_servo_on_is_off():
+    rig, _, _ = _stream_on_motors(0.5)
+    try:
+        rig.servo_on.push(False)
+        rig.servo_speed_share.push(1.0)
+        _stream_on_ticks(rig, YamKinematics().fk(RAISED), np.full(5, 0.01))
+        assert _last(rig.setpoints).from_servo
+        assert _last(rig.speed_shares) == 1.0
+    finally:
+        rig.loop.close()
+
+
+def test_the_servo_sends_no_speed_by_default():
+    rig, motors, _ = _stream_on_motors(0.0)
+    rig.loop.close()
+    assert not np.any(motors.speeds)
+
+
+def test_the_motors_go_back_to_the_speed_zero_when_the_driver_stalls():
+    clock, sent = MockClock(), []
+    chain = types.SimpleNamespace(_update_joint_state=lambda torques, commands: sent.append(commands.vel.copy()))
+    feed = SpeedFeed(chain, hold_s=0.04, now=clock.now)
+
+    def cycle() -> np.ndarray:
+        chain._update_joint_state(np.zeros(7), types.SimpleNamespace(vel=np.zeros(7)))
+        return sent[-1]
+
+    speeds = np.arange(1.0, 7.0)
+    feed.feed(speeds)
+    np.testing.assert_array_equal(cycle(), np.append(speeds, 0.0))
+    clock.advance(0.039)
+    np.testing.assert_array_equal(cycle(), np.append(speeds, 0.0))
+    clock.advance(0.002)
+    assert not np.any(cycle())
+
+
+def test_a_chain_with_no_motor_loop_records_no_speed_share(rig: Rig):
+    rig.servo_on.push(True)
+    rig.servo_speed_share.push(1.0)
+    rig.ready()
+    _stream_on_ticks(rig, YamKinematics().fk(RAISED), np.full(20, 0.01))
+    assert _last(rig.setpoints).from_servo
+    assert _last(rig.speed_shares) == 0.0
+
+
+@pytest.mark.parametrize('share', [-0.1, 1.1, float('nan')])
+def test_a_speed_share_outside_zero_to_one_is_refused(share: float):
+    with pytest.raises(ValueError, match='from 0 to 1'):
+        checked_speed_share(share)
+
+
+def _servo_settle_s(tick_s: float) -> float:
+    """The time of a servo move of 32 cm to within 1 cm of its target, in a loop that runs on ticks of ``tick_s``."""
+    rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(30.0))
+    rig.servo_on.push(True)
+    try:
+        rig.ready()
+        start = YamKinematics().fk(RAISED)
+        there = geom.Transform3D(start.translation + np.array([0.0, 0.30, -0.10]), start.rotation)
+        _stream_on_ticks(rig, start, np.full(30, tick_s))
+        times, joints = _stream_on_ticks(rig, there, np.full(round(2.0 / tick_s), tick_s))
+        gaps = np.array([np.linalg.norm(YamKinematics().fk(q).translation - there.translation) for q in joints])
+        assert gaps[0] > 0.01 > gaps[-1], 'the arm did not move to the target'
+        return times[int(np.argmax(gaps < 0.01))] - times[0]
+    finally:
+        rig.loop.close()
+
+
+def test_a_servo_move_takes_as_long_in_a_loop_of_slow_ticks_as_in_a_loop_on_time():
+    assert _servo_settle_s(0.016) == pytest.approx(_servo_settle_s(0.01), rel=0.1)
 
 
 @pytest.mark.parametrize('stall_s', [0.05, 0.1])
@@ -3447,6 +3668,79 @@ def test_a_blocking_move_past_the_joint_range_answers_once_the_arm_rests_at_the_
     assert rig.states.emitted[-1][1].status == RobotStatus.AVAILABLE
 
 
+JOINT1_LIMIT = 1.9
+TURNED_IN = RAISED + np.array([2.4, 0.0, 0.0, 0.0, 0.0, 0.0])  # joint 1 past the limit, inside the range of the chain
+
+
+@pytest.fixture
+def limited() -> Generator[Rig, None, None]:
+    """A rig whose joint 1 stops at ``JOINT1_LIMIT`` to one side and at the range of the chain to the other."""
+    rig = Rig(park_after_idle_s=60.0, joint1_range=(-3.0, JOINT1_LIMIT))
+    yield rig
+    rig.loop.close()
+
+
+@pytest.mark.parametrize('servo_on', [False, True], ids=['stream', 'servo'])
+def test_a_streamed_target_past_the_joint1_range_stops_joint_1_at_its_limit(limited: Rig, servo_on: bool):
+    limited.servo_on.push(servo_on)
+    limited.raise_arm()
+    sent = len(limited.vendor.targets)
+    past = TURNED_IN + np.array([0.0, 0.0, 0.0, 0.3, 0.0, 0.0])
+    limited.commands.push(command.JointPosition(past))
+    limited.tick(6.0)
+
+    asked = _asked(limited)[sent:]
+    assert np.max(asked[:, 0]) <= JOINT1_LIMIT + 1e-9
+    np.testing.assert_allclose(asked[-1], [JOINT1_LIMIT, *past[1:]], atol=1e-3)
+
+
+def test_joint_1_reaches_the_range_of_the_chain_on_the_side_that_a_joint1_range_leaves_wide(limited: Rig):
+    limited.raise_arm()
+    limited.commands.push(command.JointPosition(RAISED - np.array([3.0, 0.0, 0.0, 0.0, 0.0, 0.0])))
+    limited.tick(6.0)
+    assert _asked(limited)[-1][0] == pytest.approx(I2RT_YAM_RANGES[0, 0])
+
+
+def test_a_blocking_move_past_the_joint1_range_ends_bounded_at_the_limit(world: pimm.World, limited: Rig):
+    limited.raise_arm()
+    answer = _sync_caller(world, limited)(command.JointPosition(TURNED_IN))
+    _until_answered(limited, answer)
+
+    assert answer.result() is MoveStatus.BOUNDED
+    assert _asked(limited)[-1][0] == pytest.approx(JOINT1_LIMIT)
+
+
+@pytest.mark.parametrize('servo_on', [False, True], ids=['stream', 'servo'])
+def test_an_arm_past_its_joint1_range_comes_back_with_no_jump(world: pimm.World, limited: Rig, servo_on: bool):
+    limited.servo_on.push(servo_on)
+    limited.vendor._pos[:6] = TURNED_IN
+    limited.ready()
+    limited.tick(1.0)
+    np.testing.assert_allclose(_asked(limited)[-1], TURNED_IN, atol=0.005)  # the open holds it where it lies
+
+    _until_answered(limited, _readier(world, limited)(None))
+
+    asked = _asked(limited)[:, 0]
+    assert np.max(np.abs(np.diff(asked))) <= MAX_JOINT_SPEED / yam._CONTROL_HZ * 1.05
+    assert np.max(asked) <= TURNED_IN[0] + 0.005
+    np.testing.assert_allclose(limited.vendor._pos[:6], RAISED, atol=yam.MOVE_SETTLE.tolerance_rad)
+
+
+@pytest.mark.parametrize(
+    'limits', [(0.1, 2.0), (-2.0, -0.1), (0.0, 2.0), (-2.0, 0.0), (2.0, -2.0), (float('nan'), 1.0)]
+)
+def test_a_joint1_range_that_leaves_out_the_start_or_the_parking_pose_is_rejected(limits: tuple[float, float]):
+    with pytest.raises(ValueError, match='joint1_range'):
+        yam.Robot(joint1_range=limits)
+
+
+def test_the_arm_meta_carries_the_joint1_range_only_where_it_is_set(rig: Rig, limited: Rig):
+    rig.ready()
+    limited.ready()
+    assert roboarm_keys.JOINT1_RANGE not in _last(rig.arm_metas)
+    assert _last(limited.arm_metas)[roboarm_keys.JOINT1_RANGE] == [-3.0, JOINT1_LIMIT]
+
+
 @pytest.mark.parametrize('bad', [np.inf, -np.inf, np.nan])
 def test_a_blocking_move_to_a_joint_target_that_is_not_finite_is_refused_and_moves_nothing(world, rig, bad):
     rig.raise_arm()
@@ -4050,6 +4344,11 @@ def test_sync_call_is_answered_when_interrupting_idle_parking_cannot_hold(world,
     assert not parking_rig.vendor.closed
 
 
+def _start_a_servo_stream(rig: Rig) -> None:
+    rig.servo_on.push(True)
+    rig.commands.push(command.CartesianPosition(YamKinematics().fk(RAISED)))
+
+
 def test_every_call_the_driver_makes_while_the_motors_are_on_is_a_site(world):
     """Closes the list below: a new collaborator call fails here until it gets a ``Site`` and its fault test."""
     watch = Watch()
@@ -4060,20 +4359,31 @@ def test_every_call_the_driver_makes_while_the_motors_are_on_is_a_site(world):
     answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
     _until_answered(rig, answer)
     rig.tick(5)  # idle park
+    _start_a_servo_stream(rig)
+    rig.tick(0.1)
     rig.finish()
     assert watch.seen == {site.value for site in Site} | TEARDOWN_CALLS
 
 
 CHAIN_SITES = [Site.CHAIN_READ, Site.CHAIN_COMMAND]
 ONCE_PER_CHAIN_SITES = [Site.INFO_READ]  # read once, as the chain opens
+# These go out as the run starts, and again only when their value changes
+ON_CHANGE_SITES = [Site.META_EMIT, Site.ARM_META_EMIT]
+# Called as the servo steps with a share above 0
+SERVO_SHARE_SITES = [Site.SENT_SPEED_SHARE_EMIT, Site.SERVO_SPEED_SHARE_READ]
 
 
 @pytest.mark.parametrize('site', [site for site in Site if site not in CHAIN_SITES + ONCE_PER_CHAIN_SITES])
 def test_a_fault_at_a_site_off_the_chain_parks_releases_and_is_raised_again(site):
     watch = Watch(site)
     rig = Rig(watch=watch)
-    if site not in (Site.META_EMIT, Site.ARM_META_EMIT):  # the metadata goes out once, as the run starts
+    if site in SERVO_SHARE_SITES:
+        _connect_motors(rig)
+        rig.servo_speed_share.push(1.0)
+    if site not in ON_CHANGE_SITES:
         rig.raise_arm()
+    if site in SERVO_SHARE_SITES:
+        _start_a_servo_stream(rig)
     watch.armed = True
     rig.tick()  # the fault lands in the run, before anything asks the driver to stop
     assert watch.seen >= {site.value} and not watch.armed
@@ -4995,13 +5305,14 @@ def _hold_inputs(world, rig: Rig) -> dict[str, Callable[[], Any]]:
         'commands': lambda: rig.commands.push(command.JointPosition(RAISED)),
         'sync_move': lambda: mover(command.JointPosition(RAISED)),
         'servo_on': lambda: (rig.servo_on.push(True), rig.commands.push(command.JointPosition(RAISED))),
+        'servo_speed_share': lambda: rig.servo_speed_share.push(1.0),
         'target_grip': lambda: rig.grip.push(0.7),
         'sync_grip': lambda: gripper(0.3),
         'idle_park_on': lambda: (rig.idle_park_on.push(False), rig.idle_park_on.push(True)),
         'power_off': lambda: rig.power_off.push(True),
         'gripper_force_cap_n': lambda: rig.gripper_force_cap.push(5.0),
         'set_bounds': lambda: bounds(None),
-        'other_claim': lambda: None,  # read only by the guard between two arms, which only holds an arm back
+        'other_pose': lambda: None,  # read only by the guard between two arms, which this arm has not
     }
 
 
@@ -5425,27 +5736,34 @@ class _Idle(Policy):
     def __init__(self):
         self.observed = False
 
-    def run(self, runtime) -> PolicyRun:
-        yield
+    def run(self, runtime, capabilities: Capabilities) -> PolicyGenerator:
+        obs = yield
         while True:
             self.observed = True
-            yield Step({}, runtime.time_ns + 100_000_000)
+            obs = yield Step({}, At(obs[OBS.TIME_NS] + 100_000_000))
 
 
-def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
-    """Run one episode of ``_Idle`` on ``rig``, record it under ``root``, and return the statics it recorded."""
-    harness, policy = Harness(rig), _Idle()
+def _record_episodes(rig: Embodiment, root: Path, count: int) -> LocalDataset:
+    """Run ``count`` episodes of ``_Idle`` on ``rig`` in one run, and record them under ``root``."""
+    harness = Harness(rig)
     with pimm.World(virtual_time=True) as world:
         wire.wire_embodiment(world, harness, rig)
         perform = world.pair(harness.perform_task)
         done = world.pair(harness.done)
         loop = world.start([harness, *rig.control_systems])
-        answer = perform(Rollout(Task('idle', None), policy, LocalDatasetWriter(root)))
-        _run_until(loop, lambda: policy.observed)
-        done.emit({eval_keys.SUCCESS: True})
-        _run_until(loop, answer.done)
-        assert answer.result()[eval_keys.TERMINATED]
-    return LocalDataset(root)[0].static
+        for _ in range(count):
+            policy = _Idle()
+            answer = perform(Rollout(Task('idle', None), policy, LocalDatasetWriter(root)))
+            _run_until(loop, lambda policy=policy: policy.observed)
+            done.emit({eval_keys.SUCCESS: True})
+            _run_until(loop, answer.done)
+            assert answer.result()[eval_keys.TERMINATED]
+    return LocalDataset(root)
+
+
+def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
+    """Run one episode of ``_Idle`` on ``rig``, record it under ``root``, and return the statics it recorded."""
+    return _record_episodes(rig, root, 1)[0].static
 
 
 @pytest.mark.parametrize(
@@ -5492,6 +5810,54 @@ def test_an_episode_records_the_setpoint_of_each_arm_at_the_rate_of_its_state(ch
         np.testing.assert_allclose(joints[-1][0], RAISED)  # an idle episode holds the start pose
         assert grip[-1][0] == OPEN
         assert not from_servo[-1][0]  # an idle episode streams no world pose
+
+
+@pytest.mark.parametrize(
+    'rig, sides',
+    [
+        pytest.param(
+            embodiment_cfg.yam_bimanual_yambox.override(cameras={}), keys.BIMANUAL_ARMS, marks=NEEDS_SHARED_KINEMATICS
+        ),
+        (embodiment_cfg.yam, keys.ONE_ARM),
+    ],
+    ids=['yambox', 'one-arm'],
+)
+def test_each_episode_records_a_speed_share_that_does_not_change_once_at_its_start(
+    chains: dict[str, yam._FakeYam], tmp_path: Path, rig: cfn.Config, sides: tuple[str | None, ...]
+):
+    for episode in _record_episodes(rig.instantiate(), tmp_path, 2):
+        for side in sides:
+            speed_share = episode[keys.arm_signal(keys.SENT_SPEED_SHARE, side)]
+            joints = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.JOINTS_SUFFIX]
+            assert [share for share, _ in speed_share] == [0.0]
+            assert speed_share[0][1][HARNESS_WORLD] == joints[0][1][HARNESS_WORLD]
+
+
+@NEEDS_SHARED_KINEMATICS
+def test_an_episode_records_the_count_of_the_other_arm_at_the_rate_of_the_state_of_each_arm(
+    chains: dict[str, yam._FakeYam], tmp_path: Path
+):
+    mounts = {keys.LEFT_ARM: mount_pose([0.30, 0.305, 0.2935]), keys.RIGHT_ARM: mount_pose([0.30, -0.305, 0.2935])}
+    # A tick of the virtual clock is 0.1 s, longer than the default ``silent_s``
+    arms = [
+        yam.Robot(side, base_pose=mount, shared_space=SharedSpace(goes_back=side == keys.RIGHT_ARM, silent_s=1.0))
+        for side, mount in mounts.items()
+    ]
+
+    rig = embodiment_cfg.bimanual('yam_bimanual', dict(zip(mounts, arms, strict=True)), cameras={})
+    _record_an_episode(rig, tmp_path)
+    episode = LocalDataset(tmp_path)[0]
+    for side in mounts:
+        counts = episode[f'robot_state.{side}.guard.other_arm_bindings']
+        assert len(counts) == len(episode[keys.arm_signal(keys.JOINTS, side)]) > 1
+        assert counts[-1][0] == 0  # nothing holds an arm of an idle episode
+
+
+def test_an_episode_of_two_arms_with_no_shared_space_records_no_count_of_the_other_arm(
+    chains: dict[str, yam._FakeYam], tmp_path: Path
+):
+    _record_an_episode(embodiment_cfg.yam_bimanual.override(cameras={}).instantiate(), tmp_path)
+    assert not [name for name in LocalDataset(tmp_path)[0].signals if 'other_arm' in name]
 
 
 def _all_at(chains: dict[str, yam._FakeYam], joints: np.ndarray) -> bool:
@@ -5754,6 +6120,21 @@ def test_each_reading_of_the_hardware_chain_of_i2rt_gives_the_temperatures_of_it
 
 
 @pytest.mark.extra('yam')
+@pytest.mark.parametrize('ee_mass', [None, STATION_EE_MASS])
+def test_the_gravity_model_gives_the_torque_that_i2rt_computes(ee_mass: float | None):
+    from i2rt.robots import get_robot  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    from i2rt.robots.utils import ArmType, GripperType  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+    from i2rt.utils.mujoco_utils import MuJoCoKDL  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
+
+    path = get_robot.combine_arm_and_gripper_xml(ArmType.YAM, GripperType.LINEAR_4310, ee_mass=ee_mass)
+    i2rt = MuJoCoKDL(path)
+    q = np.array([0.3, 1.9, 1.2, -0.7, 0.2, 0.5])
+    torque = i2rt.compute_inverse_dynamics(q, np.zeros(6), np.zeros(6))
+    assert np.max(np.abs(torque)) > 5.0
+    np.testing.assert_allclose(GravityModel(ee_mass).torque(q), torque, atol=1e-6)
+
+
+@pytest.mark.extra('yam')
 def test_the_friction_fade_runs_on_the_hardware_chain_of_i2rt(monkeypatch):
     """The fade reads and wraps private members of i2rt's chain, so an i2rt that moves them fails here."""
     motors = FakeMotorChain()
@@ -5765,6 +6146,26 @@ def test_the_friction_fade_runs_on_the_hardware_chain_of_i2rt(monkeypatch):
         chain.update()  # i2rt reads the speed of the cycle before
         chain.update()
         np.testing.assert_allclose(motors.torques[-1], share * STATION_FRICTION_TORQUE, atol=1e-12)
+
+
+@pytest.mark.extra('yam')
+def test_the_speed_feed_runs_on_the_hardware_chain_of_i2rt(monkeypatch: pytest.MonkeyPatch):
+    """The feed wraps a private member of i2rt's chain, so an i2rt that moves it fails here."""
+    motors, got = FakeMotorChain(), []
+    chain = _open_on_motors(monkeypatch, motors, I2RT_COMPENSATION)
+    chain.close()  # stops the control thread of i2rt, so the test runs each cycle below
+    monkeypatch.setattr(motors, 'set_commands', lambda torques, **sent: got.append(sent) or motors.read_states())
+    clock = MockClock()
+    feed = SpeedFeed(chain, hold_s=0.04, now=clock.now)
+    assert feed.attached
+    chain.command_joint_pos(np.full(7, 0.5))
+    speeds = np.arange(1.0, 7.0)
+    feed.feed(speeds)
+    chain.update()
+    np.testing.assert_array_equal(got[-1]['vel'], np.append(speeds, 0.0))
+    feed.stop()
+    chain.update()
+    np.testing.assert_array_equal(got[-1]['vel'], np.zeros(7))
 
 
 def _i2rt_chain_of_one_motor(answer):
@@ -6104,6 +6505,27 @@ def test_a_chain_logs_the_temperatures_of_its_motors_and_their_peaks_every_10_s(
         header + 'motor 1 MOS 35 (35), rotor 37 (37); motor 2 MOS 35 (35), rotor 47 (52)',
         header + 'motor 1 MOS 35 (35), rotor 37 (37); motor 2 MOS 35 (35), rotor 46 (47)',
     ]
+
+
+def test_the_driver_logs_the_rate_and_the_longest_tick_of_its_commands_every_10_s(
+    reporter: FakeReporter, caplog: pytest.LogCaptureFixture
+):
+    rig = Rig(park_after_idle_s=60.0)
+    try:
+        rig.ready()
+        begun = rig.clock.now()
+        # Ticks of 20 ms with one of 70 ms, over two periods of the line
+        for i in range(1100):
+            rig.commands.push(command.JointPosition(RAISED))
+            next(rig.loop)
+            rig.clock.advance(0.07 if i == 700 else 0.02)
+        assert rig.clock.now() - begun > 20.0
+    finally:
+        rig.loop.close()
+    reporter.run()
+    lines = [line for line in _chain_log_lines(caplog) if 'commands/s' in line]
+    assert len(lines) == 2
+    assert lines[1] == 'CAN chain can0: the driver sent 49.8 commands/s in the last 10.0 s, longest tick 70 ms'
 
 
 @pytest.mark.parametrize(
@@ -7052,7 +7474,7 @@ PEN_AT_RAD = 0.4  # where the fingers meet a pen
 @pytest.mark.parametrize('rate', [1.0, 2.0])
 def test_a_gripper_closes_on_nothing_in_about_a_stroke_over_its_close_rate(monkeypatch, rate, step_s):
     monkeypatch.setattr(GripperMotors, 'STEP_S', step_s)
-    tuning = GraspTuning(close_rate_per_s=rate)
+    tuning = dataclasses.replace(DEFAULT_GRASP, close_rate_per_s=rate)
     closed_s = _free_close_s(monkeypatch, SQUEEZE_CAP_N, tuning)
     assert (1 - FREE_CLOSE_REL_TOL) / rate <= closed_s <= (1 + FREE_CLOSE_REL_TOL) / rate + tuning.launch_s
 
@@ -7095,7 +7517,7 @@ def test_a_target_of_the_i2rt_limiter_behind_the_fingers_does_not_end_a_hold(mon
 @pytest.mark.extra('yam')
 @pytest.mark.parametrize('cap_n', [SQUEEZE_CAP_N, None])
 def test_a_closing_gripper_motor_runs_not_much_faster_than_the_close_rate(monkeypatch, cap_n):
-    tuning = GraspTuning(close_rate_per_s=2.0)
+    tuning = dataclasses.replace(DEFAULT_GRASP, close_rate_per_s=2.0)
     rate_rad_s = tuning.close_rate_per_s * GRIPPER_OPEN_RAD
     assert np.max(_free_close(monkeypatch, cap_n, tuning).closing_speeds()) <= 1.05 * rate_rad_s
     assert np.max(_i2rt_alone(monkeypatch, CHAIN_CLOSED, stop_at=0.0).closing_speeds()) > 1.3 * rate_rad_s
@@ -7146,7 +7568,7 @@ def test_under_a_hold_below_the_friction_a_close_that_pauses_reads_a_touch_and_s
 
 HOLD_NM = DEFAULT_GRASP.touch_effort_nm / 2
 # The torque that the longest step of the target ramp adds to the next reading
-LONGEST_STEP_NM = GRIPPER_KP * DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD * Grasp._MAX_STEP_S
+LONGEST_STEP_NM = GRIPPER_KP * DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD * MAX_GRASP_STEP_S
 # past the touch effort and the torque of a target step; a closing effort is negative
 TOUCHING_EFFORT_NM = -2 * DEFAULT_GRASP.touch_effort_nm - LONGEST_STEP_NM
 BELOW_TOUCH_EFFORT_NM = -0.9 * DEFAULT_GRASP.touch_effort_nm
@@ -7154,9 +7576,15 @@ BELOW_TOUCH_EFFORT_NM = -0.9 * DEFAULT_GRASP.touch_effort_nm
 CLOSING_DQ = -DEFAULT_GRASP.close_rate_per_s * GRIPPER_OPEN_RAD
 
 
-def _target(grasp: Grasp, now: float, q: float, dq: float, request: float, effort: float) -> float:
+def _grasp(tuning: GraspTuning = DEFAULT_GRASP) -> Grasp:
+    return Grasp(tuning, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD, max_step_s=MAX_GRASP_STEP_S)
+
+
+def _target(
+    grasp: Grasp, now: float, q: float, dq: float, request: float, effort: float, damping: float = 0.0
+) -> float:
     """The target of ``grasp`` for a request that closes the gripper."""
-    target = grasp.target(now, q, dq, request, effort, GRIPPER_KP, 0.0, HOLD_NM)
+    target = grasp.target(now, q, dq, request, effort, GRIPPER_KP, damping, HOLD_NM)
     assert target is not None, 'the request does not close the gripper'
     return target
 
@@ -7175,7 +7603,7 @@ def _touch(grasp: Grasp, now: float, request: float = 0.0) -> float:
 
 def _held_grasp() -> tuple[Grasp, float]:
     """A grasp that holds the object after a touch, and the time of the touch."""
-    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp()
     _asked_nm(grasp, 0.0)
     touched = (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
     assert _touch(grasp, touched) == pytest.approx(HOLD_NM)
@@ -7203,7 +7631,7 @@ def test_a_request_well_behind_the_motor_ends_the_hold():
 
 
 def test_a_closing_effort_in_the_launch_does_not_read_as_a_touch():
-    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp()
     _asked_nm(grasp, 0.0)
     _asked_nm(grasp, DEFAULT_GRASP.launch_s / 2, TOUCHING_EFFORT_NM)
     after_launch = (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
@@ -7211,10 +7639,22 @@ def test_a_closing_effort_in_the_launch_does_not_read_as_a_touch():
     assert _touch(grasp, after_launch + GripperMotors.STEP_S) == pytest.approx(HOLD_NM)
 
 
+def test_a_hold_lets_a_motor_close_on_at_speed_and_caps_it_at_the_reading_that_shows_it_stopped():
+    """An object that slips out lets the fingers close on until they meet the next object."""
+    grasp, now = _held_grasp()
+    closing = []
+    for dq in [CLOSING_DQ] * 100 + [0.0] * 100:
+        now += GripperMotors.STEP_S
+        target = _target(grasp, now, OBJECT_AT_RAD, dq, 0.0, -HOLD_NM, damping=-GRIPPER_KD * dq)
+        closing.append(-GRIPPER_KP * (target - OBJECT_AT_RAD))
+    assert closing[99] == pytest.approx(HOLD_NM - GRIPPER_KD * CLOSING_DQ, rel=0.02)
+    assert max(closing[100:]) <= HOLD_NM + 1e-9
+
+
 def _after_a_launch() -> tuple[Grasp, float]:
     """A grasp that closed for one launch with the motor at rest at the object, and the time of its first update after
     the launch."""
-    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp()
     for i in range(LAUNCH_STEPS + 1):
         _asked_nm(grasp, i * GripperMotors.STEP_S)
     return grasp, (LAUNCH_STEPS + 1) * GripperMotors.STEP_S
@@ -7250,7 +7690,7 @@ def test_a_reading_that_repeats_for_more_updates_than_a_reread_reads_a_touch():
 def test_the_effort_that_a_step_of_the_target_adds_reads_no_touch(step_s):
     """A free motor reports its friction and the torque of the last target step, which passes the touch effort at the
     update period of a rig."""
-    grasp = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp()
     asked, efforts = 0.0, [0.0]
     # The target stays short of the request, so it does not rest
     for i in range(round((DEFAULT_GRASP.launch_s + 0.1) / step_s)):
@@ -7261,7 +7701,7 @@ def test_the_effort_that_a_step_of_the_target_adds_reads_no_touch(step_s):
 
 
 def test_a_close_that_pauses_and_goes_on_reads_its_new_launch_as_no_touch():
-    grasp, step = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), GripperMotors.STEP_S
+    grasp, step = _grasp(), GripperMotors.STEP_S
     q, now, paused_at = GRIPPER_OPEN_RAD, 0.0, GRIPPER_OPEN_RAD - 1.0
     while q > paused_at:
         q = _target(grasp, now, q, CLOSING_DQ, paused_at, 0.0)  # the fingers follow the target
@@ -7269,19 +7709,20 @@ def test_a_close_that_pauses_and_goes_on_reads_its_new_launch_as_no_touch():
     for _ in range(round(1.0 / step)):
         grasp.target(now, q, 0.0, paused_at, 0.0, GRIPPER_KP, 0.0, HOLD_NM)
         now += step
-    target = q
+    asked = 0.0
     for i in range(LAUNCH_STEPS + 5):
-        # the launch from rest, then a free close
-        effort, dq = (TOUCHING_EFFORT_NM, 0.0) if i < LAUNCH_STEPS // 2 else (0.0, CLOSING_DQ)
-        target = _target(grasp, now, q, dq, 0.0, effort)
+        # the effort peak of a launch from rest in two new readings, then a free close slower than the target
+        effort, dq = ((1 + 0.1 * i) * TOUCHING_EFFORT_NM, 0.0) if i < 2 else (0.0, CLOSING_DQ / 2)
+        q += dq * step
+        asked = -GRIPPER_KP * (_target(grasp, now, q, dq, 0.0, effort) - q)
         now += step
-    assert -GRIPPER_KP * (target - q) > HOLD_NM + 1e-9
+    assert asked > HOLD_NM + 1e-9
 
 
 def test_the_grasp_reads_a_touch_while_the_target_rests():
     """The target can reach a request a little past the object before the fingers meet the object. The request can
     then fall a little behind the fingers."""
-    grasp, step = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), GripperMotors.STEP_S
+    grasp, step = _grasp(), GripperMotors.STEP_S
     past_object = OBJECT_AT_RAD - 0.01
     for i in range(LAUNCH_STEPS + 5):
         _asked_nm(grasp, i * step, request=past_object)
@@ -7293,7 +7734,7 @@ def test_the_grasp_reads_a_touch_while_the_target_rests():
 
 def test_a_target_that_rests_before_a_touch_asks_for_the_hold_or_less_at_any_motor_speed():
     """The speed in a reply can show the motor still moving after it stopped."""
-    grasp, now = Grasp(DEFAULT_GRASP, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD), 0.0
+    grasp, now = _grasp(), 0.0
     past_object = OBJECT_AT_RAD - 2 * HOLD_NM / GRIPPER_KP  # the P-D loop asks for twice the hold at this target
     while grasp.target(now, OBJECT_AT_RAD, CLOSING_DQ, past_object, 0.0, GRIPPER_KP, 0.0, HOLD_NM) != past_object:
         now += GripperMotors.STEP_S
@@ -7303,10 +7744,90 @@ def test_a_target_that_rests_before_a_touch_asks_for_the_hold_or_less_at_any_mot
     assert max(closing) <= HOLD_NM + 1e-9
 
 
+REQUEST_STEP_S = 0.066  # a policy gives a new request about 15 times per second
+
+
+@pytest.mark.parametrize('step_s', RIG_STEP_S)
+def test_a_request_that_closes_in_steps_passes_the_hold_no_more_after_a_launch_that_pressed_the_object(step_s: float):
+    """The target reaches each request before the grasp reads a touch, so the next request starts a launch. The fingers
+    swing on the object: no reading shows a motor that stands, and no two readings in a row pass the touch effort."""
+    grasp = _grasp()
+    q, now, request = OBJECT_AT_RAD + 0.5, 0.0, OBJECT_AT_RAD - 0.1
+    while q > OBJECT_AT_RAD:
+        q = max(OBJECT_AT_RAD, _target(grasp, now, q, CLOSING_DQ, request, 0.0))  # the fingers follow the target
+        now += step_s
+    closing = []
+    for i in range(round(1.0 / step_s)):
+        swing = 1.0 if i % 2 else -1.0
+        q, effort = OBJECT_AT_RAD + 0.01 * swing, -HOLD_NM * (1 + swing)  # the mean effort is the hold
+        target = _target(grasp, now, q, 2.0 * swing, request - 0.03 * (i * step_s // REQUEST_STEP_S), effort)
+        closing.append(-GRIPPER_KP * (target - q))
+        now += step_s
+    pressed = round((REQUEST_STEP_S + DEFAULT_GRASP.launch_s) / step_s) + 1
+    assert max(closing[pressed:]) <= HOLD_NM + 1e-9
+
+
+def _grip_of_a_late_motor(requests: list[float], step_s: float) -> np.ndarray:
+    """The closing torque of a gripper motor at each command, one per ``step_s`` and per request. The motor starts near
+    an object and follows the default grasp under ``SQUEEZE_CAP_N``."""
+    # Fitted to a real gripper: the torque comes 8 ms late and the speed in a reply 4 ms, each as a first-order lag. A
+    # command uses the reply before the last one. The object gives way by 0.1 rad per Nm.
+    torque_lag_s, speed_lag_s, inertia, friction_nm, object_nm_per_rad = 0.008, 0.004, 1.7e-3, 0.07, 10.0
+    loop_s, cap_nm = GripperMotors.LOOP_S, _gripper_torque_nm(SQUEEZE_CAP_N)
+    grasp = _grasp()
+    q, dq, reported_dq, torque = OBJECT_AT_RAD + 0.3, 0.0, 0.0, 0.0
+    replies, closing = [(q, dq, torque)] * 2, []
+    for i, request in enumerate(requests):
+        seen_q, seen_dq, effort = replies[-2]
+        target = grasp.target(i * step_s, seen_q, seen_dq, request, effort, GRIPPER_KP, -GRIPPER_KD * seen_dq, cap_nm)
+        assert target is not None, 'the request does not close the gripper'
+        replies.append((q, reported_dq, torque))
+        closing.append(-torque)
+        for _ in range(round(step_s / loop_s)):
+            torque += (GRIPPER_KP * (target - q) - GRIPPER_KD * dq - torque) * loop_s / torque_lag_s
+            push = torque + object_nm_per_rad * max(0.0, OBJECT_AT_RAD - q)
+            stopping = push + dq * inertia / loop_s  # the friction that stops the motor in this step
+            dq += (push - np.clip(stopping, -friction_nm, friction_nm)) * loop_s / inertia
+            reported_dq += (dq - reported_dq) * loop_s / speed_lag_s
+            q += dq * loop_s
+    return np.array(closing)
+
+
+@pytest.mark.parametrize('step_s', [1 / 140, *RIG_STEP_S])
+def test_a_hold_settles_at_the_hold_force_on_a_motor_whose_torque_comes_late(step_s: float):
+    grip = _grip_of_a_late_motor([0.0] * round(2.0 / step_s), step_s)
+    settled = grip[-round(0.5 / step_s) :]
+    np.testing.assert_allclose(settled, _gripper_torque_nm(SQUEEZE_CAP_N), rtol=0.02)
+
+
+def test_a_request_that_closes_further_in_a_hold_brings_the_hold_force_back_in_a_few_commands():
+    commands, hold_nm = 200, _gripper_torque_nm(SQUEEZE_CAP_N)
+    eased = OBJECT_AT_RAD - 0.06  # the soft object then takes about 60 % of the hold force
+    requests = [0.0] * commands + [eased] * commands + [0.0] * commands
+    held, less, again = np.split(_grip_of_a_late_motor(requests, step_s=0.005), 3)
+    assert held[-1] == pytest.approx(hold_nm, rel=0.02)
+    assert less[-1] < 0.7 * hold_nm
+    assert np.min(again[3:]) > 0.8 * hold_nm
+    assert again[-1] == pytest.approx(hold_nm, rel=0.02)
+
+
+@pytest.mark.parametrize('stand_speed_rad_s', [DEFAULT_GRASP.stand_speed_rad_s, 0.0])
+def test_a_launch_against_the_friction_of_a_motor_that_never_moved_reads_no_touch(stand_speed_rad_s: float):
+    """A first request too small to move the motor gives a rest, so the full close after it starts a new launch."""
+    tuning = dataclasses.replace(DEFAULT_GRASP, stand_speed_rad_s=stand_speed_rad_s)
+    grasp = _grasp(tuning)
+    closing = [0.0]
+    for i in range(3 * LAUNCH_STEPS):
+        request = GRIPPER_OPEN_RAD - 0.01 if i < LAUNCH_STEPS else 0.0
+        target = _target(grasp, i * GripperMotors.STEP_S, GRIPPER_OPEN_RAD, 0.0, request, -closing[-1])
+        closing.append(-GRIPPER_KP * (target - GRIPPER_OPEN_RAD))
+    assert max(closing) > HOLD_NM + 1e-9
+
+
 def _closing_after_a_stop(launch_dq: float, tuning: GraspTuning = DEFAULT_GRASP) -> list[float]:
     """The closing torques of a close to closed that runs three launches long, with the motor at the object and an
     effort below the touch effort. The motor speed is ``launch_dq`` in the launch, and 0 after it."""
-    grasp = Grasp(tuning, closing_sign=-1.0, stroke_rad=GRIPPER_OPEN_RAD)
+    grasp = _grasp(tuning)
     speeds = [launch_dq if i <= LAUNCH_STEPS else 0.0 for i in range(3 * LAUNCH_STEPS)]
     return [_asked_nm(grasp, i * GripperMotors.STEP_S, BELOW_TOUCH_EFFORT_NM, dq=dq) for i, dq in enumerate(speeds)]
 
@@ -7337,18 +7858,27 @@ def test_an_opened_gripper_closes_again_on_nothing_near_the_default_close_rate(m
 
 
 @pytest.mark.parametrize(
-    'field', ['close_rate_per_s', 'touch_effort_nm', 'launch_s', 'open_margin_rad', 'stand_speed_rad_s']
+    'field',
+    [
+        'close_rate_per_s',
+        'touch_effort_nm',
+        'launch_s',
+        'open_margin_rad',
+        'stand_speed_rad_s',
+        'pressing_share',
+        'damping_lag_s',
+    ],
 )
 @pytest.mark.parametrize('value', [-1.0, math.nan, math.inf])
 def test_a_grasp_tuning_value_that_is_negative_or_not_finite_is_refused(field, value):
     with pytest.raises(ValueError, match=field):
-        GraspTuning(**{field: value})
+        dataclasses.replace(DEFAULT_GRASP, **{field: value})
 
 
-@pytest.mark.parametrize('field', ['close_rate_per_s', 'touch_effort_nm'])
-def test_a_grasp_tuning_close_rate_or_touch_effort_of_zero_is_refused(field):
+@pytest.mark.parametrize('field', ['close_rate_per_s', 'touch_effort_nm', 'pressing_share', 'damping_lag_s'])
+def test_a_grasp_tuning_value_that_must_be_positive_is_refused_at_zero(field: str):
     with pytest.raises(ValueError, match=field):
-        GraspTuning(**{field: 0.0})
+        dataclasses.replace(DEFAULT_GRASP, **{field: 0.0})
 
 
 @pytest.mark.extra('yam')
@@ -7544,6 +8074,11 @@ def test_the_arm_meta_of_the_sim_chain_carries_no_friction(rig, monkeypatch):
         roboarm_keys.EE_MASS: None,
         roboarm_keys.ATTACHMENTS: [],
         roboarm_keys.HEAT_LIMITS: dataclasses.asdict(yam_heat.DEFAULT_HEAT_LIMITS),
+        roboarm_keys.CLIP_SELF_COLLISION: False,
+        roboarm_keys.SLIDE_ALONG_SIDES: False,
+        roboarm_keys.ARM_GAP: None,
+        roboarm_keys.HAND_GAP: None,
+        roboarm_keys.SLIDE_ALONG_OWN_LINKS: False,
     }
 
 

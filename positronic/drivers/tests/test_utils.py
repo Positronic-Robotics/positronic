@@ -9,7 +9,16 @@ import pytest
 import pimm
 from pimm.tests.testing import FakeCall, Passive, wire_call
 from positronic import telemetry
-from positronic.drivers.utils import _GRIP_TIMEOUT_S, MoveAbandoned, Moves, MoveStatus, StallRefusal, grip_setpoint
+from positronic.drivers.utils import (
+    _GRIP_TIMEOUT_S,
+    MoveAbandoned,
+    Moves,
+    MoveStatus,
+    SendPeriod,
+    SendRate,
+    StallRefusal,
+    grip_setpoint,
+)
 from positronic.telemetry_keys import ATTR_COMMAND_AGE_MS, ATTR_COMMAND_SYNC, SPAN_DRIVER_COMMAND
 from positronic.tests.testing_coutils import ManualCommandReceiver
 
@@ -23,6 +32,25 @@ def _accepted(
     call = FakeCall[float, MoveStatus](0.0)
     moves.accept(call, target, tol, now=0.0, timeout_s=timeout_s)
     return moves, call
+
+
+def test_a_send_period_gives_the_rate_and_the_longest_gap_of_its_own_commands():
+    rate = SendRate(period_s=1.0)
+    first = [rate.sent(now) for now in (5.0, 5.25, 5.75, 6.0)]
+    assert first == [None, None, None, SendPeriod(count=3, seconds=1.0, longest_gap_s=0.5)]
+    second = [rate.sent(now) for now in (6.25, 6.5, 6.75, 7.0)]
+    assert second == [None, None, None, SendPeriod(count=4, seconds=1.0, longest_gap_s=0.25)]
+
+
+def test_the_rate_of_a_send_period_is_its_commands_per_second():
+    assert SendPeriod(count=5, seconds=2.0, longest_gap_s=0.5).rate_hz == 2.5
+
+
+def test_a_time_with_no_command_is_the_longest_gap_of_a_longer_period():
+    rate = SendRate(period_s=1.0)
+    assert rate.sent(0.0) is None
+    assert rate.sent(0.5) is None
+    assert rate.sent(4.0) == SendPeriod(count=2, seconds=4.0, longest_gap_s=3.5)
 
 
 def test_an_abandoned_move_survives_the_trip_to_another_process():

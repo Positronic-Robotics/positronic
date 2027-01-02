@@ -11,6 +11,7 @@ const PAIRING_STORAGE_KEY = 'webxr_pairing_key';
 // The close code of `/ws` for a client with no pairing key or a wrong one (`NOT_PAIRED_CODE` of
 // `positronic/drivers/webxr.py`)
 const NOT_PAIRED_CODE = 1008;
+const PHONE_BUSY_CODE = 4001;
 
 // Move the pairing key in the fragment of the page URL to the local storage, and return it, or ''. A reload of a URL
 // that keeps an old key would store the old key over a newer one. A key that the page cannot store stays in the URL.
@@ -69,9 +70,9 @@ function showNotPaired(shown) {
 }
 
 // One controller in a controller message: its position, its wxyz orientation, the value of each button and the number
-// of presses of each button since the page loaded
-export function controllerSample(position, orientation, buttons, presses) {
-  return { position, orientation, buttons, presses };
+// of presses of each button since the page loaded, with the prompt visible at its last press.
+export function controllerSample(position, orientation, buttons, presses, pressViews, heldMs) {
+  return { position, orientation, buttons, presses, press_views: pressViews, held_ms: heldMs };
 }
 
 // The field of a message on `/ws` that carries a WebRTC setup message of the video, from the page or to it
@@ -206,7 +207,7 @@ export class FrameCounts {
 // `onMessage(session, message)` gets each message of the service while the immersive session runs. The page sends its
 // controller messages on `controllerChannel` (a `ControllerChannel`) while it is open, else on `/ws`, so the control
 // works with no video
-export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controllerChannel = null, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
+export function startXRApp({ onInit, onFrame, onEveryFrame, readRendered, onMessage, controllerChannel = null, referenceSpace = 'local', domOverlayRoot = (typeof document !== 'undefined' ? document.body : null) }) {
   let websocket = null;
   let xrSession = null;
   const signaling = new SocketSignaling();
@@ -251,6 +252,7 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
     xrSession = session;
     frames.forgetLastFrame();
     session.addEventListener('end', onSessionEnded);
+    session.addEventListener('visibilitychange', () => rendered.delete(session));
     initGL();
     renderer.xr.setSession(session);
     try { document.body && document.body.classList.add('xr-active'); } catch {}
@@ -284,33 +286,36 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
     }
   }
 
+  // An input sampled before the draw belongs to the last frame rendered in this XR session.
+  const rendered = new WeakMap();
   function onXRFrame(t, frame) {
     const session = frame.session;
-    // Each frame, also one with no viewer pose, so that the page sees each change of its input. `onFrame` gets what it
-    // returns
-    const everyFrame = typeof onEveryFrame === 'function' ? onEveryFrame({ frame, session, refSpace: xrRefSpace }) : undefined;
     const pose = frame.getViewerPose(xrRefSpace);
     frames.count(t, session.frameRate, Boolean(pose));
-    if (pose) {
+    const view = pose?.views[0] ?? null;
+    // Count presses through a gap, but only a new visible render can authorize another press.
+    if (!view || session.visibilityState !== 'visible') rendered.delete(session);
+    const everyFrame = onEveryFrame?.({ frame, session, refSpace: xrRefSpace, rendered: rendered.get(session) });
+    if (view) {
       const glLayer = session.renderState.baseLayer;
-      const view = pose.views[0];
       const viewport = glLayer.getViewport(view);
       gl.bindFramebuffer(gl.FRAMEBUFFER, glLayer.framebuffer);
       gl.viewport(viewport.x, viewport.y, viewport.width, viewport.height);
       camera.matrix.fromArray(view.transform.matrix);
       camera.projectionMatrix.fromArray(view.projectionMatrix);
       camera.updateMatrixWorld(true);
+    }
 
-      // Allow page to update scene and compute controllers
-      let controllers = null;
-      if (typeof onFrame === 'function') {
-        controllers = onFrame({ frame, session, refSpace: xrRefSpace, view, scene, camera, renderer, everyFrame });
-      }
-
+    // A missing viewer pose can coincide with the only frame that loses a hand.
+    const controllers = onFrame?.({ frame, session, refSpace: xrRefSpace, view, scene, camera, renderer, everyFrame });
+    if (view) {
       renderer.render(scene, camera);
-      if (controllers) {
-        sendControllers(controllers);
+      if (readRendered && session.visibilityState === 'visible') {
+        rendered.set(session, readRendered(renderer.xr, session, camera));
       }
+      if (controllers) sendControllers(controllers);
+    } else if (controllers) {
+      losses.count(controllers);
     }
     session.requestAnimationFrame(onXRFrame);
   }
@@ -326,6 +331,11 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
     websocket.addEventListener('open', () => showNotPaired(false));
     websocket.addEventListener('message', (event) => takeMessage(JSON.parse(event.data)));
     websocket.onclose = (event) => {
+      if (event.code === PHONE_BUSY_CODE) {
+        const notice = document.querySelector('header');
+        if (notice) notice.textContent = 'Another phone is connected. Close that page, then reload this one.';
+        return;
+      }
       if (event.code !== NOT_PAIRED_CODE) {
         console.log('Controller WebSocket closed, attempting to reconnect...');
         setTimeout(connectWebSocket, 1000);
@@ -362,6 +372,8 @@ export function startXRApp({ onInit, onFrame, onEveryFrame, onMessage, controlle
 
   // return handles for optional external use
   return {
+    signaling,
+    sendControllers,
     get scene() { return scene; },
     get camera() { return camera; },
     get renderer() { return renderer; },

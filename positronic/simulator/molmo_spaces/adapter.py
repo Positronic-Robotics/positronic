@@ -88,7 +88,7 @@ class MolmoAdapter(WireCommandAdapter):
                     mapping.BenchmarkPath(**{field: record[field] for field in mapping.BenchmarkPath._fields})
                 ),
                 eval_keys.TASK: record[mapping.TASK_NAME],
-                molmo_keys.EPISODE_INDEX: record[mapping.TOKEN_EPISODE_INDEX],
+                molmo_keys.EPISODE_INDEX: record[mapping.DRAW_EPISODE_INDEX],
                 molmo_keys.TASK_HORIZON: record[mapping.TASK_HORIZON_SEC],
                 **(
                     {molmo_keys.TASK_HORIZON_OVERRIDE: record[mapping.TASK_HORIZON_OVERRIDE_SEC]}
@@ -104,8 +104,6 @@ class MolmoAdapter(WireCommandAdapter):
         hook = params[molmo_keys.ENV_HOOK]
         return {
             **trial_benchmark(params)._asdict(),
-            mapping.TOKEN_EPISODE_INDEX: params[molmo_keys.EPISODE_INDEX],
-            mapping.TOKEN_SEED: params.get(eval_keys.SEED),
             **(
                 {mapping.TOKEN_HORIZON_SEC: params[molmo_keys.TASK_HORIZON_OVERRIDE]}
                 if molmo_keys.TASK_HORIZON_OVERRIDE in params
@@ -115,6 +113,12 @@ class MolmoAdapter(WireCommandAdapter):
             mapping.WITH_OBJECT_IMAGE_POINTS: params[molmo_keys.WITH_OBJECT_IMAGE_POINTS],
             mapping.TOKEN_SUCCESS_PROFILE: params[molmo_keys.SUCCESS_PROFILE],
             **(self._hook_files[hook].request() if hook is not None else {}),
+        }
+
+    def reset_draw(self, params: dict[str, Any]) -> Any:
+        return {
+            mapping.DRAW_EPISODE_INDEX: params[molmo_keys.EPISODE_INDEX],
+            mapping.DRAW_SEED: params.get(eval_keys.SEED),
         }
 
     def check_reset(self, params: dict[str, Any], frame: dict[str, Any]) -> None:
@@ -154,4 +158,9 @@ class MolmoAdapter(WireCommandAdapter):
         return {name: raw_obs[name] for name in (mapping.OBS_SIM_STATE, mapping.OBS_TASK_METRICS)}
 
     def terminal(self, result: dict[str, Any]) -> dict[str, Any] | None:
-        return {eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS])} if result[protocol.FRAME_DONE] else None
+        if not result[protocol.FRAME_DONE]:
+            return None
+        payload = {eval_keys.SUCCESS: bool(result[protocol.FRAME_SUCCESS])}
+        if protocol.FRAME_FAULT in result:
+            payload[eval_keys.FAULT] = result[protocol.FRAME_FAULT]
+        return payload

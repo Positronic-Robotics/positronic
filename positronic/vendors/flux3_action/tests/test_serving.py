@@ -22,6 +22,7 @@ from positronic.offboard.client import InferenceClient
 from positronic.policy import keys as policy_keys
 from positronic.policy import spec
 from positronic.policy.executor import Executor, WaitStatus
+from positronic.policy.tests.fakes import start_policy
 from positronic.vendors.flux3_action.serving import keys, recipe, server
 
 
@@ -333,7 +334,7 @@ def test_rtc_schedule_keeps_playing_during_next_prediction(rtc):
     served = model(native, rtc)
     session = served.prepare_session({**served.parameters, 'compress_images': False})
     now = [0]
-    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(lambda: now[0], simulated=True, charge=InferenceCharge.ZERO)
     pending = threading.Event()
     release = threading.Event()
 
@@ -343,8 +344,8 @@ def test_rtc_schedule_keeps_playing_during_next_prediction(rtc):
             assert release.wait(5)
         return session.infer(obs)
 
-    run = runtime.start(spec.from_spec(session.client_stack), infer)
     obs = observation()
+    run = start_policy(runtime, spec.from_spec(session.client_stack), infer, offered=obs)
     try:
         run.send(obs)
         assert runtime.wait(timeout_sec=2).status is WaitStatus.ANSWERS_READY

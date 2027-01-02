@@ -5,8 +5,10 @@ from eval_vocabulary.episode import BENCHMARK_TASK
 
 # How a trial ended, in its episode's statics: the harness's ``TERMINATED``, False when the budget ran out, the env's
 # ``SUCCESS``, which a failure can leave absent, ``ENDED_BY``, who ended it when the env did not, and ``POLICY_END``,
-# what the policy said when it ended it.
+# what the policy said when it ended it. On a device fault, the harness writes the ``FaultKind`` value as ``FAULT``,
+# such as ``overheat``.
 from eval_vocabulary.episode import ENDED_BY as ENDED_BY
+from eval_vocabulary.episode import FAULT as FAULT
 from eval_vocabulary.episode import POLICY_END as POLICY_END
 from eval_vocabulary.episode import SUCCESS as SUCCESS
 from eval_vocabulary.episode import TERMINATED as TERMINATED
@@ -14,9 +16,6 @@ from eval_vocabulary.episode import EndedBy as EndedBy
 
 # The namespace of the names that a trial owns in its record. Each name of a ``done`` payload is under it.
 NAMESPACE = 'eval'
-# The fault of a trial that ended because the robot could not go on: as the env names it, or the ``FaultKind`` value
-# of the device fault that the harness ended it on, such as ``overheat``. Absent for any other trial.
-FAULT = 'eval.fault'
 
 DURATION = 'eval.duration'
 
@@ -54,7 +53,7 @@ TIMEOUT = 'eval.timeout'
 RIG_CONFIG = 'rig.config'
 
 # A trial's place in its eval's sweep, stamped into every trial's params and recorded in its episode's
-# statics. ``SEED`` also rides an env's reset token, where absent means the env draws its own.
+# statics. ``SEED`` also rides an env's reset draw, where absent means the env draws its own.
 SEED = vocabulary.SEED
 TRIAL_INDEX = 'eval.trial_index'
 TRIAL_COUNT = 'eval.trial_count'

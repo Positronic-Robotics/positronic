@@ -1,6 +1,7 @@
 """What the Trossen driver puts on the link, and what a caller waiting on a move hears."""
 
 import logging
+import math
 from collections.abc import Iterator
 from enum import StrEnum
 
@@ -14,6 +15,7 @@ from positronic.dataset.serializers import Serializers
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.roboarm import RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.guard import WorkspaceBox
 from positronic.drivers.roboarm.ik import frame_transform
 from positronic.drivers.roboarm.models import GRIPPER_SITE, bundled_trossen_model
 from positronic.drivers.roboarm.tests import reach_return
@@ -32,6 +34,11 @@ JOGGED = np.array([0.2, 0.4, 0.3, 0.0, 0.1, 0.0])
 # no solution in half the directions, so every Cartesian test starts from here instead.
 HOME = np.array([0.0, 1.571, 1.178, 0.0, 0.0, 0.0])
 ARM = trossen_driver._ARM_JOINTS
+OBJECT_AT_M = 0.02  # the finger joint position at which an object between the fingers stops them
+OBJECT_N_PER_M = 2000.0  # the force on that object for each metre of finger setpoint past it
+CAP_N = 10.0
+# The force of one finger step at the speed limit of the fingers: a cap stops a close by at most this much past it
+STEP_N = OBJECT_N_PER_M * GRIP_SPEED_M_S * trossen_pace.VELOCITY_HEADROOM / trossen_driver._HZ
 
 
 class FakeArm(trossen_driver._FakeTrossen):
@@ -39,7 +46,8 @@ class FakeArm(trossen_driver._FakeTrossen):
 
     ``blocked`` holds the joints where they stand while the controller keeps streaming; ``frozen`` stops
     the stream, as a dropped link does. ``raises`` is what reading the arm raises, ``write_raises`` what
-    a write raises, and ``velocities`` what the joints read as running at.
+    a write raises, and ``velocities`` what the joints read as running at. ``object_at_m`` is where an object stops
+    the fingers, and the gripper effort then reads the force of the finger setpoint past it.
     """
 
     def __init__(self, position=None):
@@ -52,6 +60,7 @@ class FakeArm(trossen_driver._FakeTrossen):
         self.velocities: np.ndarray | None = None
         self.attempts = 0
         self.blocked = False
+        self.object_at_m: float | None = None
 
     def configure(self, model, end_effector, serv_ip, clear_error, timeout=20.0) -> None:
         self.attempts += 1
@@ -83,8 +92,14 @@ class FakeArm(trossen_driver._FakeTrossen):
         super().set_gripper_position(goal_position, goal_time, blocking)
 
     def _servo(self) -> None:
-        if not self.blocked:
-            super()._servo()
+        if self.blocked:
+            return
+        super()._servo()
+        if self.object_at_m is not None and self._gripper_goal is not None:
+            finger = trossen_driver._GRIPPER_JOINT
+            self._position[finger] = max(self._position[finger], self.object_at_m)
+            # A push toward the lower limit of the joint, which is closed, reads negative
+            self.gripper_effort = -OBJECT_N_PER_M * max(0.0, self.object_at_m - self._gripper_goal)
 
 
 def _driven(
@@ -93,9 +108,17 @@ def _driven(
     stop: StopFlag | None = None,
     base_pose: geom.Transform3D | None = None,
     pace: trossen_pace.PaceLimits = trossen_pace.DEFAULT_PACE_LIMITS,
+    gripper_force_cap_n: float | None = None,
 ):
     """A driver over ``arm`` with its state recorded, and its loop ready to pump."""
-    driver = trossen_driver.Robot('192.168.1.4', HOME.tolist(), base_pose=base_pose, pace=pace, connect=lambda ip: arm)
+    driver = trossen_driver.Robot(
+        '192.168.1.4',
+        HOME.tolist(),
+        base_pose=base_pose,
+        pace=pace,
+        gripper_force_cap_n=gripper_force_cap_n,
+        connect=lambda ip: arm,
+    )
     states, clock = RecordingEmitter(), clock or MockClock()
     driver.state._bind(states, clock=clock)
     return driver, states, driver.run(stop or StopFlag(), clock)
@@ -224,6 +247,105 @@ def test_a_joint_reading_just_outside_its_range_still_comes_back_a_grip():
     next(loop)  # the reading goes out before the arm is moved anywhere
 
     assert grips.emitted[-1][1] == pytest.approx(1.0)
+
+
+def _closing_on_an_object(
+    gripper_force_cap_n: float | None = None,
+) -> tuple[FakeArm, trossen_driver.Robot, ManualCommandReceiver, Iterator[pimm.Command]]:
+    """A run whose open fingers have an object between them, and whose grip input asks for them closed."""
+    arm = FakeArm()
+    driver, _, loop = _driven(arm, gripper_force_cap_n=gripper_force_cap_n)
+    grip = ManualCommandReceiver()
+    driver.target_grip._bind(grip)
+    _homed(loop)
+    grip.push(0.0)
+    _settle(loop, 100)
+    arm.object_at_m = OBJECT_AT_M
+    grip.push(1.0)
+    return arm, driver, grip, loop
+
+
+def _squeeze_n(arm: FakeArm) -> float:
+    """The force on the object of the finger setpoint last written."""
+    return OBJECT_N_PER_M * (OBJECT_AT_M - arm.gripper_goals[-1])
+
+
+def test_with_no_gripper_force_cap_the_fingers_are_asked_to_close_through_an_object():
+    arm, _, _, loop = _closing_on_an_object()
+    _settle(loop, 200)
+
+    assert arm.gripper_goals[-1] == pytest.approx(0.0)
+
+
+def test_a_gripper_force_cap_stops_a_close_on_an_object_within_one_finger_step_past_the_cap():
+    arm, _, _, loop = _closing_on_an_object(CAP_N)
+    _settle(loop, 200)
+
+    assert CAP_N <= _squeeze_n(arm) <= CAP_N + STEP_N + 1e-9
+
+
+def test_a_gripper_force_cap_holds_the_finger_setpoint_where_the_cap_stopped_it():
+    arm, _, _, loop = _closing_on_an_object(CAP_N)
+    _settle(loop, 200)
+    held = arm.gripper_goals[-1]
+
+    _settle(loop, 300)
+
+    assert arm.gripper_goals[-1] == held
+
+
+def test_a_gripper_force_cap_leaves_an_open_alone():
+    arm, _, grip, loop = _closing_on_an_object(CAP_N)
+    _settle(loop, 200)
+
+    grip.push(0.0)
+    _settle(loop, 100)
+
+    assert arm.gripper_goals[-1] == pytest.approx(GRIP_OPEN_M)
+
+
+def test_a_gripper_force_cap_from_its_input_is_in_force_at_the_next_tick():
+    arm, driver, _, loop = _closing_on_an_object()
+    caps = ManualCommandReceiver()
+    driver.gripper_force_cap_n._bind(caps)
+    caps.push(CAP_N)
+    _settle(loop, 200)
+    assert CAP_N <= _squeeze_n(arm) <= CAP_N + STEP_N + 1e-9
+
+    caps.push(None)
+    _settle(loop, 200)
+    assert arm.gripper_goals[-1] == pytest.approx(0.0)
+
+
+def test_the_arm_meta_carries_the_gripper_force_cap_in_force():
+    arm, metas = FakeArm(), RecordingEmitter()
+    driver, _, loop = _driven(arm, gripper_force_cap_n=CAP_N)
+    driver.arm_meta._bind(metas, clock=MockClock())
+    caps = ManualCommandReceiver()
+    driver.gripper_force_cap_n._bind(caps)
+    _homed(loop)
+    assert metas.emitted[-1][1] == {roboarm_keys.GRIPPER_FORCE_CAP: CAP_N}
+
+    caps.push(0.0)
+    next(loop)
+    assert metas.emitted[-1][1] == {roboarm_keys.GRIPPER_FORCE_CAP: None}
+
+
+@pytest.mark.parametrize('cap_n', [-1.0, math.nan, math.inf])
+def test_a_gripper_force_cap_input_that_is_not_a_finite_force_puts_the_arm_back_at_rest_and_raises(cap_n: float):
+    arm = FakeArm()
+    driver, _, loop = _driven(arm)
+    caps = ManualCommandReceiver()
+    driver.gripper_force_cap_n._bind(caps)
+    _homed(loop)
+
+    caps.push(cap_n)
+    with pytest.raises(ValueError, match='gripper_force_cap_n'):
+        _drain(loop)
+
+    rested = np.asarray(arm.get_robot_output().joint.arm.positions)
+    np.testing.assert_allclose(rested, np.zeros(ARM), atol=0.1)
+    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
 
 
 def _held(arm: FakeArm) -> np.ndarray:
@@ -963,6 +1085,71 @@ def test_an_idle_park_turned_off_while_it_runs_holds_the_arm_where_it_stopped():
     np.testing.assert_allclose(_joints(arm), stopped, atol=0.1)
 
 
+def test_a_ready_call_during_the_idle_park_takes_the_arm_home_at_once(world: pimm.World):
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    caller = pimm.calls.ControlSystemCaller[None, None](driver)
+    wire_call(world, caller, driver.ready)
+    stopped = _part_way_to_rest(arm, clock, loop)
+
+    home = caller(None)
+    lowest = stopped[1]
+    for _ in range(400):
+        next(loop)
+        lowest = min(lowest, _joints(arm)[1])
+    home.result()
+    assert lowest > stopped[1] - 0.1, 'the arm went on toward rest'
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+
+
+def test_a_box_during_the_idle_park_is_refused_at_once_and_the_park_goes_on(world: pimm.World):
+    arm, clock = FakeArm(), MockClock()
+    driver, _, loop = _driven(arm, clock)
+    caller = pimm.calls.ControlSystemCaller[WorkspaceBox | None, str | None](driver)
+    wire_call(world, caller, driver.set_bounds)
+    _part_way_to_rest(arm, clock, loop)
+
+    bounds = caller(None)
+    _settle(loop, 3)
+    assert bounds.done(), 'the call is open while the park runs'
+    assert not np.allclose(_joints(arm), np.zeros(ARM), atol=0.1), 'the arm is at rest before the answer'
+    with pytest.raises(RuntimeError, match='moves'):
+        bounds.result()
+    _settle(loop)
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+
+
+def test_an_idle_park_that_the_link_drops_in_goes_on_to_rest_on_a_new_session():
+    arm, clock = FakeArm(), MockClock()
+    _, _, loop = _driven(arm, clock)
+    _part_way_to_rest(arm, clock, loop)
+
+    arm.frozen = True
+    next(loop)  # the driver reads the last reading, which the test took
+    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    next(loop)
+    clock.advance(trossen_driver._RECONNECT_AFTER_S + 0.01)
+    next(loop)
+    assert arm.sessions == 2
+    arm.frozen = False
+    _settle(loop)
+
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+
+
+def test_an_idle_park_that_a_joint_runs_too_fast_in_goes_on_to_rest_once_it_slows():
+    arm, clock = FakeArm(), MockClock()
+    _, _, loop = _driven(arm, clock)
+    _part_way_to_rest(arm, clock, loop)
+
+    arm.velocities = np.full(ARM, 10.0)
+    _settle(loop, 3)
+    arm.velocities = np.zeros(ARM)
+    _settle(loop)
+
+    np.testing.assert_allclose(_joints(arm), np.zeros(ARM), atol=0.1)
+
+
 def test_an_arm_parks_once_and_a_ready_call_takes_it_home_again(world: pimm.World):
     arm, clock = FakeArm(), MockClock()
     driver, _, loop = _driven(arm, clock)
@@ -1155,6 +1342,14 @@ def test_a_slower_move_speed_plans_a_longer_move_and_waits_longer_before_it_give
         answer.result()
 
 
+def _power_off(arm: FakeArm, clock: MockClock, loop: Iterator[pimm.Command]) -> None:
+    """Power the arm off by hand, as a person does for an arm that holds short of rest, and run the loop to its end."""
+    arm.frozen = True
+    next(loop)
+    clock.advance(trossen_driver._STALE_AFTER_S + 0.1)
+    _drain(loop)
+
+
 def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):
     arm = FakeArm()
     clock = MockClock()
@@ -1170,15 +1365,35 @@ def test_a_move_the_world_stops_under_is_handed_back_to_its_asker(world):
     stop.stopped = True
     next(loop)  # the run leaves its loop and starts resting the arm
     clock.advance(trossen_pace.MOVE_TIMEOUT_S + 1)  # an arm that cannot move cannot be rested either
-    _drain(loop)
-
+    _settle(loop, 5)
     assert answer.done()
+    _power_off(arm, clock, loop)
     with pytest.raises(MoveAbandoned):
         answer.result()
 
 
 def _resting(arm: FakeArm) -> np.ndarray:
     return np.asarray(arm.get_robot_output().joint.arm.positions)
+
+
+def test_a_park_that_starts_with_a_joint_running_too_fast_sends_no_goal_until_it_slows():
+    """A goal to an arm with a joint that runs too fast drives it on at speed: the arm holds where it reads."""
+    arm = FakeArm()
+    stop = StopFlag()
+    _, _, loop = _driven(arm, stop=stop)
+    _homed(loop)
+    arm.velocities = np.full(ARM, 10.0)
+    next(loop)  # the run reads the fast joint and stands down
+    arm.goals.clear()
+
+    stop.stopped = True
+    for _ in range(5):
+        next(loop)
+    assert all(np.allclose(goal[:ARM], HOME, atol=0.05) for goal in arm.goals), 'no goal goes towards rest'
+
+    arm.velocities = np.zeros(ARM)
+    _drain(loop)
+    np.testing.assert_allclose(_resting(arm), np.zeros(ARM), atol=0.1)
 
 
 def test_a_park_that_a_joint_runs_too_fast_in_is_tried_again_before_the_arm_goes_idle():
@@ -1224,8 +1439,8 @@ def test_a_park_that_the_link_drops_in_is_tried_again_on_a_new_session():
     assert arm.mode is trossen_driver.trossen_arm.Mode.idle
 
 
-def test_a_park_that_stays_blocked_ends_with_the_arm_idle():
-    """A blocked arm cannot be parked, and holding it on past the time limit only keeps the run from ending."""
+def test_a_park_that_stays_blocked_holds_the_arm_until_its_link_drops():
+    """Let go away from rest, the arm falls: the run holds it where it stopped until a person powers it off."""
     arm = FakeArm()
     clock = MockClock()
     stop = StopFlag()
@@ -1235,10 +1450,13 @@ def test_a_park_that_stays_blocked_ends_with_the_arm_idle():
     arm.blocked = True
     stop.stopped = True
     next(loop)
-    clock.advance(trossen_pace.MOVE_TIMEOUT_S + 1)
-    _drain(loop)
+    clock.advance(2 * trossen_pace.MOVE_TIMEOUT_S + 1)
+    _settle(loop, 600)
 
-    assert arm.mode is trossen_driver.trossen_arm.Mode.idle
+    assert arm.mode is trossen_driver.trossen_arm.Mode.position, 'the run holds the arm, and does not let it go'
+    np.testing.assert_allclose(_joints(arm), HOME, atol=0.1)
+
+    _power_off(arm, clock, loop)
     assert arm.cleaned_up
 
 
@@ -1346,6 +1564,18 @@ def test_an_arm_records_the_rotor_and_driver_temperature_of_each_motor():
     np.testing.assert_array_equal(recorded[keys.MOTOR_TEMP_ROTOR_SUFFIX], arm.rotor_temperatures)
     np.testing.assert_array_equal(recorded[keys.MOTOR_TEMP_MOS_SUFFIX], arm.driver_temperatures)
     np.testing.assert_allclose(state.q, JOGGED, atol=1e-6)
+
+
+def test_an_arm_records_the_effort_of_its_gripper():
+    arm = FakeArm()
+    arm.gripper_effort = -3.5
+    _, states, loop = _driven(arm)
+
+    next(loop)
+
+    state = states.emitted[-1][1]
+    assert state.gripper_effort == pytest.approx(-3.5)
+    assert Serializers.robot_state(state)[keys.GRIPPER_EFFORT_SUFFIX] == pytest.approx(-3.5)
 
 
 RECHECK_S = 60.0  # how long a hot Trossen arm cools before a ready call reads its motors again, by default

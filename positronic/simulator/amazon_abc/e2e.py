@@ -6,8 +6,10 @@ Needs a working GL context::
 """
 
 import argparse
+import sys
 
 import numpy as np
+from positronic_model_server import termination
 
 import pimm
 from positronic import geom, keys
@@ -73,14 +75,15 @@ def _raise_one_arm(conn: EnvConnection, adapter: AbcAdapter, start: dict, arm: s
     return obs
 
 
-def _reset_to_start_pose(conn: EnvConnection, adapter: AbcAdapter, token: dict, first_start: dict) -> None:
-    obs = _observe(adapter, conn.reset(token))
+def _reset_to_start_pose(conn: EnvConnection, adapter: AbcAdapter, trial: dict, first_start: dict) -> None:
+    obs = _observe(adapter, conn.reset(adapter.reset_token(trial), adapter.reset_draw(trial)))
     for arm in mapping.ARMS:
         offset = np.linalg.norm(_eef(obs, arm).translation - _eef(first_start, arm).translation)
         print(f'{arm}: {offset * 1000:.1f} mm from its first start pose after a second reset')
         assert offset < _START_POSE_TOL, f'{arm} starts the next episode {offset * 1000:.1f} mm from its start pose'
 
 
+@termination.sigterm_calls(sys.exit)
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--task', default='put_plastic_bottles_in_bin')
@@ -97,15 +100,15 @@ def main() -> None:
         params = adapter.task_params(records)
         assert [p[eval_keys.TASK] for p in params] == [args.task], params
 
-        token = adapter.reset_token({
+        trial = {
             **params[0],
             eval_keys.SEED: args.seed,
             abc_keys.CAMERA_HEIGHT: args.camera_height,
             abc_keys.CAMERA_WIDTH: args.camera_width,
             abc_keys.CAMERA_VIEW: args.camera_view.value,
             abc_keys.EPISODE_STEPS: mapping.ABC_EVAL_STEPS,
-        })
-        frame = conn.reset(token)
+        }
+        frame = conn.reset(adapter.reset_token(trial), adapter.reset_draw(trial))
         assert frame[protocol.FRAME_META][mapping.META_TASK], 'the env reported no instruction'
         assert frame[protocol.FRAME_CONTROL_DT] > 0.0
         mounts = frame[protocol.FRAME_ROBOT_META][eval_keys.MOUNTS]
@@ -124,7 +127,7 @@ def main() -> None:
 
         for arm in mapping.ARMS:
             start = _raise_one_arm(conn, adapter, start, arm)
-        _reset_to_start_pose(conn, adapter, token, first_start)
+        _reset_to_start_pose(conn, adapter, trial, first_start)
 
         conn.close()
     print('ABC env server e2e passed')

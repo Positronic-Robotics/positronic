@@ -73,14 +73,17 @@ meaning and completes configuration-specific warm-up. It returns a `Session` onl
 real inference needs no deferred loading or compilation. Warm-up must preserve the intended initial
 session state. A preparation that raises owns cleanup of anything it acquired.
 
-A policy can supply arguments for one run. For example, `runtime.start(remote, target, speed=0.2)`
-calls `prepare_session(params, target, speed=0.2)` on the model. Declare `params` positional-only
-if the model also accepts a keyword named `params`. On WebSocket and gRPC, the client sets
-`positronic-session-arguments: 1` when it has arguments. The server confirms with the same header
+A client can supply positional and keyword arguments in addition to the session parameters. For example,
+if the client supplies `target` and `speed=0.2`, the server calls `model.prepare_session(params, target, speed=0.2)`.
+Declare `params` positional-only if the model also accepts a keyword named `params`. A replacement session
+receives the same arguments.
+
+On WebSocket and gRPC, the client sets `positronic-session-arguments: 1` when it has arguments.
+The server confirms with the same header
 in the WebSocket upgrade response or gRPC initial metadata. The client then sends one MessagePack
 message containing an `args` array and a `kwargs` map. The server reads it
 before starting preparation. Its size limit is 16 MiB including MessagePack framing. Set `argument_timeout_sec`
-on `ModelServer` to change the 30-second upload deadline. A replacement session receives the same arguments.
+on `ModelServer` to change the 30-second upload deadline.
 
 `Model.preparation_cancelled` is a `threading.Event`. The server gives each preparation its own event, and
 sets it when the session can no longer open: its opener left, or the server stops. A preparation that waits
@@ -151,8 +154,8 @@ own `ServedHostPort`. Both listeners can be passed to one server and share its l
 ## Protocol compatibility
 
 The shared server sends v3 results without interpreting robot-command fields or reshaping chunks.
-Updated Positronic clients select this behavior while preserving v1/v2 command decoding for legacy
-servers. A client that only supports v1/v2 rejects v3 during opening. Upgrade clients before migrating
+Updated Positronic clients select this behavior while preserving v2 command decoding for legacy
+servers. A client that does not support v3 rejects it during opening. Upgrade clients before migrating
 their endpoint. Legacy servers and their server-side codecs remain supported in `positronic.offboard`.
 
 ## Client pipeline descriptions

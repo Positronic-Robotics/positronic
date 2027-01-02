@@ -298,6 +298,23 @@ export class WebXRVideoPlayer {
         if (head) this.update(head);
     }
 
+    // Each eye image carries the same prompt at the top. A side camera carries no prompt.
+    displayedPrompt(eyes) {
+        if (!this.placed || !this.videoGroup.visible || this.mode === PANEL_MODE.HIDDEN || this.notice?.visible) return null;
+        const planes = this.planes === null ? [this.videoPlane] : [this.leftEye, this.rightEye];
+        const point = new THREE.Vector3();
+        // A wrapped reason can reach the lower edge. Require a complete image in one rendered eye.
+        const inView = planes.some(plane => plane.visible && eyes.some(eye => {
+            if (!plane.layers.test(eye.layers)) return false;
+            const visible = (x, y) => {
+                point.set(x, y, 0).applyMatrix4(plane.matrixWorld).project(eye);
+                return Math.max(Math.abs(point.x), Math.abs(point.y), Math.abs(point.z)) <= 1;
+            };
+            return visible(-0.5, 0.5) && visible(0.5, 0.5) && visible(-0.5, -0.5) && visible(0.5, -0.5);
+        }));
+        return inView ? this.rtc?.timing?.shownButtonView ?? null : null;
+    }
+
     // A hidden plane keeps its group, so the notice shows in each mode
     applyMode() {
         if (!this.videoGroup) return;

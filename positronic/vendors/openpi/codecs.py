@@ -22,6 +22,7 @@ import numpy as np
 from positronic import geom, keys
 from positronic.cfg import codecs
 from positronic.dataset.transforms import image
+from positronic.policy.base import Capabilities, Obs, Signature
 from positronic.policy.codecs import CartesianDeltaAction, Codec
 from positronic.policy.codecs.observation import TASK_FIELD, RenameObservationFields
 from positronic.policy.needs import observations_entry
@@ -120,7 +121,18 @@ class LiberoObservationCodec(Codec):
         self._wrist_camera = wrist_camera
         self._image_size = image_size
 
-    def encode(self, inputs: dict[str, Any]) -> dict[str, Any]:
+    def capabilities(self, parent: Capabilities) -> Capabilities:
+        names = {openpi.STATE, openpi.WRIST_IMAGE, openpi.IMAGE}
+        if keys.TASK in parent.observations:
+            names.add(openpi.PROMPT)
+        return Capabilities(frozenset(names))
+
+    def signature(self, parent: Capabilities, child: Signature | None) -> Signature:
+        return Signature(
+            required=(self._wrist_camera, self._exterior_camera, keys.EE_POSE, keys.GRIP), optional=(keys.TASK,)
+        )
+
+    def encode(self, inputs: Obs) -> dict[str, Any]:
         obs = {
             openpi.STATE: self._libero_state(inputs),
             openpi.WRIST_IMAGE: self._encode_image(self._wrist_camera, inputs),
@@ -130,11 +142,10 @@ class LiberoObservationCodec(Codec):
             obs[openpi.PROMPT] = inputs[keys.TASK]
         return obs
 
-    @property
     def meta(self) -> dict[str, Any]:
         return observations_entry((self._wrist_camera, self._exterior_camera))
 
-    def _libero_state(self, inputs: dict[str, Any]) -> np.ndarray:
+    def _libero_state(self, inputs: Obs) -> np.ndarray:
         ee_pose = np.asarray(inputs[keys.EE_POSE], dtype=float)
         hand_rot = geom.Rotation.from_quat(ee_pose[3:7]) * _GRIP_SITE_TO_HAND
         # TODO: Verify the quaternion hemisphere against LIBERO's axis-angle convention; as_rotvec is principal.
@@ -145,7 +156,7 @@ class LiberoObservationCodec(Codec):
         gripper_qpos = _GRIPPER_QPOS_CLOSED + openness * (_GRIPPER_QPOS_OPEN - _GRIPPER_QPOS_CLOSED)
         return np.concatenate([ee_pose[:3], axisangle, gripper_qpos]).astype(np.float32)
 
-    def _encode_image(self, input_key: str, inputs: dict[str, Any]) -> np.ndarray:
+    def _encode_image(self, input_key: str, inputs: Obs) -> np.ndarray:
         frame = np.ascontiguousarray(np.asarray(inputs[input_key])[:, ::-1])
         w, h = self._image_size
         return image.resize_with_pad_per_frame(w, h, image.Resample.BILINEAR, frame)

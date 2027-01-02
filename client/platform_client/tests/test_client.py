@@ -11,7 +11,7 @@ import pytest
 from platform_client import routes
 from platform_client.billing import CREDIT_SCALE, BillingAccount, PurchaseListResponse, PurchaseView, Tariff
 from platform_client.boards import BoardRef
-from platform_client.catalog import EmbodimentSummary
+from platform_client.catalog import EmbodimentSummary, StationSummary
 from platform_client.client import (
     API_KEY_ENV,
     API_URL_ENV,
@@ -37,10 +37,18 @@ from platform_client.enums import (
     RigShape,
     ShareKind,
     ShareState,
+    StationName,
     SubmissionStatus,
     Wire,
 )
-from platform_client.errors import EMBODIMENTS_DETAIL, EVALS_DETAIL, REASON_CODE_DETAIL, TASKS_DETAIL, PlatformError
+from platform_client.errors import (
+    EMBODIMENTS_DETAIL,
+    EVALS_DETAIL,
+    REASON_CODE_DETAIL,
+    STATIONS_DETAIL,
+    TASKS_DETAIL,
+    PlatformError,
+)
 from platform_client.eval_plan import (
     REVEAL_SECRETS,
     Endpoint,
@@ -91,6 +99,7 @@ from platform_client.responses import (
     RegisterResponse,
     ReplayGrant,
     ResolvedPlan,
+    StationResponse,
     SubmissionCreateResponse,
     SubmissionListResponse,
     UserSettings,
@@ -1052,6 +1061,23 @@ def test_cancel_submission_posts_the_id():
     assert gateway.body() == {'id': '1f'}
 
 
+def test_set_station_posts_the_id_and_a_name_this_client_has_never_seen():
+    gateway = Gateway(200, {'id': '1f', 'station': 'bench-b'})
+    response = make_client(gateway).set_station(SubmissionId(0x1F), StationName('bench-b'))
+
+    assert gateway.request().url.path == routes.SUBMISSIONS_STATION
+    assert gateway.body() == {'id': '1f', 'station': 'bench-b'}
+    assert response == StationResponse(id=SubmissionId(0x1F), station=StationName('bench-b'))
+
+
+@pytest.mark.parametrize(
+    ('stated', 'read'), [({}, None), ({'station': None}, None), ({'station': 'bench-b'}, 'bench-b')]
+)
+def test_a_run_reads_its_station_where_the_platform_sends_it(stated: dict[str, object], read: str | None):
+    wire = {'id': '1f', 'status': 'blocked', 'reason': 'the rig is not ready', **stated}
+    assert make_client(Gateway(200, wire)).get_submission(SubmissionId(0x1F)).station == read
+
+
 def rankings_gateway() -> Gateway:
     return Gateway(
         200,
@@ -1415,6 +1441,7 @@ def test_every_endpoint_has_exactly_one_method():
         'get_submission',
         'list_artifacts',
         'cancel_submission',
+        'set_station',
         'rankings',
         'list_boards',
         'list_leaderboards',
@@ -1535,7 +1562,30 @@ def test_catalog_embodiments_reads_a_robot_this_client_has_never_seen():
     ]
 
 
-@pytest.mark.parametrize('field', EmbodimentSummary.model_fields)
+def _stations_read_from(wire: dict[str, object]) -> list[StationSummary] | None:
+    [robot] = make_client(Gateway(200, {'embodiments': [{**HEXAPOD_WIRE, **wire}]})).catalog_embodiments().embodiments
+    return robot.stations
+
+
+def test_catalog_embodiments_reads_the_stations_of_a_robot():
+    least = {'id': 'bench-a', 'title': 'Bench A', 'description': 'By the door'}
+    seen = {'paused': True, 'images': ['image.wrist'], 'images_at': '2026-03-04T05:06:07Z', 'a_later_field': 1}
+    stations = _stations_read_from({'stations': [least, {**least, 'id': 'bench-b', **seen}]})
+
+    assert stations is not None
+    assert [station.id for station in stations] == [StationName('bench-a'), StationName('bench-b')]
+    assert (stations[0].paused, stations[0].images, stations[0].images_at) == (None, None, None)
+    assert (stations[1].paused, stations[1].images) == (True, ['image.wrist'])
+
+
+@pytest.mark.parametrize(('wire', 'read'), [({}, None), ({'stations': None}, None), ({'stations': []}, [])])
+def test_a_platform_that_lists_no_stations_is_told_apart_from_a_robot_with_none(
+    wire: dict[str, object], read: list[StationSummary] | None
+):
+    assert _stations_read_from(wire) == read
+
+
+@pytest.mark.parametrize('field', sorted(HEXAPOD_WIRE.keys() - {'payload_kg'}))
 def test_an_embodiment_that_leaves_out_a_field_is_refused(field: str):
     entry = {name: value for name, value in HEXAPOD_WIRE.items() if name != field}
     with pytest.raises(ValidationError, match=f'embodiments.0.{field}'):
@@ -1548,6 +1598,14 @@ def test_a_plan_for_a_shape_not_on_the_list_comes_back_carrying_the_shapes_on_of
         make_client(Gateway(400, {'error': error})).create_submission(PLAN)
     assert caught.value.embodiments == [RigShape.franka, RigShape('hexapod')]
     assert caught.value.tasks is None
+
+
+def test_a_refused_station_comes_back_carrying_the_stations_on_offer():
+    error = {'code': 'bad_request', 'message': 'x', 'details': {STATIONS_DETAIL: ['bench-a']}}
+    with pytest.raises(PlatformError) as caught:
+        make_client(Gateway(400, {'error': error})).set_station(SubmissionId(0x1F), StationName('bench-b'))
+    assert caught.value.stations == [StationName('bench-a')]
+    assert caught.value.embodiments is None
 
 
 def test_a_malformed_embodiment_detail_raises():

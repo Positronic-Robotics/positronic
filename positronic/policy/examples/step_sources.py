@@ -12,10 +12,11 @@ import pimm
 from positronic import wire
 from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.eval import Command, Embodiment, Task
-from positronic.policy.base import Policy, PolicyEnd, Step
+from positronic.policy.base import At, Capabilities, Policy, PolicyEnd, Step
 from positronic.policy.control import step_sources
 from positronic.policy.dagger import Dagger
 from positronic.policy.harness import Harness, Rollout
+from positronic.policy.keys import OBS
 
 JOINT = 'joint'
 PERIOD_NS = 10_000_000
@@ -27,10 +28,10 @@ class Scripted(Policy):
     def __init__(self, *commands: dict[str, float]):
         self._commands = commands
 
-    def run(self, runtime):
-        yield
+    def run(self, runtime, capabilities: Capabilities):
+        obs = yield
         for commands in self._commands:
-            yield Step(commands, runtime.time_ns + PERIOD_NS)
+            obs = yield Step(commands, At(obs[OBS.TIME_NS] + PERIOD_NS))
         return PolicyEnd.COMPLETE
 
 

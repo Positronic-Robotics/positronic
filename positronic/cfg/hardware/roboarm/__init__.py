@@ -18,10 +18,10 @@ from positronic.drivers.roboarm.trossen import pace as trossen_pace_limits
 if TYPE_CHECKING:
     import shared_kinematics as sk
 
+    from positronic.drivers.gripper.grasp import GraspTuning
     from positronic.drivers.roboarm.obstacles import Box, Obstacles
     from positronic.drivers.roboarm.trossen.leader import TrossenLeader
     from positronic.drivers.roboarm.yam.compensation import Compensation, FrictionFade
-    from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.heat import HeatLimits
     from positronic.drivers.roboarm.yam.settle import SettleTuning
     from positronic.drivers.roboarm.yam.stream import StreamTuning
@@ -357,11 +357,13 @@ yambox_obstacles = yam_obstacles.override(
 )
 
 # A fit to live data over all poses of the yambox station gives the mass of the end effector and the gravity factors,
-# except joint 2: its factor 0.96 is below the fit, so that the arm sags into the friction that holds it high on a
-# descent to the desk. Each friction value is below the static friction measured on its joint. The friction fades out
-# at rest: the sign of the speed noise flips it there, and the arms rattle. The fit is with ZED X One wrist cameras.
+# except joint 2: its factor 0.96 is below the 1.045 of the fit, so that the arm sags into the friction that holds it
+# high on a descent to the desk. Each friction value is below the static friction measured on its joint. The friction
+# fades out at rest: the sign of the speed noise flips it there, and the arms rattle. The fit is with ZED X One wrist
+# cameras.
 yambox_compensation = yam_compensation.override(
     gravity_comp_factor=[1.0, 0.96, 1.041, 0.994, 0.944, 1.0],
+    balance_factor=[1.0, 1.045, 1.041, 0.994, 0.944, 1.0],
     ee_mass=0.925,
     use_coulomb_friction=True,
     coulomb_friction=[0.0, 0.85, 1.0, 0.04, 0.07, 0.0],
@@ -384,7 +386,12 @@ yambox_compensation = yam_compensation.override(
     obstacles=yam_obstacles,
     attachments=(),
     box=None,
+    clip_self_collision=True,
+    slide_along_sides=False,
+    slide_approach_per_s=None,
+    slide_along_own_links=False,
     heat_limits=yam_heat_limits,
+    joint1_range=None,
 )
 def yam(
     channel: str,
@@ -401,7 +408,12 @@ def yam(
     obstacles: 'Obstacles',
     attachments: tuple[Attachment, ...],
     box: 'sk.Box | None',
+    clip_self_collision: bool,
+    slide_along_sides: bool,
+    slide_approach_per_s: float | None,
+    slide_along_own_links: bool,
     heat_limits: 'HeatLimits',
+    joint1_range: tuple[float, float] | None,
 ):
     from positronic.drivers.roboarm.yam.driver import Robot
 
@@ -420,5 +432,10 @@ def yam(
         obstacles=obstacles,
         attachments=attachments,
         box=box,
+        clip_self_collision=clip_self_collision,
+        slide_along_sides=slide_along_sides,
+        slide_approach_per_s=slide_approach_per_s,
+        slide_along_own_links=slide_along_own_links,
         heat_limits=heat_limits,
+        joint1_range=joint1_range,
     )

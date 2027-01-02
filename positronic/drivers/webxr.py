@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, TextIO
@@ -44,11 +44,15 @@ STATE_PATH, CONTROLLER_PATH, INPUT_PATH = '/state', '/ws', '/input'
 # the page. ``CONTROLLER_PATH`` closes a client with no key or a wrong key with ``NOT_PAIRED_CODE``.
 PAIRING_FIELD = 'key'
 NOT_PAIRED_CODE = 1008
+PHONE_BUSY_CODE = 4001
 
 # The fields of a controller message of the page. The orientation is a wxyz quaternion. The timestamp is the time in
 # milliseconds on the monotonic clock of the page at which the page sent the message.
 _CONTROLLERS, _POSITION, _ORIENTATION, _BUTTONS = 'controllers', 'position', 'orientation', 'buttons'
-_PRESSES, _TIMESTAMP = 'presses', 'timestamp'
+_PRESSES, _TIMESTAMP, _TOUCH = 'presses', 'timestamp', 'touch'
+# The view shown at the last down edge of each button of a pose controller.
+_PRESS_VIEWS = 'press_views'
+_HELD_MS = 'held_ms'
 # The field of a controller message with the losses of tracking of each hand since the page loaded: the messages that
 # do not track a hand that the message before tracked. A page that counts no losses sends no field.
 LOSSES_FIELD = 'losses'
@@ -72,12 +76,32 @@ _HOST = '0.0.0.0'
 
 
 @dataclass(frozen=True)
+class Touch:
+    """The trial and the live images at the sample and at each last answer press. A stalled view has no image."""
+
+    trial: str
+    image: int | None
+    confirm_image: int | None = None
+    cancel_image: int | None = None
+
+    def __post_init__(self) -> None:
+        for image in (self.image, self.confirm_image, self.cancel_image):
+            if image is not None and (not isinstance(image, int) or isinstance(image, bool) or image < 0):
+                raise ValueError(f'A touch image must be a nonnegative integer or null, got {image!r}')
+
+
+@dataclass(frozen=True)
 class ControllerButtons:
     """The value and the press count of each button of a controller, and its count of losses of tracking."""
 
     values: tuple[float, ...]
     presses: tuple[int, ...]
     losses: int = 0
+    touch: Touch | None = None
+    # None for a device with no display. A page sends one entry per button, null for an unknown view.
+    press_views: tuple[int | None, ...] | None = None
+    # The confirmed hold while down, or the upper bound on its duration after release, in milliseconds.
+    held_ms: tuple[int, ...] | None = None
 
     def __post_init__(self) -> None:
         if len(self.presses) != len(self.values):
@@ -87,6 +111,15 @@ class ControllerButtons:
             )
         if not all(isinstance(count, int) and count >= 0 for count in self.presses):
             raise ValueError(f'a press count is an integer of at least 0, got {list(self.presses)}')
+        if self.press_views is not None and (
+            len(self.press_views) != len(self.values)
+            or any(view is not None and (type(view) is not int or view < 0) for view in self.press_views)
+        ):
+            raise ValueError('a controller needs a nonnegative view number or null for each button')
+        if self.held_ms is not None and (
+            len(self.held_ms) != len(self.values) or any(type(ms) is not int or ms < 0 for ms in self.held_ms)
+        ):
+            raise ValueError('a controller needs a nonnegative duration in milliseconds for each button')
         if not isinstance(self.losses, int) or self.losses < 0:
             raise ValueError(f'a loss count is an integer of at least 0, got {self.losses!r}')
 
@@ -109,7 +142,16 @@ def parse_controller_message(
             rotation = np.array(controller[_ORIENTATION], dtype=np.float64)
             controller_positions[side] = geom.Transform3D(translation, geom.Rotation.from_quat(rotation))
             values = tuple(float(value) for value in controller[_BUTTONS])
-            buttons_dict[side] = ControllerButtons(values, tuple(controller[_PRESSES]), losses.get(side, 0))
+            touch = Touch(**controller[_TOUCH]) if _TOUCH in controller else None
+            views = tuple(controller[_PRESS_VIEWS]) if _PRESS_VIEWS in controller else None
+            buttons_dict[side] = ControllerButtons(
+                values,
+                tuple(controller[_PRESSES]),
+                losses.get(side, 0),
+                touch,
+                press_views=views,
+                held_ms=tuple(controller[_HELD_MS]) if _HELD_MS in controller else None,
+            )
 
     return controller_positions, buttons_dict
 
@@ -125,7 +167,7 @@ def controller_message(
         )
     if short := {side: len(state.values) for side, state in buttons.items() if len(state.values) < _CONTROLLER_BUTTONS}:
         raise ValueError(f'a controller has at least {_CONTROLLER_BUTTONS} button values, got {short}')
-    tracked = {
+    tracked: dict[str, dict[str, Any]] = {
         side: {
             _POSITION: pose.translation.tolist(),
             _ORIENTATION: pose.rotation.as_quat.tolist(),
@@ -134,6 +176,13 @@ def controller_message(
         }
         for side, pose in positions.items()
     }
+    for side, state in buttons.items():
+        if state.touch is not None:
+            tracked[side][_TOUCH] = asdict(state.touch)
+        if state.press_views is not None:
+            tracked[side][_PRESS_VIEWS] = list(state.press_views)
+        if state.held_ms is not None:
+            tracked[side][_HELD_MS] = list(state.held_ms)
     sent = time.monotonic() * 1000 if sent_ms is None else sent_ms
     losses = {side: state.losses for side, state in buttons.items()}
     return {_CONTROLLERS: {side: tracked.get(side) for side in (LEFT, RIGHT)}, LOSSES_FIELD: losses, _TIMESTAMP: sent}
@@ -362,9 +411,8 @@ class _ConnectionPresses:
 
     def counted(
         self, buttons: Mapping[str, ControllerButtons | None], sent_ms: float, received_ms: float
-    ) -> dict[str, ControllerButtons | None]:
-        """``buttons`` of a message sent at ``sent_ms`` by the page clock and received at ``received_ms``, with the
-        presses since the base of each controller."""
+    ) -> tuple[dict[str, ControllerButtons | None], bool]:
+        """The presses since the base of each controller and whether this message is stale."""
         delay_ms = received_ms - sent_ms
         risen_ms = self._delay_base_ms + _DELAY_BASE_RISE * (received_ms - self._last_received_ms)
         self._delay_base_ms = min(risen_ms, self._fresh_delay_ms, delay_ms)
@@ -372,9 +420,10 @@ class _ConnectionPresses:
         stale = delay_ms - self._delay_base_ms > self._stale_ms
         if not stale:
             self._fresh_delay_ms = delay_ms
-        return {
+        counted = {
             side: None if state is None else self._since_base(side, state, stale) for side, state in buttons.items()
         }
+        return counted, stale
 
     def _since_base(self, side: str, buttons: ControllerButtons, stale: bool) -> ControllerButtons:
         """A stale message, counts that go down, or a new number of counts set the base again."""
@@ -499,6 +548,7 @@ class _ControllerStream:
         self._newest_channel_ms = -math.inf
         # The last loss count of each controller on this connection
         self._losses: dict[str, int] = {}
+        self._stale_touch = False
         self._arrivals = _ControllerArrivals(clock() * 1000)
 
     def buzzed_hands(self) -> list[str]:
@@ -517,10 +567,18 @@ class _ControllerStream:
     def _take(self, data: Mapping[str, Any], sent_ms: float, received_ms: float) -> None:
         self._newest_ms = max(self._newest_ms, sent_ms)
         controller_positions, buttons = parse_controller_message(data)
-        buttons = self._presses.counted(buttons, sent_ms, received_ms)
+        buttons, stale = self._presses.counted(buttons, sent_ms, received_ms)
         buttons = {
             side: None if state is None else self._with_total_losses(side, state) for side, state in buttons.items()
         }
+        right = buttons[RIGHT]
+        stale_touch = stale and right is not None and right.touch is not None
+        if stale_touch:
+            # A fresh message can replace the release before the bridge reads it.
+            if not self._stale_touch:
+                self._webxr.tracking_losses[RIGHT] += 1
+            controller_positions[RIGHT] = buttons[RIGHT] = None
+        self._stale_touch = stale_touch
         for transform in controller_positions.values():
             if transform is not None:
                 transform.translation *= self._webxr.sensitivity
@@ -532,7 +590,7 @@ class _ControllerStream:
         self._arrivals.applied(received_ms, sent_ms, frames)
 
     def _with_total_losses(self, side: str, buttons: ControllerButtons) -> ControllerButtons:
-        """``buttons`` with the losses of ``side`` that the pages counted on all connections. The first message of a
+        """``buttons`` with the losses of ``side`` across all connections. The first message of a
         controller on this connection sets its base, so a loss from before the connection does nothing. A stale message
         keeps its losses."""
         last = self._losses.get(side, buttons.losses)
@@ -561,13 +619,12 @@ class _ControllerStream:
 class WebXR(pimm.ControlSystem):
     """WebXR server for a headset or a phone AR controller.
 
-    Serves a single frontend at a time and streams controller/pose data back to the application. The headset page gets
-    the frames of ``frame`` as a WebRTC video track, and sends its controller messages on the data channel
-    ``CONTROLLER_CHANNEL`` of the same connection while the channel is open, else on ``/ws``. The phone page has no
-    video, and sends them on ``/ws``.
+    Serves one frontend at a time. The headset and touch pages get ``frame`` as a WebRTC video track. They send
+    controller messages on ``CONTROLLER_CHANNEL`` of that connection while the channel is open, else on ``/ws``.
+    Phone pose tracking sends its messages on ``/ws`` without video.
 
     Important for iPhone
-    - Use a WebXR-capable browser (XR Browser recommended).
+    - For pose tracking, use a WebXR-capable browser. Touch controls need WebRTC and video frame callbacks.
     - For development, use HTTP (`use_https=False`). XR Browser on iOS blocks self-signed
       HTTPS and may not allow proceeding to an untrusted site, which also
       blocks the `wss://` WebSocket.
@@ -590,8 +647,9 @@ class WebXR(pimm.ControlSystem):
                             controllers whose ``buzz`` count grew since the last controller message. It names a
                             controller once, also when its count grew by more than one. A reply on the channel has
                             the ``buzz`` counts of each hand
-    - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`
-    - Headset-only: `/video-player.js`, `/webrtc-video.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`,
+    - Shared assets: `/three.min.js`, `/webxr-button.js`, `/core.js`, `/session-mode.js`, `/webrtc-video.js`
+    - Phone-only: `/touch.js`, `/touch.css`
+    - Headset-only: `/video-player.js`, `/quest-trigger.js`, `/press-count.js`, `/haptics.js`,
       `/trial-cue.js`, `/service-link.js`
 
     Parameters
@@ -605,7 +663,7 @@ class WebXR(pimm.ControlSystem):
     - session_mode: the WebXR session that the page requests, a ``SessionMode``.
     - use_https: enable HTTPS; set False for iPhone dev.
     - stale_limit: how many seconds later than the delay base of its connection a controller message may come and
-      still count its presses. A later message, as in a backlog after a stall of the network, presses nothing.
+      still count its presses. A later message presses nothing. A stale touch sample also loses tracking.
     - video_fps: the frame rate of the frames that ``frame`` receives.
     - pairing_key: the key that a client of `/ws` and `/input` sends. Each client that sends it is paired. With None,
       the server reads the key from a file in the temporary directory when it starts, and makes the file when it is
@@ -672,7 +730,7 @@ class WebXR(pimm.ControlSystem):
         self.controller_positions = pimm.ControlSystemEmitter(self)
         # The buttons of each controller. Their loss count is the count of ``tracking_losses``.
         self.buttons = pimm.ControlSystemEmitter(self)
-        # The losses of tracking of each controller that the pages counted on all connections. It never goes down.
+        # The total losses across connections, including phone disconnects and periods of stale touch input.
         self.tracking_losses = {LEFT: 0, RIGHT: 0}
         self.sensitivity = sensitivity
         self.stale_limit = stale_limit
@@ -740,24 +798,27 @@ class WebXR(pimm.ControlSystem):
             self.page_input.emit(body)
             return JSONResponse({})
 
-        scripts = ['three.min.js', 'webxr-button.js', 'core.js']
+        scripts = ['three.min.js', 'webxr-button.js', 'core.js', 'webrtc-video.js']
         if self.frontend is Frontend.HEADSET:
             scripts += [
                 'video-player.js',
-                'webrtc-video.js',
                 'quest-trigger.js',
                 'press-count.js',
                 'haptics.js',
                 'trial-cue.js',
                 'service-link.js',
             ]
+        else:
+            for asset in ('touch.js', 'touch.css'):
+                app.get(f'/{asset}')(self._file_route(utils.package_assets_path(f'assets/webxr_phone/{asset}')))
         for script in scripts:
             app.get(f'/{script}')(self._file_route(utils.package_assets_path(f'assets/webxr/{script}')))
 
         @app.get('/session-mode.js')
         async def session_mode():
             return Response(
-                f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n',
+                f'export const SESSION_MODE = {json.dumps(self.session_mode.value)};\n'
+                f'export const CONTROLLER_BUTTONS = {_CONTROLLER_BUTTONS};\n',
                 media_type='text/javascript',
                 headers=self._NO_CACHE,
             )
@@ -768,6 +829,10 @@ class WebXR(pimm.ControlSystem):
         """``/ws``: the controller stream from the page, and the setup messages of its video with ``ice_servers``. The
         video peer of a socket closes with the socket."""
 
+        # A phone that sees another phone's Control must not lend it a pose. Both paths for controller
+        # messages belong to the one accepted socket. Headsets still allow additional viewers.
+        phone_connected = False
+
         @app.websocket(CONTROLLER_PATH)
         async def websocket_endpoint(websocket: WebSocket):
             # The page gets `NOT_PAIRED_CODE` only from a close after the accept. A close before the accept gives it
@@ -776,6 +841,10 @@ class WebXR(pimm.ControlSystem):
             if not self._is_key(websocket.query_params.get(PAIRING_FIELD), key):
                 logger.warning('WebSocket connection refused: no pairing key or a wrong one')
                 await websocket.close(code=NOT_PAIRED_CODE, reason='not paired')
+                return
+            nonlocal phone_connected
+            if phone_connected:
+                await websocket.close(code=PHONE_BUSY_CODE, reason='another phone is connected')
                 return
             logger.info('WebSocket connection accepted')
             controllers = _ControllerStream(self)
@@ -791,6 +860,7 @@ class WebXR(pimm.ControlSystem):
                 self.video_h264,
             )
 
+            phone_connected = self.frontend is Frontend.PHONE
             try:
                 while not should_stop.value:
                     try:
@@ -811,7 +881,15 @@ class WebXR(pimm.ControlSystem):
             except Exception as e:
                 logger.error(f'WebSocket error: {e}')
             finally:
-                await peer.close()
+                try:
+                    await peer.close()
+                finally:
+                    if phone_connected:
+                        # A receiver may see the new phone before it reads the release. Count that loss too.
+                        self.tracking_losses[RIGHT] += 1
+                        self.controller_positions.emit({LEFT: None, RIGHT: None})
+                        self.buttons.emit({LEFT: None, RIGHT: None})
+                        phone_connected = False
 
     def _server(self, app: FastAPI) -> uvicorn.Server:
         files = None

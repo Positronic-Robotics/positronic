@@ -17,15 +17,18 @@ from websockets.sync.server import ServerConnection, serve
 
 from pimm.time import Time
 from positronic import keys as rig
+from positronic import telemetry
 from positronic.drivers.roboarm import RobotStatus
 from positronic.drivers.roboarm.models import FRANKA_JOINTS_GRIP_WIDTH
 from positronic.eval import InferenceCharge
 from positronic.offboard.client import Reply
 from positronic.offboard.roboarena import RoboarenaClient
+from positronic.policy.base import Capabilities, Sample
 from positronic.policy.codecs import ACTION
 from positronic.policy.episode_log import EpisodeLog
-from positronic.policy.executor import Executor, WaitStatus, _UnchargedAnswer
+from positronic.policy.executor import Executor, WaitStatus, _WorkerAnswer
 from positronic.policy.keys import CallLog
+from positronic.policy.tests.fakes import start_policy
 from positronic.vendors.dreamzero import roboarena as wire
 from positronic.vendors.dreamzero import roboarena_policy
 
@@ -133,7 +136,7 @@ class HeldClient(FakeClient):
 
 def endpoint_over(client, config=None, runtime=None, connection_lock=None):
     """The inference one episode submits, built the way the policy builds it, on `runtime` or on one with no log."""
-    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE) if runtime is None else runtime
+    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.ZERO) if runtime is None else runtime
     connection_lock = threading.Lock() if connection_lock is None else connection_lock
     return roboarena_policy.RoboarenaEndpoint(
         runtime, client, announced() if config is None else config, connection_lock
@@ -145,9 +148,12 @@ def start_stack(client, clock: Clock):
 
     Built through `local_stack` rather than here, so the test runs the stack a run executes.
     """
-    runtime = Executor(clock, simulated=True, charge=InferenceCharge.NONE)
-    run = runtime.start(
-        roboarena_policy.local_stack(ANNOUNCED, binarize_grip=True), endpoint_over(client, ANNOUNCED, runtime)
+    runtime = Executor(clock, simulated=True, charge=InferenceCharge.ZERO)
+    run = start_policy(
+        runtime,
+        roboarena_policy.local_stack(ANNOUNCED, binarize_grip=True),
+        endpoint_over(client, ANNOUNCED, runtime),
+        offered=(*rig_observation(), rig.ROBOT_STATUS),
     )
     return runtime, run
 
@@ -188,7 +194,7 @@ def play(chunk_rows: int) -> list[tuple[int, dict]]:
             step = run.send(rig_observation())
             if step.commands:
                 emitted.append((clock.now_ns, dict(step.commands)))
-            clock.now_ns = max(clock.now_ns, step.resume_at_ns)
+            clock.now_ns = max(clock.now_ns, step.wake.at_ns)
     finally:
         client.released.set()
         runtime.close()
@@ -355,9 +361,10 @@ class TestTheWire:
         try:
             with patch('positronic_wire.roboarena.connect', return_value=websocket):
                 client.connect()
-                answer = cast(_UnchargedAnswer, runtime.submit(endpoint_over(client), encoded()))
+                answer = cast(_WorkerAnswer, runtime.submit(endpoint_over(client), encoded()))
                 assert len(answer.call.result(timeout=5)) == 32
             now[0] = 125_000_000
+            runtime.start_resumption()
             assert answer.done()
             assert answer.elapsed_sec == pytest.approx(0.125)
         finally:
@@ -389,8 +396,8 @@ class TestTheWire:
 
         with patch('positronic_wire.roboarena.connect', side_effect=sockets):
             for _ in range(2):
-                runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
-                run = runtime.start(policy)
+                runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.ZERO)
+                run = start_policy(runtime, policy)
                 runtime.close()
                 run.close()
 
@@ -402,8 +409,8 @@ class TestTheWire:
         policy = roboarena_policy.RoboarenaPolicy(ADDRESS, headers)
 
         with patch('positronic_wire.roboarena.connect', return_value=websocket_answering(serialize(ANNOUNCED))) as dial:
-            runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
-            run = runtime.start(policy)
+            runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.ZERO)
+            run = start_policy(runtime, policy)
             runtime.close()
             run.close()
 
@@ -416,7 +423,7 @@ class TestTheWire:
             policy = roboarena_policy.RoboarenaPolicy(address, connect_deadline=CONNECT_DEADLINE_S)
             started = time.monotonic()
             with pytest.raises(ConnectRefused):
-                Executor(Clock(), simulated=True, charge=InferenceCharge.NONE).start(policy)
+                next(policy.run(Executor(Clock(), simulated=True, charge=InferenceCharge.ZERO), Capabilities()))
 
         assert time.monotonic() - started < CONNECT_DEADLINE_S + DEADLINE_SLACK_S
 
@@ -424,8 +431,8 @@ class TestTheWire:
         """The server announces its config and then answers nothing, as a server whose machine went away does."""
         address = RoboarenaAddress('localhost', silent_after_announcing)
         policy = roboarena_policy.RoboarenaPolicy(address, infer_timeout=INFER_TIMEOUT_S)
-        runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
-        run = runtime.start(policy)
+        runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.ZERO)
+        run = start_policy(runtime, policy, offered=rig_observation())
         started = time.monotonic()
         try:
             run.send(rig_observation())
@@ -454,7 +461,7 @@ class TestTheWire:
         with patch('positronic_wire.roboarena.connect', side_effect=sockets):
             for _ in range(2):
                 with pytest.raises(StopRun):
-                    Executor(Clock(), simulated=True, charge=InferenceCharge.NONE).start(policy)
+                    next(policy.run(Executor(Clock(), simulated=True, charge=InferenceCharge.ZERO), Capabilities()))
 
         assert [config[wire.RESOLUTION] for config in built] == [[180, 320], [144, 256]]
 
@@ -464,9 +471,9 @@ def played_grip(policy, grip: float) -> float:
     chunk = np.zeros((32, FRANKA_JOINTS_GRIP_WIDTH), dtype=np.float32)
     chunk[:, -1] = grip
     websocket = websocket_answering(serialize(ANNOUNCED), serialize({roboarena_policy.ACTIONS_FIELDS[0]: chunk}))
-    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
+    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.ZERO)
     with patch('positronic_wire.roboarena.connect', return_value=websocket):
-        run = runtime.start(policy)
+        run = start_policy(runtime, policy, offered=rig_observation())
         try:
             run.send(rig_observation())
             wait_for_answer(runtime)
@@ -493,7 +500,8 @@ class StopRun(Exception):
 class TestTheStack:
     def test_the_rig_s_own_observation_reaches_the_wire_as_that_server_requires_it(self):
         client = FakeClient(np.zeros((32, 8), dtype=np.float32))
-        one_inference(client, rig_observation())
+        obs = rig_observation()
+        one_inference(client, {name: value if name == rig.TASK else Sample(value, 0, 0) for name, value in obs.items()})
 
         sent = client.sent[0]
         assert set(sent) == REQUIRED
@@ -552,9 +560,9 @@ def logged_episode(websocket, drive) -> dict[str, list]:
     Returns the values of each series that the episode logged.
     """
     log = EpisodeLog(lambda: Time(world=0))
-    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE, log=log)
-    with patch('positronic_wire.roboarena.connect', return_value=websocket):
-        run = runtime.start(roboarena_policy.RoboarenaPolicy(ADDRESS))
+    runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.ZERO)
+    with telemetry.records_to(log), patch('positronic_wire.roboarena.connect', return_value=websocket):
+        run = start_policy(runtime, roboarena_policy.RoboarenaPolicy(ADDRESS), offered=rig_observation())
         try:
             drive(runtime, run)
         finally:
@@ -614,7 +622,7 @@ class TestTheCallLog:
         assert f'{CallLog.NAME}.{CallLog.ANSWER}' not in series
 
     def test_a_call_holds_the_connection_only_for_its_round_trip(self):
-        runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.NONE)
+        runtime = Executor(Clock(), simulated=True, charge=InferenceCharge.ZERO)
         connection_lock = threading.Lock()
         client = FakeClient(np.zeros((32, 8), dtype=np.float32))
         held = {'round_trip': [], 'record': []}
@@ -629,7 +637,7 @@ class TestTheCallLog:
 
         with (
             patch.object(client, 'infer_reply', side_effect=round_trip),
-            patch.object(runtime, 'record', side_effect=record),
+            telemetry.records_to(MagicMock(append=record)),
         ):
             endpoint_over(client, ANNOUNCED, runtime, connection_lock)(encoded())
 

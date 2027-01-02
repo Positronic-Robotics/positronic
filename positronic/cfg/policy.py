@@ -85,6 +85,10 @@ teleop_yam = teleop.override(**{'address.query': teleop_yam_query})
 # follow at their control rate.
 teleop_trossen_query = teleop_yam_query.override(hand_cutoff_hz=5.0)
 teleop_trossen = teleop.override(**{'address.query': teleop_trossen_query})
+# As `teleop_trossen`, with tool rotation: in the wrist view of an arm, a turn of the hand turns its gripper about its
+# own axes.
+teleop_trossen_tool_query = teleop_trossen_query.override(tool_rotation=True)
+teleop_trossen_tool = teleop.override(**{'address.query': teleop_trossen_tool_query})
 
 
 @cfn.config()

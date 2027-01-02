@@ -1,7 +1,7 @@
 """The log of the CAN chain of a YAM arm: the status of each motor at each open of the chain, a snapshot of the chain at
 its first motor timeout and at its fault, the CAN error frames that it receives, the temperatures of its motors at a
-low rate, and each motor reply with a heat or load fault. It also gives the kind of a stop of the chain, from its CAN
-link after the stop.
+low rate, and each motor reply with a heat or load fault. It also logs the rate of the commands of the driver, and gives
+the kind of a stop of the chain, from its CAN link after the stop.
 
 HACK: i2rt logs none of these, so the hooks wrap private members of i2rt's CAN chain, ``DMChainCanInterface``, and of
 its CAN interface, ``DMSingleMotorCanInterface``. A hook reads and logs. It sends no frame, changes no command, no reply
@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 import numpy as np
+
+from positronic.drivers.utils import SendPeriod
 
 logger = logging.getLogger(__name__)
 
@@ -471,6 +473,18 @@ def _log_temperatures(loop: _CanLoop, newest: list[float], peak_mos: list[float]
         f'CAN chain {loop.channel}, motor temperatures in C at the newest tick (peak since the line before): '
         + '; '.join(motors)
     )
+
+
+def _log_send_period(channel: str, period: SendPeriod) -> None:
+    logger.info(
+        f'CAN chain {channel}: the driver sent {period.rate_hz:.1f} commands/s in the last {period.seconds:.1f} s, '
+        f'longest tick {period.longest_gap_s * 1000:.0f} ms'
+    )
+
+
+def submit_send_period(channel: str, period: SendPeriod) -> None:
+    """Leave the line of the commands that the driver sent to the chain ``channel`` in ``period`` to the log thread."""
+    _reporter().submit(functools.partial(_log_send_period, channel, period))
 
 
 def _log_motor_fault(loop: _CanLoop, motor: int, status: int, newest: list[float] | None) -> None:

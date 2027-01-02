@@ -12,7 +12,7 @@ from typing import Annotated
 from uuid import uuid4
 
 from platform_client.boards import BoardRef
-from platform_client.enums import Executor, ListOrder, ShareKind, SubmissionStatus
+from platform_client.enums import Executor, ListOrder, ShareKind, StationName, SubmissionStatus
 from platform_client.ids import (
     CouponCode,
     LeaderboardVersionId,
@@ -66,6 +66,15 @@ class CancelRequest(BaseModel):
     model_config = INPUT_MODEL_CONFIG
 
     id: SubmissionId
+
+
+class StationRequest(BaseModel):
+    """`submissions.station` — the station that runs the rest of a rig plan."""
+
+    model_config = INPUT_MODEL_CONFIG
+
+    id: SubmissionId
+    station: StationName
 
 
 class SubmissionGetQuery(BaseModel):

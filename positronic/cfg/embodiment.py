@@ -1,6 +1,6 @@
 import math
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 import configuronic as cfn
 
@@ -10,8 +10,9 @@ import positronic.cfg.hardware.gripper
 import positronic.cfg.hardware.roboarm
 from positronic import keys
 from positronic.dataset.serializers import Serializers
-from positronic.drivers.camera import camera_meta_sources, cameras_entry
+from positronic.drivers.camera import CAMERAS, camera_meta_sources, cameras_entry
 from positronic.drivers.roboarm import keys as roboarm_keys
+from positronic.drivers.roboarm.arm_to_arm import PairedArm, SharedSpace
 from positronic.drivers.roboarm.guard import Guard
 from positronic.drivers.roboarm.models import YAM_BASE_IN_EARLIER_BASE
 from positronic.eval import (
@@ -29,16 +30,34 @@ if TYPE_CHECKING:
     import shared_kinematics as sk
 
     from positronic import geom
+    from positronic.drivers.gripper.grasp import GraspTuning
     from positronic.drivers.roboarm.guard import Attachment
     from positronic.drivers.roboarm.motion import Motion
     from positronic.drivers.roboarm.obstacles import Obstacles
     from positronic.drivers.roboarm.trossen import heat as trossen_heat
     from positronic.drivers.roboarm.trossen import pace as trossen_pace
     from positronic.drivers.roboarm.yam.compensation import Compensation
-    from positronic.drivers.roboarm.yam.grasp import GraspTuning
     from positronic.drivers.roboarm.yam.heat import HeatLimits
     from positronic.drivers.roboarm.yam.settle import SettleTuning
     from positronic.drivers.roboarm.yam.stream import StreamTuning
+
+
+_FRANKA_STATE = (
+    Serializers.ARM_STATE
+    + Serializers.GUARD
+    + (
+        keys.EE_WRENCH_SUFFIX,
+        keys.JOINT_BRAKE_TICKS_SUFFIX,
+        keys.JOINT_BRAKE_CLAMPS_SUFFIX,
+        keys.JOINT_BRAKE_MARGIN_SUFFIX,
+        keys.FAULT_COUNTS_SUFFIX,
+    )
+)
+_SIX_JOINT_STATE = (
+    Serializers.ARM_STATE
+    + Serializers.GUARD
+    + (keys.MOTOR_TEMP_MOS_SUFFIX, keys.MOTOR_TEMP_ROTOR_SUFFIX, keys.GRIPPER_EFFORT_SUFFIX)
+)
 
 
 @cfn.config(
@@ -50,10 +69,16 @@ def droid(robot_arm, gripper, cameras, depth: tuple[str, ...] = ()):
     """Real single-arm Franka (DROID) + Robotiq gripper + ZED cameras. static_meta records the ``meta`` of each camera
     under its image signal. ``depth`` names the image keys of the cameras whose depth images the embodiment observes,
     each as the output ``keys.DEPTH`` of its camera. Each of these cameras needs a depth mode."""
+    camera_meta = cameras_entry(cameras)
     observations = {
-        keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
+        keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state, _FRANKA_STATE),
         keys.GRIP: Observation(gripper.grip, None),
-        **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
+        **{
+            name: Observation(
+                cam.frame, Serializers.camera_images, Serializers.camera_suffixes(camera_meta[CAMERAS][name])
+            )
+            for name, cam in cameras.items()
+        },
         **{
             keys.camera_output(name, keys.DEPTH): Observation(cameras[name].depth, Serializers.camera_images)
             for name in depth
@@ -68,7 +93,7 @@ def droid(robot_arm, gripper, cameras, depth: tuple[str, ...] = ()):
         observations=observations,
         commands=commands,
         prepare_handlers={eval_keys.ARM: robot_arm.sync_move, eval_keys.GRIPPER: gripper.sync_move},
-        static_meta={**ROBOT_STATIC_META, roboarm_keys.ROBOT: 'droid', **cameras_entry(cameras)},
+        static_meta={**ROBOT_STATIC_META, roboarm_keys.ROBOT: 'droid', **camera_meta},
         meta_source=robot_arm.robot_meta,
         arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
         camera_meta_sources=camera_meta_sources(cameras),
@@ -99,11 +124,18 @@ droid_3cam_fake = droid_fake.override(cameras=positronic.cfg.hardware.camera.dro
 def yam(robot_arm, cameras):
     """Real single-arm i2rt YAM: the arm driver carries the gripper (they share one CAN chain). static_meta records
     the mount of the arm, and the ``meta`` of each camera under its image signal."""
+    camera_meta = cameras_entry(cameras)
     observations = {
-        keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state),
+        keys.ROBOT_STATE: Observation(robot_arm.state, Serializers.robot_state, _SIX_JOINT_STATE),
         keys.GRIP: Observation(robot_arm.grip, None),
-        keys.ROBOT_SETPOINT: Observation(robot_arm.setpoint, Serializers.setpoint),
-        **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
+        keys.ROBOT_SETPOINT: Observation(robot_arm.setpoint, Serializers.setpoint, Serializers.SETPOINT),
+        keys.SENT_SPEED_SHARE: Observation(robot_arm.sent_speed_share, None),
+        **{
+            name: Observation(
+                cam.frame, Serializers.camera_images, Serializers.camera_suffixes(camera_meta[CAMERAS][name])
+            )
+            for name, cam in cameras.items()
+        },
     }
     commands = {
         keys.ROBOT_COMMAND: Command(robot_arm.commands, Serializers.robot_command),
@@ -117,7 +149,7 @@ def yam(robot_arm, cameras):
         static_meta={
             **ROBOT_STATIC_META,
             eval_keys.MOUNTS: {keys.JOINTS: mount_vector(robot_arm.base_pose)},
-            **cameras_entry(cameras),
+            **camera_meta,
         },
         meta_source=robot_arm.robot_meta,
         arm_meta_sources={keys.JOINTS: robot_arm.arm_meta},
@@ -150,27 +182,56 @@ class BimanualArm(Protocol):
     def base_pose(self) -> 'geom.Transform3D': ...
 
 
+@runtime_checkable
+class SpeedFedArm(Protocol):
+    """An arm that can send its motors a share of the joint speed of its servo."""
+
+    sent_speed_share: pimm.ControlSystemEmitter[float]
+
+
 def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[str, Any]) -> Embodiment:
     """Two real arms, keyed by the sides of ``keys.BIMANUAL_ARMS``, and ``cameras``, as one embodiment.
 
     Each port of an arm gets the name of its channel for that side, as ``positronic/MULTI_ARM.md`` states. Each arm
     places its base in the world frame at its ``base_pose``, so ``ee_pose`` lands in the world frame the training data
-    uses, and static_meta records that mount. Each arm parks after a time with no command only between episodes.
+    uses, and static_meta records that mount. Each arm parks after a time with no command only between episodes. An arm
+    with a ``SharedSpace`` also gives the count of its commands that the other arm held, and a ``SpeedFedArm`` the share
+    of the servo speed that its motors got.
     """
     if set(arms) != set(keys.BIMANUAL_ARMS):
         raise ValueError(f'bimanual wires the arms {list(keys.BIMANUAL_ARMS)}, got {list(arms)}')
     sides = keys.BIMANUAL_ARMS
+    camera_meta = cameras_entry(cameras)
     observations = {
         **{
-            keys.arm_channel(keys.ROBOT_STATE, side): Observation(arms[side].state, Serializers.robot_state)
+            keys.arm_channel(keys.ROBOT_STATE, side): Observation(
+                arms[side].state, Serializers.robot_state, _SIX_JOINT_STATE
+            )
             for side in sides
         },
         **{keys.arm_channel(keys.GRIP, side): Observation(arms[side].grip, None) for side in sides},
         **{
-            keys.arm_channel(keys.ROBOT_SETPOINT, side): Observation(arms[side].setpoint, Serializers.setpoint)
+            keys.arm_channel(keys.ROBOT_SETPOINT, side): Observation(
+                arms[side].setpoint, Serializers.setpoint, Serializers.SETPOINT
+            )
             for side in sides
         },
-        **{name: Observation(cam.frame, Serializers.camera_images) for name, cam in cameras.items()},
+        **{
+            keys.arm_signal(keys.SENT_SPEED_SHARE, side): Observation(arm.sent_speed_share, None)
+            for side, arm in arms.items()
+            if isinstance(arm, SpeedFedArm)
+        },
+        **{
+            keys.arm_signal(keys.GUARD_OTHER_ARM_BINDINGS, side): Observation(arm.other_arm_bindings, None)
+            for side, arm in arms.items()
+            if isinstance(arm, PairedArm) and isinstance(arm.shared_space, SharedSpace)
+        },
+        **{
+            name: Observation(
+                cam.frame, Serializers.camera_images, Serializers.camera_suffixes(camera_meta[CAMERAS][name])
+            )
+            for name, cam in cameras.items()
+        },
     }
     commands = {
         **{
@@ -183,7 +244,7 @@ def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[
     static_meta = {
         **robot_static_meta(sides),
         eval_keys.MOUNTS: {signal: mount_vector(arms[side].base_pose) for side, signal in joint_signals.items()},
-        **cameras_entry(cameras),
+        **camera_meta,
     }
     return Embodiment(
         descriptor=descriptor,
@@ -215,8 +276,8 @@ def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[
 # its near edge and 0.88 m apart, and each arm faces the other: the left arm turns -90 deg about z, the right arm
 # +90 deg. The positions are taped to about 0.01 m, the turns are eye estimates, and the base height is not measured.
 @cfn.config(
-    left_ip='192.168.1.4',
-    right_ip='192.168.1.5',
+    left_ip='192.168.1.5',
+    right_ip='192.168.1.4',
     mounts={
         keys.LEFT_ARM: [0.35, 0.44, 0.30, math.sqrt(0.5), 0.0, 0.0, -math.sqrt(0.5)],
         keys.RIGHT_ARM: [0.35, -0.44, 0.30, math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5)],
@@ -225,6 +286,7 @@ def bimanual(descriptor: str, arms: Mapping[str, BimanualArm], cameras: Mapping[
     park_after_idle_s=60.0,
     heat_limits=positronic.cfg.hardware.roboarm.trossen_heat_limits,
     pace=positronic.cfg.hardware.roboarm.trossen_pace,
+    gripper_force_cap_n=None,
     cameras={
         keys.EXTERIOR_IMAGE: positronic.cfg.hardware.camera.trossen_d405_top,
         keys.EXTERIOR_IMAGE_2: positronic.cfg.hardware.camera.trossen_d405_bottom,
@@ -240,6 +302,7 @@ def trossen(
     park_after_idle_s: float | None,
     heat_limits: 'trossen_heat.HeatLimits',
     pace: 'trossen_pace.PaceLimits',
+    gripper_force_cap_n: float | None,
     cameras: Mapping[str, Any],
 ):
     """Real Trossen WidowX AI: two arms, each on its own controller address, as ``bimanual`` wires them.
@@ -247,6 +310,7 @@ def trossen(
     The base of each arm stands at ``mounts[side]``, a mount as ``mount_pose`` reads it, and ``guard[side]`` is its
     workspace guard (see ``trossen.Robot``). ``heat_limits`` are the motor temperatures at which each arm stops, and
     opens again. Each arm parks at rest after ``park_after_idle_s`` with no command, and ``pace`` sets its speed limits.
+    ``gripper_force_cap_n`` is the gripper force cap of both arms.
     """
     from positronic.drivers.roboarm.trossen import driver as trossen_driver
 
@@ -259,6 +323,7 @@ def trossen(
             park_after_idle_s=park_after_idle_s,
             heat_limits=heat_limits,
             pace=pace,
+            gripper_force_cap_n=gripper_force_cap_n,
         )
         for side, ip in zip(keys.BIMANUAL_ARMS, (left_ip, right_ip), strict=True)
     }
@@ -279,7 +344,13 @@ def trossen(
     },
     grasp_tuning={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
     box={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
+    clip_self_collision=True,
+    slide_along_sides=False,
+    slide_approach_per_s=None,
+    keep_arms_apart=False,
+    slide_along_own_links=False,
     heat_limits=positronic.cfg.hardware.roboarm.yam_heat_limits,
+    joint1_range={keys.LEFT_ARM: None, keys.RIGHT_ARM: None},
     # World-frame arm-base mount positions of the sim scene the training data uses: the arms at (0.30, ±0.305),
     # facing +x, on the 0.011 base plate of the 0.30 tabletop. z is 9.5mm below the top of the plate: the base frame
     # of the i2rt model is 9.5mm below the base frame of the sim arm.
@@ -318,7 +389,13 @@ def yam_bimanual(
     move_tuning: dict[str, 'SettleTuning'],
     grasp_tuning: dict[str, 'GraspTuning | None'],
     box: dict[str, 'sk.Box | None'],
+    clip_self_collision: bool,
+    slide_along_sides: bool,
+    slide_approach_per_s: float | None,
+    keep_arms_apart: bool,
+    slide_along_own_links: bool,
     heat_limits: 'HeatLimits',
+    joint1_range: dict[str, tuple[float, float] | None],
 ):
     """Real bimanual i2rt YAM on two CAN chains, as ``bimanual`` wires them.
 
@@ -327,9 +404,17 @@ def yam_bimanual(
     is how the gripper of that arm closes on an object (see ``yam.Robot``). ``stream`` is how a streamed target moves
     each arm, ``motion`` the speed, acceleration and jerk limit of each joint of each arm, and ``obstacles`` what each
     move of each arm keeps clear of. ``attachments`` are the parts fixed to the wrist of each arm, such as its wrist
-    camera. ``box[side]`` is the workspace box of that arm in the world frame, and None runs no guard.
-    ``heat_limits`` are the motor temperatures at which each arm stops, and opens again. Each arm's meta carries the
-    settings that its chain reports.
+    camera. ``box[side]`` is the workspace box of that arm in the world frame, and None runs no guard. With
+    ``clip_self_collision``, the guard of an arm also keeps its links, gripper and attachments clear of each other. With
+    ``slide_along_sides``, a side of the box takes only the part of a move toward it, so the arm goes on along the side,
+    and a part nears a side at most at ``slide_approach_per_s`` times its distance to it; None is the driver rate.
+    With ``keep_arms_apart``, each arm keeps the gaps of a ``SharedSpace`` to the other arm, and the right arm makes way
+    where each arm holds the other.
+    With ``slide_along_own_links``, which needs ``slide_along_sides``, two parts of an arm at the limit of their
+    clearance also take only the part of a move toward each other.
+    ``heat_limits`` are the motor temperatures at which each arm stops, and opens again. ``joint1_range[side]`` is the
+    lowest and the highest angle of the base joint of that arm, and None leaves it the range of the chain. Each arm's
+    meta carries the settings that its chain reports.
     """
     from positronic import geom
     from positronic.drivers.roboarm.yam import driver as yam_driver
@@ -349,7 +434,13 @@ def yam_bimanual(
             obstacles=obstacles,
             attachments=attachments,
             box=box[side],
+            clip_self_collision=clip_self_collision,
+            slide_along_sides=slide_along_sides,
+            slide_approach_per_s=slide_approach_per_s,
+            shared_space=SharedSpace(goes_back=side == keys.RIGHT_ARM) if keep_arms_apart else None,
+            slide_along_own_links=slide_along_own_links,
             heat_limits=heat_limits,
+            joint1_range=joint1_range[side],
         )
         for side, channel in zip(keys.BIMANUAL_ARMS, (left_channel, right_channel), strict=True)
     }
@@ -405,7 +496,7 @@ def mujoco_franka(sim, camera_dict):
     concern. 3 cameras because Mujoco does not render the second image when using only 2 cameras.
     """
     observations = {
-        keys.ROBOT_STATE: Observation(sim.state, Serializers.robot_state),
+        keys.ROBOT_STATE: Observation(sim.state, Serializers.robot_state, Serializers.ARM_STATE),
         keys.GRIP: Observation(sim.grip, None),
         **{name: Observation(sim.cameras[orig], Serializers.camera_images) for name, orig in camera_dict.items()},
     }

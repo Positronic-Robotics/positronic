@@ -17,7 +17,7 @@ the same order. The client side of each wire, and the facts both ends share, shi
 `positronic-wire` distribution ([wire/README.md](../../wire/README.md)). The server transports,
 shared message fields, pipeline descriptions and neutral value serialization live in
 [`positronic-model-server`](../../model_server/README.md). Robot-command encoding and protocol
-v1/v2 support remain in `positronic.offboard.protocol`.
+v2 support remain in `positronic.offboard.protocol`.
 
 | Wire                       | `--policy.wire`                                   | Where it answers                                                  |
 | -------------------------- | ------------------------------------------------- | ----------------------------------------------------------------- |
@@ -223,13 +223,41 @@ This metadata tells the client:
   each run records it in the episode metadata.
 - `positronic_version` — the server's positronic version, for diagnosing declaration mismatches
 
+#### Observation requirements
+
+When a session opens, `RemotePolicy` combines `needs.observations` from the server and its declared
+client stack. Every listed observation is required. The server may also read other state fields.
+For example, a server that lists only `image.wrist` may still read joints, grip and task. The client
+includes these additional fields as optional inputs in its [run signature](../policy/DESIGN.md#observation-signatures).
+
+Two rules determine which images reach the client stack:
+
+1. If the combined list names any primary cameras, select only those cameras. Otherwise select all
+   primary cameras.
+2. Select each extra output, such as a depth image or right stereo view, only if the list names its
+   exact key. The same rule applies to camera metadata such as `camera_meta.exterior`.
+
+| Camera keys in `needs.observations` | Images available to the client stack |
+|---|---|
+| None | All primary images |
+| `image.exterior` | `image.exterior` |
+| `image.exterior.depth` | All primary images and `image.exterior.depth` |
+| `image.exterior.right` | All primary images and `image.exterior.right` |
+| `image.exterior` and `image.exterior.right` | `image.exterior` and `image.exterior.right` |
+
+Use `observations_entry` in a codec's `meta()` to declare the camera keys it reads. See
+[Signals of a camera](../CAMERA_OUTPUTS.md) for the keys used by `image_observation` and `encode_depth`.
+
+Invalid declarations raise `PolicyCommandError`. The client accepts `"helpers": []` and
+`"pause_while_not_driving": false` in legacy metadata and rejects active requirements it cannot enforce.
+
 #### Compatibility and deprecation
 
-Protocol and component versions are independent positive integers. Missing versions mean **v1**.
+Protocol and component versions are independent positive integers. A server must announce protocol
+v2 or later as `protocol_version` in its ready message. A component with no `version` means its **v1**.
 The client reads the handshake before sending requests; it never probes an old server with new
-messages. Protocol v1 sends observations directly and ends a session by disconnecting. Protocol v2
-uses the session-ID envelope and explicit end-session acknowledgement described below. The URL's
-`/api/v1` prefix identifies the route; it does not select the inference-message protocol.
+messages. Protocol v2 uses the session-ID envelope and explicit end-session acknowledgement described
+below. The URL's `/api/v1` prefix identifies the route; it does not select the inference-message protocol.
 
 Each component leaf declares its own `version`. `seq` and `par` belong to the protocol grammar.
 The client preserves the behavior of the requested version, translating older configurations when needed.
@@ -238,11 +266,9 @@ Published `chunked_schedule` v2/v3 and `rtc_schedule` v1 include playback, inclu
 Unsupported versions fail with supported-version information.
 `positronic_version` identifies the server build for diagnostics, not compatibility selection.
 
-The client runs a protocol v1 server's stack on the current processors with its own chunked schedule.
-It rejects a v1 stack declaring `rtc_schedule`; RTC requires protocol v2 or later. `positronic.offboard.server`
-serves v2, including its optional server codec. `positronic_model_server.server` serves v3: the same
-session envelopes carry native model results without robot-command interpretation. Its full codec
-pipeline runs on the client, and image compression is explicitly selected by client components.
+`positronic.offboard.server` serves v2, including its optional server codec. `positronic_model_server.server`
+serves v3: the same session envelopes carry native model results without robot-command interpretation. Its
+full codec pipeline runs on the client, and image compression is explicitly selected by client components.
 See [the lightweight server contract](../../model_server/README.md) for readiness, parameters and cleanup.
 
 Published versions have three states in the protocol and component registries:
@@ -255,8 +281,8 @@ Published versions have three states in the protocol and component registries:
   and removal date so the error explains how to migrate. Removal cannot precede the announced date.
 
 Dates never disable an installed client. Reaching the earliest removal date leaves a deprecated
-version working until an upgrade installs a release that explicitly removes it. No v1 version is
-currently deprecated.
+version working until an upgrade installs a release that explicitly removes it. No protocol or
+component version is currently deprecated.
 
 To evolve a component, add a `Version(factory)` under a new integer in `COMPONENTS` and set the
 emitting class's `WIRE_VERSION`. Keep the old factory and its input/output behavior. Its input includes
@@ -289,7 +315,11 @@ After handshake, the client streams observations and receives actions:
 
 **Client → Server (Observation):**
 
-Keys are flat strings — the dots are literal, not nesting. Arrays travel as numpy, not base64. Each image frame travels as JPEG unless the deployment sets `compress_images` false (see above). An output of a camera, such as the depth image `image.exterior.depth`, travels only on ask: see [needs](../policy/docs/needs.md#the-check-in-a-run). Where the needs name a camera, each camera travels on ask too. `deserialise()` decodes each frame to the uint8 array below. `docs/connect-your-model.md` carries the full key table and the JPEG envelope.
+Keys are flat strings — the dots are literal, not nesting. Arrays travel as numpy, not base64.
+The [observation requirements](#observation-requirements) determine which images the client selects.
+Each frame travels as JPEG unless the deployment sets `compress_images` false. `deserialise()` decodes
+each frame to the uint8 array below. [Connect your model](../../docs/connect-your-model.md) carries
+the full key table and the JPEG envelope.
 
 ```json
 {
@@ -362,7 +392,7 @@ any running inference finishes. Reconnecting creates a new session ID.
 
 #### Call records
 
-`RemotePolicy` and `RoboarenaPolicy` record each call with `runtime.record`, as series under `call.`. The episode
+`RemotePolicy` and `RoboarenaPolicy` record each call with `telemetry.append`, as series under `call.`. The episode
 keeps them as `policy.log.call.*` ([policy design](../policy/DESIGN.md#recording-and-logging)):
 
 | Series | Holds |
@@ -656,6 +686,7 @@ Vendors provide their own launch configurations and share the inference protocol
 - **DreamZero**: `positronic.vendors.dreamzero.serving.server` - Serves the public DROID checkpoint directly through the standalone model server
 - **MolmoAct2**: `positronic.vendors.molmoact2.server` - Serves the pretrained MolmoAct2 DROID model
 - **LLM**: `positronic.vendors.llm.server` - Serves an API-backed LLM policy, one conversation per session
+- **Ora**: `positronic.vendors.ora.server` - Serves Ora of Amazon FAR from its own model server, one Ora episode per session
 
 ## See Also
 

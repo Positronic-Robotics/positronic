@@ -97,6 +97,9 @@ class Observation:
 
     source: pimm.ControlSystemEmitter
     serializer: Serializer | None
+    # TODO(#638): Remove suffixes when the embodiment declares native signals instead of serializer outputs.
+    # The possible suffixes of this source's policy-facing names. An empty suffix keeps the binding name.
+    suffixes: tuple[str, ...] = ('',)
 
 
 @dataclass
@@ -134,8 +137,9 @@ class Embodiment:
     # One emitter per camera that sends meta at each open, keyed by its image signal; statics merge it into ``cameras``.
     camera_meta_sources: dict[str, pimm.ControlSystemEmitter] = field(default_factory=dict)
     # One handler per device that can hold an error, called with no argument before each episode and before
-    # ``prepare_handlers``. A handler named like an observation is also called between episodes while that observation
-    # carries a ``pimm.SignalError``. A device answers once it gives valid data, or with the error it cannot clear.
+    # ``prepare_handlers``. A handler named like an observation or a privileged input is also called between episodes
+    # while that signal carries a ``pimm.SignalError``. A device answers once it gives valid data, or with the error it
+    # cannot clear.
     ready_handlers: dict[str, pimm.calls.ControlSystemHandler[None, None]] = field(default_factory=dict)
     control_systems: tuple[pimm.ControlSystem, ...] = ()
     simulated: bool = False
@@ -145,11 +149,11 @@ class Embodiment:
 
 
 class InferenceCharge(StrEnum):
-    """What a model call costs a simulated episode on its clock."""
+    """What policy computation costs a simulated episode on its clock."""
 
     # The world holds still until the call answers, so the call costs no episode time.
-    NONE = 'none'
-    # The wall time the call took, with every wait on its way: the network and a queue at a shared server.
+    ZERO = 'none'
+    # The wall duration of each outer decision and each submitted call, including waits and preserving overlap.
     WALL = 'wall'
     # The time the server reports it computed for the call, without its wait for a slot that other sessions hold.
     # A call that reports no server time costs its wall time.
@@ -168,7 +172,7 @@ class Task:
     prepare_args: dict[str, Any] = field(default_factory=dict)
     # What the episode records as this trial's identity: its seed, its place in the sweep, its scene
     meta: dict[str, Any] = field(default_factory=dict)
-    # What each model call costs the trial on its clock. Only a sim reads it: a real rig pays the wall time.
+    # What policy computation costs the trial. Only a sim reads it: a real rig pays the wall time.
     inference_charge: InferenceCharge = InferenceCharge.WALL
 
 

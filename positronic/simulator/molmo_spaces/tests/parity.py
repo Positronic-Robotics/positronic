@@ -49,12 +49,10 @@ def _drive_env_server(bench: mapping.BenchmarkPath, episode_index: int, seed: in
         try:
             token = {
                 **bench._asdict(),
-                mapping.TOKEN_EPISODE_INDEX: episode_index,
-                mapping.TOKEN_SEED: seed,
                 # The right shoulder camera is the server's own; the native reference records only the episode's.
                 mapping.WITH_RIGHT_SHOULDER: False,
             }
-            frame = conn.reset(token)
+            frame = conn.reset(token, {mapping.DRAW_EPISODE_INDEX: episode_index, mapping.DRAW_SEED: seed})
             camera_names = [k for k, v in frame[protocol.FRAME_OBS].items() if mapping.is_rgb_frame(v)]
             cam_hashes = {name: [] for name in camera_names}
             record(frame[protocol.FRAME_OBS])
