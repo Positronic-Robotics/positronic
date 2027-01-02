@@ -3,7 +3,8 @@
 Runs in MolmoSpaces' isolated interpreter, where positronic does not import. A layout is a ``yambox_scene_layout/1``
 file of the RoboLab yambox task library (``robolab/yambox_tasks/layouts`` in lab-in-sim). It gives the poses in the
 robot root frame of ``yam_spec``: the bottom centre of the plate, x forward, y to the left arm, z up. The world frame
-of the twin is that frame, so the table top and the plate bottom are at z 0.
+of the twin is that frame, so the plate bottom is at z 0. The table top is at the ``top_z`` of the layout: 21 mm lower
+for an episode from before 2 Dec 2026, when a board went under the work surface of the rig.
 
 The objects copy the RoboLab models of ``robolab/yambox_tasks/objects.py``:
 

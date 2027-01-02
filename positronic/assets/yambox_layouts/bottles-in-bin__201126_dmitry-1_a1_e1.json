@@ -7,9 +7,9 @@
  "frame": "yam_spec robot root (base_plate bottom centre): x forward, y to the left arm, z up; metres",
  "quat_order": "wxyz",
  "table": {
-  "top_z": 0.0,
+  "top_z": -0.021,
   "x_range": [
-   0.039,
+   0.042,
    1.13
   ],
   "y_range": [
@@ -52,9 +52,9 @@
    "name": "bottle_1",
    "model": "water_bottle",
    "pos": [
-    0.0459,
-    0.1697,
-    0.0458
+    0.0438,
+    0.1686,
+    0.0248
    ],
    "quat": [
     0.706868,
@@ -75,17 +75,18 @@
     ]
    },
    "fit": {
-    "picked_length_m": 0.3182,
-    "model_length_m": 0.32
+    "picked_length_m": 0.3155,
+    "model_length_m": 0.32,
+    "moved_off_plate_m": 0.0007
    }
   },
   {
    "name": "bottle_2",
    "model": "water_bottle",
    "pos": [
-    0.0717,
-    0.006,
-    0.0458
+    0.0686,
+    0.0063,
+    0.0248
    ],
    "quat": [
     0.707103,
@@ -106,7 +107,7 @@
     ]
    },
    "fit": {
-    "picked_length_m": 0.3249,
+    "picked_length_m": 0.3221,
     "model_length_m": 0.32
    }
   },
@@ -114,9 +115,9 @@
    "name": "bottle_3",
    "model": "water_bottle",
    "pos": [
-    0.0685,
-    -0.2002,
-    0.0458
+    0.0655,
+    -0.1978,
+    0.0248
    ],
    "quat": [
     0.705436,
@@ -137,7 +138,7 @@
     ]
    },
    "fit": {
-    "picked_length_m": 0.3176,
+    "picked_length_m": 0.3149,
     "model_length_m": 0.32
    }
   },
@@ -145,9 +146,9 @@
    "name": "tote",
    "model": "grey_tote",
    "pos": [
-    0.6499,
-    0.0304,
-    0.0
+    0.6408,
+    0.0307,
+    -0.021
    ],
    "quat": [
     0.724943,
@@ -176,9 +177,9 @@
     ]
    },
    "fit": {
-    "rim_far_m": 0.5885,
-    "rim_near_m": 0.496,
-    "rim_depth_m": 0.432
+    "rim_far_m": 0.5816,
+    "rim_near_m": 0.4902,
+    "rim_depth_m": 0.427
    }
   }
  ]
