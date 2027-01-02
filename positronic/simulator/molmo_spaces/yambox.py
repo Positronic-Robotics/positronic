@@ -1,7 +1,7 @@
 """Replay recorded yambox episodes in the MolmoSpaces bottles-in-bin twin (``yambox_twin``), and count the bottles.
 
 ``rig_fields`` copies the rig values of ``yam_spec`` into the fields of ``yam_rig.RigYamRobotConfig``. The layouts in
-``positronic/assets/yambox_layouts`` are copies of the bottles-in-bin layouts of lab-in-sim ``e920171``
+``positronic/assets/yambox_layouts`` are copies of the bottles-in-bin layouts of lab-in-sim ``4341764c``
 (``robolab/yambox_tasks/layouts``). An episode dir holds the parquet signals of one rig episode, as a positronic
 dataset stores them.
 
