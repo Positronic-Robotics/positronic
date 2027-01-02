@@ -14,6 +14,8 @@ from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from typing import Any
 
+from websockets.exceptions import ConnectionClosed
+
 import pimm
 from positronic import keys, telemetry, telemetry_keys
 from positronic.dataset.serializers import Serializers
@@ -144,9 +146,7 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
                 # The proxy paces every turn; ``control_dt`` is known only once a reset ran.
                 yield pimm.Sleep(self._frame[protocol.FRAME_CONTROL_DT] if self._frame is not None else _IDLE_DT)
                 if (call := next(self.env_reset.incoming(), None)) is not None:
-                    with pimm.calls.raise_to(call):
-                        self.reset(dict(call.request or {}))
-                        call.set_result(None)
+                    self._answer_reset(call)
                 elif self._active:
                     # The materialize span nests inside the step span, so a reduce can split the two costs.
                     with telemetry.span(telemetry_keys.SPAN_ENV_STEP, telemetry.Level.STEP):
@@ -155,6 +155,21 @@ class RemoteEnvControlSystem(pimm.ControlSystem):
                             self._emit_payload(self._frame)
         finally:
             self._cleanup.close()
+
+    def _answer_reset(self, call: pimm.calls.Call[Any, None]) -> None:
+        """Reset the env for ``call``, whose caller decides if the run goes on after a failure.
+
+        A closed connection also ends the run, because no later reset can work.
+        """
+        try:
+            self.reset(dict(call.request or {}))
+        # rules-allow: swallowed-error — the exception goes to the caller, who raises it
+        except Exception as failure:
+            call.set_exception(failure)
+            if isinstance(failure, ConnectionClosed):
+                raise
+        else:
+            call.set_result(None)
 
     def _step_env(self) -> dict[str, Any]:
         assert self._conn is not None, 'stepped before the first reset connected'

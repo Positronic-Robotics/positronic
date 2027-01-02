@@ -2,11 +2,13 @@ from typing import assert_type
 
 import pytest
 
+from pimm.world import VirtualClock
 from positronic import keys
 from positronic.drivers.roboarm.models import GRIPPER_SITE, EEFrame
 from positronic.policy.base import (
     At,
     Obs,
+    OnAnswer,
     PolicyEnd,
     PolicyGenerator,
     PolicyRun,
@@ -16,7 +18,9 @@ from positronic.policy.base import (
     Step,
     UnmetNeeds,
     prepare,
+    wait_for,
 )
+from positronic.policy.tests.fakes import DueAnswer
 from positronic.utils.lazy import LazyDict
 
 
@@ -297,3 +301,23 @@ def test_closing_delegation_closes_the_active_child():
         delegated.close()
         assert closed == [True]
     assert closed == [True]
+
+
+@pytest.mark.parametrize('already_visible', [False, True])
+def test_wait_for_returns_the_result_and_latest_observation(already_visible: bool):
+    clock = VirtualClock()
+    answer = DueAnswer(clock, 42, 10)
+
+    def child() -> PolicyGenerator:
+        obs = yield
+        result, obs = yield from wait_for(answer, obs)
+        yield Step({keys.TARGET_GRIP: result + obs[keys.GRIP]}, At(20))
+        return PolicyEnd.COMPLETE
+
+    with prepare(child()) as run:
+        if not already_visible:
+            assert run.send({keys.GRIP: 1}) == Step({}, OnAnswer(answer))
+            clock.advance_to_ns(5)
+            assert run.send({keys.GRIP: 2}) == Step({}, OnAnswer(answer))
+        clock.advance_to_ns(10)
+        assert run.send({keys.GRIP: 3}) == Step({keys.TARGET_GRIP: 45}, At(20))

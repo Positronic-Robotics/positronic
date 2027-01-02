@@ -18,6 +18,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import configuronic as cfn
 import mujoco as mj
 import numpy as np
 import pytest
@@ -34,6 +35,7 @@ from positronic.dataset.local_dataset import LocalDataset, LocalDatasetWriter
 from positronic.dataset.serializers import Serializers
 from positronic.drivers.faults import DeviceFault, FaultKind
 from positronic.drivers.gripper.grasp import Grasp, GraspTuning
+from positronic.drivers.recording import HARNESS_WORLD
 from positronic.drivers.roboarm import MotorTemperatures, RobotStatus, command
 from positronic.drivers.roboarm import keys as roboarm_keys
 from positronic.drivers.roboarm import yam as yam_package
@@ -1803,13 +1805,19 @@ class MotorLoopYam(FakeYam):
         return super().get_observations()
 
 
+def _connect_motors(rig: Rig) -> MotorLoopYam:
+    """Give ``rig`` a chain with motors that run i2rt's P-D law, before the driver opens one."""
+    motors = MotorLoopYam(rig.clock)
+    rig.vendor = motors
+    rig.driver._connect = lambda channel, sim, compensation: motors
+    return motors
+
+
 def _stream_on_motors(share: float) -> tuple[Rig, MotorLoopYam, np.ndarray]:
     """Stream a servo move of 32 cm with ``share`` to motors that run i2rt's P-D law, and return the rig, the motors and
     the gap in rad between the joints sent and the joints of the arm in each tick."""
     rig = Rig(park_after_idle_s=60.0, motion=_accel_limited(30.0))
-    motors = MotorLoopYam(rig.clock)
-    rig.vendor = motors
-    rig.driver._connect = lambda channel, sim, compensation: motors
+    motors = _connect_motors(rig)
     rig.servo_on.push(True)
     rig.servo_speed_share.push(share)
     rig.ready()
@@ -1845,7 +1853,19 @@ def test_the_motors_get_the_share_of_the_servo_speed_and_no_speed_from_another_c
         rig.commands.push(command.JointPosition(RAISED))
         rig.tick(0.5)
         assert motors.speeds and not np.any(motors.speeds)
-        assert _last(rig.speed_shares) == 0.0
+        assert [share for _, share in rig.speed_shares.emitted] == [0.0, 0.5, 0.0], 'a share went out with no change'
+    finally:
+        rig.loop.close()
+
+
+def test_a_stream_on_the_servo_takes_a_new_share_also_while_servo_on_is_off():
+    rig, _, _ = _stream_on_motors(0.5)
+    try:
+        rig.servo_on.push(False)
+        rig.servo_speed_share.push(1.0)
+        _stream_on_ticks(rig, YamKinematics().fk(RAISED), np.full(5, 0.01))
+        assert _last(rig.setpoints).from_servo
+        assert _last(rig.speed_shares) == 1.0
     finally:
         rig.loop.close()
 
@@ -4324,6 +4344,11 @@ def test_sync_call_is_answered_when_interrupting_idle_parking_cannot_hold(world,
     assert not parking_rig.vendor.closed
 
 
+def _start_a_servo_stream(rig: Rig) -> None:
+    rig.servo_on.push(True)
+    rig.commands.push(command.CartesianPosition(YamKinematics().fk(RAISED)))
+
+
 def test_every_call_the_driver_makes_while_the_motors_are_on_is_a_site(world):
     """Closes the list below: a new collaborator call fails here until it gets a ``Site`` and its fault test."""
     watch = Watch()
@@ -4334,20 +4359,31 @@ def test_every_call_the_driver_makes_while_the_motors_are_on_is_a_site(world):
     answer = _sync_caller(world, rig)(command.JointPosition(RAISED))
     _until_answered(rig, answer)
     rig.tick(5)  # idle park
+    _start_a_servo_stream(rig)
+    rig.tick(0.1)
     rig.finish()
     assert watch.seen == {site.value for site in Site} | TEARDOWN_CALLS
 
 
 CHAIN_SITES = [Site.CHAIN_READ, Site.CHAIN_COMMAND]
 ONCE_PER_CHAIN_SITES = [Site.INFO_READ]  # read once, as the chain opens
+# These go out as the run starts, and again only when their value changes
+ON_CHANGE_SITES = [Site.META_EMIT, Site.ARM_META_EMIT]
+# Called as the servo steps with a share above 0
+SERVO_SHARE_SITES = [Site.SENT_SPEED_SHARE_EMIT, Site.SERVO_SPEED_SHARE_READ]
 
 
 @pytest.mark.parametrize('site', [site for site in Site if site not in CHAIN_SITES + ONCE_PER_CHAIN_SITES])
 def test_a_fault_at_a_site_off_the_chain_parks_releases_and_is_raised_again(site):
     watch = Watch(site)
     rig = Rig(watch=watch)
-    if site not in (Site.META_EMIT, Site.ARM_META_EMIT):  # the metadata goes out once, as the run starts
+    if site in SERVO_SHARE_SITES:
+        _connect_motors(rig)
+        rig.servo_speed_share.push(1.0)
+    if site not in ON_CHANGE_SITES:
         rig.raise_arm()
+    if site in SERVO_SHARE_SITES:
+        _start_a_servo_stream(rig)
     watch.armed = True
     rig.tick()  # the fault lands in the run, before anything asks the driver to stop
     assert watch.seen >= {site.value} and not watch.armed
@@ -5707,20 +5743,27 @@ class _Idle(Policy):
             obs = yield Step({}, At(obs[OBS.TIME_NS] + 100_000_000))
 
 
-def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
-    """Run one episode of ``_Idle`` on ``rig``, record it under ``root``, and return the statics it recorded."""
-    harness, policy = Harness(rig), _Idle()
+def _record_episodes(rig: Embodiment, root: Path, count: int) -> LocalDataset:
+    """Run ``count`` episodes of ``_Idle`` on ``rig`` in one run, and record them under ``root``."""
+    harness = Harness(rig)
     with pimm.World(virtual_time=True) as world:
         wire.wire_embodiment(world, harness, rig)
         perform = world.pair(harness.perform_task)
         done = world.pair(harness.done)
         loop = world.start([harness, *rig.control_systems])
-        answer = perform(Rollout(Task('idle', None), policy, LocalDatasetWriter(root)))
-        _run_until(loop, lambda: policy.observed)
-        done.emit({eval_keys.SUCCESS: True})
-        _run_until(loop, answer.done)
-        assert answer.result()[eval_keys.TERMINATED]
-    return LocalDataset(root)[0].static
+        for _ in range(count):
+            policy = _Idle()
+            answer = perform(Rollout(Task('idle', None), policy, LocalDatasetWriter(root)))
+            _run_until(loop, lambda policy=policy: policy.observed)
+            done.emit({eval_keys.SUCCESS: True})
+            _run_until(loop, answer.done)
+            assert answer.result()[eval_keys.TERMINATED]
+    return LocalDataset(root)
+
+
+def _record_an_episode(rig: Embodiment, root: Path) -> dict[str, Any]:
+    """Run one episode of ``_Idle`` on ``rig``, record it under ``root``, and return the statics it recorded."""
+    return _record_episodes(rig, root, 1)[0].static
 
 
 @pytest.mark.parametrize(
@@ -5763,12 +5806,31 @@ def test_an_episode_records_the_setpoint_of_each_arm_at_the_rate_of_its_state(ch
         grip = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.GRIP_SUFFIX]
         from_servo = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.FROM_SERVO_SUFFIX]
         measured = episode[keys.arm_channel(keys.ROBOT_STATE, side) + keys.JOINTS_SUFFIX]
-        speed_share = episode[keys.arm_signal(keys.SENT_SPEED_SHARE, side)]
-        assert len(joints) == len(grip) == len(from_servo) == len(speed_share) == len(measured) > 1
+        assert len(joints) == len(grip) == len(from_servo) == len(measured) > 1
         np.testing.assert_allclose(joints[-1][0], RAISED)  # an idle episode holds the start pose
         assert grip[-1][0] == OPEN
         assert not from_servo[-1][0]  # an idle episode streams no world pose
-        assert speed_share[-1][0] == 0.0
+
+
+@pytest.mark.parametrize(
+    'rig, sides',
+    [
+        pytest.param(
+            embodiment_cfg.yam_bimanual_yambox.override(cameras={}), keys.BIMANUAL_ARMS, marks=NEEDS_SHARED_KINEMATICS
+        ),
+        (embodiment_cfg.yam, keys.ONE_ARM),
+    ],
+    ids=['yambox', 'one-arm'],
+)
+def test_each_episode_records_a_speed_share_that_does_not_change_once_at_its_start(
+    chains: dict[str, yam._FakeYam], tmp_path: Path, rig: cfn.Config, sides: tuple[str | None, ...]
+):
+    for episode in _record_episodes(rig.instantiate(), tmp_path, 2):
+        for side in sides:
+            speed_share = episode[keys.arm_signal(keys.SENT_SPEED_SHARE, side)]
+            joints = episode[keys.arm_channel(keys.ROBOT_SETPOINT, side) + keys.JOINTS_SUFFIX]
+            assert [share for share, _ in speed_share] == [0.0]
+            assert speed_share[0][1][HARNESS_WORLD] == joints[0][1][HARNESS_WORLD]
 
 
 @NEEDS_SHARED_KINEMATICS

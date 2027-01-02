@@ -10,6 +10,7 @@ import pytest
 
 from positronic import telemetry as positronic_telemetry
 from positronic.simulator.env_server import protocol, telemetry
+from positronic.simulator.env_server.server import EnvLost
 from positronic.simulator.robodojo import keys
 from positronic.simulator.robodojo.robodojo_env import RobodojoEnv
 
@@ -305,6 +306,7 @@ def make_env() -> _MakeEnv:
         env_class: type[_EvalEnv] = _EvalEnv,
         robots: list[SimpleNamespace] | None = None,
         objects: _Objects = _OBJECTS,
+        physics_failure: Callable[[], str | None] = lambda: None,
     ):
         built: list[_EvalEnv] = []
 
@@ -323,7 +325,7 @@ def make_env() -> _MakeEnv:
             built.append(native)
             return native
 
-        return RobodojoEnv(Path('/robodojo'), build, _Unstable, max_envs), built
+        return RobodojoEnv(Path('/robodojo'), build, _Unstable, physics_failure, max_envs), built
 
     return make
 
@@ -400,6 +402,30 @@ def test_a_reset_starts_the_task_as_robodojo_does(make_env: _MakeEnv):
     env.reset(_token(), _draws())
 
     assert built[0].calls == ['reset', 'run_reward', 'get_score']
+
+
+_PHYSICS_FAILURE = 'Scene state is corrupted. Simulation cannot continue!'
+
+
+def test_a_reset_after_which_physx_cannot_simulate_loses_the_env(make_env: _MakeEnv):
+    """An unstable layout gets no other reset, because the broken scene can be why it is unstable."""
+    env, built = make_env(physics_failure=lambda: _PHYSICS_FAILURE, unstable={0: 1})
+
+    with pytest.raises(EnvLost, match=_PHYSICS_FAILURE):
+        env.reset(_token(), _draws())
+
+    assert built[0].calls == ['reset']
+
+
+def test_a_step_after_which_physx_cannot_simulate_loses_the_env(make_env: _MakeEnv):
+    failures: list[str] = []
+    env, _ = make_env(physics_failure=lambda: next(iter(failures), None), succeed_at={0: 2})
+    env.reset(_token(), _draws())
+    env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)})
+    failures.append(_PHYSICS_FAILURE)
+
+    with pytest.raises(EnvLost, match=_PHYSICS_FAILURE):
+        env.step({0: _joint_action(np.zeros(_JOINTS), 0.0)})
 
 
 class _Interact(_EvalEnv):

@@ -8,7 +8,8 @@ Protocol (msgpack frames, see ``protocol``), between a client and its slot:
     (a reset can also carry ``'draw': ...``, ``'batch_size': n`` and ``'refill': True``)
   client ``{'cmd': 'step', 'action': {...}}`` -> server ``{'obs', 'done', 'control_dt'}``, opt. ``goal``
   client ``{'cmd': 'close'}``                 -> server ``{'ok': True}``
-Command handling failures return ``{'error': str}`` without closing the session; the client re-raises them.
+Command handling failures return ``{'error': str}`` without closing the session; the client re-raises them. An
+``EnvLost`` ends the server instead: it closes the connection of each slot with the reason.
 
 A reset has two parts. The ``token`` names the scene, and it is a function of the eval's config and its arguments only.
 The ``draw`` is what one episode draws in that scene, such as its index and its seed. An env with no draw gets none.
@@ -56,6 +57,7 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
+from websockets.frames import CloseCode
 from websockets.protocol import State
 from websockets.sync.server import ServerConnection, serve
 
@@ -75,6 +77,12 @@ DEFAULT_JOIN_DEADLINE = 600.0
 _IDLE_CHECK_INTERVAL = 0.5
 # How often a client thread that waits on an answer checks that its client is still connected, in seconds.
 _CONNECTION_CHECK_INTERVAL = 0.1
+# The most bytes of the reason in a websocket close frame (RFC 6455, section 5.5).
+_MAX_CLOSE_REASON = 123
+
+
+class EnvLost(Exception):
+    """The simulator of an env failed for good, so the env runs no more episodes in this process."""
 
 
 class EnvProtocol(ABC):
@@ -159,6 +167,7 @@ class _Disconnect:
 class _Slot:
     phase: _Phase = _Phase.VACANT
     pending: _Request | None = None  # the reset or step this slot waits on
+    connection: ServerConnection | None = None  # of the last client that took the slot
 
 
 def _error(e: Exception) -> dict[str, Any]:
@@ -169,7 +178,7 @@ class EnvServer:
     """Serve one client per slot of ``env``; ``shutdown`` releases the owned environment.
 
     The env runs on the thread that calls ``serve_forever``: macOS GLFW requires environment calls on the main
-    thread. ``serve_forever`` returns on shutdown.
+    thread. ``serve_forever`` returns on shutdown, and raises the ``EnvLost`` of the env.
     """
 
     def __init__(
@@ -197,11 +206,11 @@ class EnvServer:
         self._server = None
         self._shutdown = False
 
-    def _claim(self) -> int | None:
+    def _claim(self, connection: ServerConnection) -> int | None:
         with self._lock:
             for index, slot in enumerate(self._slots):
                 if slot.phase is _Phase.VACANT:
-                    slot.phase = _Phase.IDLE
+                    slot.phase, slot.connection = _Phase.IDLE, connection
                     return index
         return None
 
@@ -229,7 +238,7 @@ class EnvServer:
                 return
 
     def _handle(self, connection: ServerConnection) -> None:
-        slot = self._claim()
+        slot = self._claim(connection)
         if slot is None:
             self._refuse(connection)
             return
@@ -273,6 +282,8 @@ class EnvServer:
                     if slot.phase not in (_Phase.RUNNING, _Phase.ENDED) or slot.pending is not None:
                         raise RuntimeError(f'slot {request.slot} stepped while {slot.phase.value}')
                     slot.phase, slot.pending = _Phase.RUNNING, request
+        except EnvLost:
+            raise
         except Exception as e:
             request.reply.put(_error(e))
 
@@ -353,6 +364,8 @@ class EnvServer:
             token = next(iter(requests.values())).msg[protocol.TOKEN]
             draws = {self._env_slots[index]: request.msg.get(protocol.DRAW) for index, request in requests.items()}
             answer = self._env.reset(token, draws, self._batch_size)
+        except EnvLost:
+            raise
         except Exception as e:
             for index, request in requests.items():
                 self._slots[index].phase = _Phase.RESET_FAILED
@@ -374,6 +387,8 @@ class EnvServer:
         try:
             actions = {self._env_slots[index]: request.msg[protocol.ACTION] for index, request in requests.items()}
             answer = self._env.step(actions)
+        except EnvLost:
+            raise
         except Exception as e:
             for request in requests.values():
                 request.reply.put(_error(e))
@@ -421,6 +436,13 @@ class EnvServer:
             return _IDLE_CHECK_INTERVAL
         return max(0.0, min(_IDLE_CHECK_INTERVAL, self._join_started + self._join_deadline - time.monotonic()))
 
+    def _close_connections(self, reason: str) -> None:
+        """Close the connection of each slot, so that its client gets ``reason`` as the failure of its request."""
+        short = reason.encode()[:_MAX_CLOSE_REASON].decode(errors='ignore')
+        for slot in self._slots:
+            if slot.connection is not None:
+                slot.connection.close(CloseCode.INTERNAL_ERROR, short)
+
     def _stop(self) -> None:
         """Fail every request still open, so no client thread waits on an answer that never comes."""
         with self._lock:
@@ -466,6 +488,9 @@ class EnvServer:
                     if request is not None:
                         self._take(request)
                     self._advance()
+            except EnvLost as lost:
+                self._close_connections(str(lost))
+                raise
             finally:
                 self._stop()
                 server.shutdown()

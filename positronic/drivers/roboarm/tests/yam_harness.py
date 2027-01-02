@@ -446,9 +446,11 @@ T = TypeVar('T')
 
 def collect_after(run: Callable[P, T]) -> Callable[P, T]:
     """Free the driver of each run at once. The driver and its ports form reference cycles that hold MuJoCo models,
-    and the garbage collector frees a cycle in a large process too late: the models fill the memory first."""
+    and the garbage collector frees a cycle in a large process too late: the models fill the memory first. The objects
+    from before the run stay out of the collection, which would scan the whole test process each time."""
 
     @functools.wraps(run)
+    @pimm.World._heap_out_of_collections()
     def collected(*args: P.args, **kwargs: P.kwargs) -> T:
         result = run(*args, **kwargs)
         gc.collect()
@@ -463,10 +465,12 @@ def run_case(
     servo_on: bool = False,
     bounds: 'sk.Box | None' = None,
     make_chain: Callable[[MockClock, Faults, np.random.Generator], FaultyChain] = FaultyChain,
+    park: bool = True,
     **robot_kwargs: Any,
 ) -> Trace:
     """Run ``case`` through a ``yam.Robot`` built with ``robot_kwargs`` on the chain of ``make_chain``, with its
-    ``servo_on`` input at ``servo_on``, then stop the driver, which parks the arm.
+    ``servo_on`` input at ``servo_on``, then stop the driver, which parks the arm. Without ``park`` the run ends with
+    the case, and the trace holds no parking move.
 
     A ``set_bounds`` call gives the arm ``bounds``, where it is not None, at rest after the start move.
     """
@@ -487,8 +491,9 @@ def run_case(
                 if answer is not None:
                     answers.append(answer)
             run.tick()
-        run.stop.stopped = True
-        run.run_for(60.0)
+        if park:
+            run.stop.stopped = True
+            run.run_for(60.0)
     chain = run.chain
     states = [state for _, state in run.states.emitted if isinstance(state, State)]
     guard = states[-1].guard if states else None

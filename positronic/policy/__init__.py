@@ -18,6 +18,7 @@ from .base import (
     UnmetNeeds,
     Wake,
     prepare,
+    wait_for,
 )
 from .codecs import Codec, PolicyCommandError
 from .remote import RemotePolicy
@@ -37,6 +38,7 @@ __all__ = [
     'UnmetNeeds',
     'Step',
     'prepare',
+    'wait_for',
     'Answer',
     'At',
     'OnAnswer',
