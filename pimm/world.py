@@ -174,7 +174,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
         lock: _PipeLock,
         time_value: _SharedTime,
         up_values: list[ctypes.c_bool],
-        error_flags: list[ctypes.c_bool],
+        unread_flags: list[ctypes.c_bool],
         sm_queues: list[Queue[bytes]],
         buffer_name: str,
         *,
@@ -191,7 +191,7 @@ class MultiprocessEmitter(SignalEmitter[T]):
         self._lock = lock
         self._time_value = time_value
         self._up_values = up_values
-        self._error_flags = error_flags
+        self._unread_flags = unread_flags
         self._sm_queues = sm_queues
         self.buffer_name = buffer_name
         self._sm: multiprocessing.shared_memory.SharedMemory | None = None
@@ -227,8 +227,9 @@ class MultiprocessEmitter(SignalEmitter[T]):
 
     def _emit_queue(self, data: T, time: Time) -> None:
         payload = pickle.dumps(Message(data, time), protocol=pickle.HIGHEST_PROTOCOL)
-        for q in self._queues:
+        for q, unread_flag in zip(self._queues, self._unread_flags, strict=True):
             q.append(payload)
+            unread_flag.value = True
 
     def _emit_shared_memory(self, data: SMCompliant, time: Time) -> bool:
         if self._data_type is None:
@@ -270,8 +271,6 @@ class MultiprocessEmitter(SignalEmitter[T]):
             with self._lock:
                 self._time_value.clear()
                 self._emit_queue(data, time)
-                for error_flag in self._error_flags:
-                    error_flag.value = True
             return
         mode = self._ensure_mode(data)
 
@@ -317,8 +316,9 @@ class MultiprocessReceiver(SignalReceiver[T]):
         lock: _PipeLock,
         time_value: _SharedTime,
         up_value: ctypes.c_bool,
-        error_flag: ctypes.c_bool,
+        unread_flag: ctypes.c_bool,
         sm_queue: Queue[bytes],
+        maxsize: int,
         *,
         forced_mode: TransportMode | None = None,
     ):
@@ -332,7 +332,8 @@ class MultiprocessReceiver(SignalReceiver[T]):
         self._lock = lock
         self._time_value = time_value
         self._up_value = up_value
-        self._error_flag = error_flag
+        self._unread_flag = unread_flag
+        self._maxsize = maxsize
         self._sm_queue = sm_queue
         self._sm: multiprocessing.shared_memory.SharedMemory | None = None
         self._out_value: SMCompliant | None = None
@@ -354,12 +355,22 @@ class MultiprocessReceiver(SignalReceiver[T]):
     def uses_shared_memory(self) -> bool:
         return self.transport_mode is TransportMode.SHARED_MEMORY
 
-    def _read_queue(self) -> Message[T] | None:
+    def _pop_queue(self) -> bytes | None:
+        if not self._unread_flag.value:
+            return None
+        # Cleared before the pop, so an emit during the pop sets it again and the next read finds that message.
+        self._unread_flag.value = False
         try:
             payload = self._queue.popleft()
         except IndexError:
-            message = None
-        else:
+            return None
+        if self._maxsize != 1:
+            self._unread_flag.value = True
+        return payload
+
+    def _read_queue(self) -> Message[T] | None:
+        payload = self._pop_queue()
+        if payload is not None:
             message = pickle.loads(payload)
             self._last_queue_message = message._received(self._clock)
             if self._mode is TransportMode.UNDECIDED and not isinstance(message.data, SignalError):
@@ -416,9 +427,9 @@ class MultiprocessReceiver(SignalReceiver[T]):
     def _drop_errors(self) -> None:
         """Drop each ``SignalError`` that a newer shared-memory payload replaces."""
         self._last_queue_message = None
-        if not self._error_flag.value:
+        if not self._unread_flag.value:
             return
-        self._error_flag.value = False
+        self._unread_flag.value = False
         self._queue.clear()
 
     def read(self) -> Message[T] | None:
@@ -635,8 +646,9 @@ class _PipeManager(SyncManager):
 
     Each message and each description of a shared-memory buffer reaches the manager pickled, so the manager imports no
     module of a payload. Such an import blocks the emit that causes it, for seconds on a loaded host. The store is slow:
-    each read and each emit to each receiver is a round trip to the manager process. A pickled message in a
-    shared-memory slot, as ``_SharedTime`` keeps a time, would cost no round trip. The manager stays because it needs
+    each emit to each receiver and each read of a new message is a round trip to the manager process. A read with
+    nothing new costs none, because a flag in shared memory says that the store may hold a message. A pickled message in
+    a shared-memory slot, as ``_SharedTime`` keeps a time, would cost no round trip. The manager stays because it needs
     no server code in a pimm process.
     """
 
@@ -1416,7 +1428,7 @@ class World:
         lock = _PipeLock(self._mp_ctx, os.getpid())
         time_value = _SharedTime(self._mp_ctx)
         up_values = [self._mp_ctx.RawValue(ctypes.c_bool, False) for _ in range(num_receivers)]
-        error_flags = [self._mp_ctx.RawValue(ctypes.c_bool, False) for _ in range(num_receivers)]
+        unread_flags = [self._mp_ctx.RawValue(ctypes.c_bool, False) for _ in range(num_receivers)]
         initial_mode = forced_mode or TransportMode.UNDECIDED
         mode_value = self._mp_ctx.RawValue(ctypes.c_int, int(initial_mode))
 
@@ -1431,15 +1443,15 @@ class World:
             lock,
             time_value,
             up_values,
-            error_flags,
+            unread_flags,
             sm_queues,
             buffer_name,
             forced_mode=forced_mode,
         )
 
         receivers = []
-        for m_queue, up_value, error_flag, sm_queue, receiver_clock in zip(
-            message_queues, up_values, error_flags, sm_queues, receiver_clocks, strict=True
+        for m_queue, up_value, unread_flag, sm_queue, receiver_clock in zip(
+            message_queues, up_values, unread_flags, sm_queues, receiver_clocks, strict=True
         ):
             receiver = MultiprocessReceiver(
                 m_queue,
@@ -1448,8 +1460,9 @@ class World:
                 lock,
                 time_value,
                 up_value,
-                error_flag,
+                unread_flag,
                 sm_queue,
+                maxsize,
                 forced_mode=forced_mode,
             )
             receivers.append(receiver)
